@@ -5055,10 +5055,35 @@ void two_hands_apply() {
     TW.drop = (std::max)(0.0f, (std::min)(1.0f, TW.drop));
     TW.sup += (TW.held ? 1 : -1) * dt / 0.15f;
     TW.sup = (std::max)(0.0f, (std::min)(1.0f, TW.sup));
-    static float s_down = 0;
-    if (s_down == 0) s_down = vm::qrot(vm::quat_axis(1, 0, 0, 0.5f), {0, 0, 1}).y < 0 ? 1.0f : -1.0f;
     float ease = TW.drop * TW.drop * (3 - 2 * TW.drop);
-    vm::Quat q1 = vm::qmul(qr, vm::quat_axis(1, 0, 0, s_down * 50 * RAD * ease));
+    // Come mohu (16/12, l'utente: "tenendo su la mano si spara dove si vuole"): non piu' la mano girata di 50 gradi
+    // attorno al suo asse (alzando la mano la canna tornava su), ma la canna tirata verso una direzione FISSA nel mondo,
+    // 50 gradi sotto l'orizzonte con la sola direzione orizzontale della mano (peso 0,85): con una mano sola non si
+    // riesce ad alzarla, comunque si giri il polso.
+    vm::Quat q1 = qr;
+    if (ease > 0) {
+        vm::Vec3 bl{0, 0, 1};
+        {
+            vm::Mat4 M = rest_weapon(g_wpn_W * g_wpn_V) * weapon_to_hand();
+            vm::Vec3 b{M.m[0][0], M.m[0][1], M.m[0][2]};
+            if (v3len(b) > 1e-3f) bl = v3norm(b);
+        }
+        vm::Vec3 f = v3norm(vm::qrot(qr, bl));
+        vm::Vec3 hdg{f.x, 0, f.z};
+        if (v3len(hdg) < 1e-3f) {   // canna dritta in su o in giu': la direzione dal "giu'" della mano
+            vm::Vec3 dn = vm::qrot(qr, vm::Vec3{0, -f.y > 0 ? 1.0f : -1.0f, 0});
+            hdg = vm::Vec3{dn.x, 0, dn.z};
+        }
+        hdg = v3norm(hdg);
+        const float c = cosf(50 * RAD), sn = sinf(50 * RAD);
+        vm::Vec3 down{hdg.x * c, -sn, hdg.z * c};
+        float k = ease * 0.85f;
+        vm::Vec3 g = v3norm(v3add(v3scale(f, 1 - k), v3scale(down, k)));
+        q1 = vm::qmul(q_from_to(f, g), qr);
+        if (getenv("PCVR_TW_LOG") && g_frame_no % 45 == 0)
+            logf("mohaa: (prova) una mano: canna della mano %+.0f gradi, canna data %+.0f gradi (caduta %.2f)",
+                 asinf((std::max)(-1.0f, (std::min)(1.0f, f.y))) * DEG, asinf((std::max)(-1.0f, (std::min)(1.0f, g.y))) * DEG, ease);
+    }
     if (TW.sup > 0 && dist > 1e-3f) {
         // Come mohu (presa del fucile buona secondo l'utente): la canna va dalla mano destra alla sinistra, e il fucile e'
         // quello della mano destra girato con la rotazione piu' corta dalla canna come la punta la mano da sola alla
