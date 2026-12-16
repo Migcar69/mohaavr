@@ -3754,6 +3754,20 @@ void mg_find() {
             }
             if (owner && owner == MG.player) { best = e; MG.mounted = true; break; }
             if (owner) continue;   // la usa un altro (un nemico)
+            // il giocatore non la puo' usare (prova dell'utente 16/12, m3l1b: cubi verdi ma "usa" rifiutato): lo script
+            // del livello fa "setplayerusable 0" sulle MG42 dei nemici (bunker, centro). TurretGun "usa" (gamex86
+            // 0x31170E10) accetta il giocatore solo con +0x672 e +0x671 (scritto da setPlayerUsable, 0x31170E60) non 0:
+            // niente cubi, come nel gioco 2D dove non ci si sale.
+            if (!e[0x671] || !e[0x672]) {
+                static const BYTE* said = nullptr;
+                const float* o = (const float*)(e + 0x14);
+                float dx = o[0] - c.x, dy = o[1] - c.y, dz = o[2] - c.z;
+                if (said != e && dx * dx + dy * dy + dz * dz < 6.25f * cfg().vr_units_per_meter * cfg().vr_units_per_meter) {
+                    said = e;
+                    logf("mohaa: mitragliatrice a %.0f %.0f %.0f non usabile dal giocatore (script del livello): niente cubi", o[0], o[1], o[2]);
+                }
+                continue;
+            }
             const float* o = (const float*)(e + 0x14);
             float dx = o[0] - c.x, dy = o[1] - c.y, dz = o[2] - c.z;
             float d = sqrtf(dx * dx + dy * dy + dz * dz);
@@ -7007,7 +7021,9 @@ void script_command(const char* cmdline) {
                 if (*(const uintptr_t*)(b + i) != vt) continue;
                 const BYTE* o = b + i;
                 if (*(const int*)(o + 0x44) <= 0 || *(const int*)(o + 0x44) > 1024) continue;
-                logf("mohaa: (prova) TurretGun %p", o);
+                logf("mohaa: (prova) TurretGun %p a %.0f %.0f %.0f, usabile dal giocatore +671 %d +672 %d", o,
+                     *(const float*)(o + 0x14), *(const float*)(o + 0x18), *(const float*)(o + 0x1C), o[0x671], o[0x672]);
+                if (getenv("PCVR_TURRET_SHORT")) { n++; continue; }
                 {
                     const BYTE* gl = (const BYTE*)gm + 0x215718;
                     logf("mohaa: (prova)   globals +8C..+A4: %X %X %X %X %X %X %X", *(const uint32_t*)(gl + 0x8c),
