@@ -35,7 +35,21 @@ rough. Feedback is welcome in the [Issues](../../issues).
 game folder. Settings are in `pcvr.ini` (its comments are in Italian; the main options are listed below); the log
 is `pcvr.log`.
 
-The mod also works with texture packs such as "MoHAA Complete 2x Remaster" (not included).
+## Optional: the "MoHAA Complete 2x Remaster v2" texture pack
+
+The mod works with the **MoHAA Complete 2x Remaster v2** texture pack (textures at twice the resolution, by its own
+author; not included here: download it from its page). It looks much better in the headset. Install it like this:
+
+1. From the pack's archive copy **only** `main\zzzz_2xp1.pk3` into the `main` folder of the game (next to
+   `Pak0.pk3`...).
+2. **Do not copy `zzzz_permanentcorpsesv1.pk3`** (the "permanent corpses" file in the same folder). It changes the
+   game's death scripts and it made the game **crash** during play. If you already installed the whole pack, delete
+   `main\zzzz_permanentcorpsesv1.pk3`.
+3. The `mainta` and `maintt` folders of the pack are for Spearhead and Breakthrough: not needed for Allied Assault.
+4. The pk3 must be in `main`: as a separate mod folder (`fs_game`) the game does not load its textures.
+
+With the pack, levels take longer to load and the game uses more memory (about twice as much for textures); in our
+tests the frame rate was the same. To remove it, delete `main\zzzz_2xp1.pk3`.
 
 ## Controls
 
@@ -100,7 +114,7 @@ m/s for the pistol whip, 0 = off), `[mohaa] gasmask_fov` (size of the gas mask l
 
 - Only tested with PS VR2 through SteamVR.
 - The game runs in a window on the desktop, which also shows the 3D world (handy for recording videos).
-- Air bubbles in the water of Omaha Beach look out of place in VR (with texture packs more than without).
+- Air bubbles in the water of Omaha Beach look out of place in VR (more with the 2x Remaster pack than without).
 
 ## Building from source
 
