@@ -1,0 +1,20 @@
+# --- the game: never in the repository (each player uses their own copy) ---
+*.pk3
+*.exe
+*.sav
+*.ssv
+main/
+save/
+
+# --- build output ---
+build/
+dist/
+__pycache__/
+
+# --- development material (captures, logs, screenshots) ---
+*.log
+pcvr_captures/
+pcvr_shots/
+*.bmp
+*.png
+*.jpg

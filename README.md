@@ -1,0 +1,124 @@
+# Medal of Honor: Allied Assault VR
+
+An unofficial mod that lets you play **Medal of Honor: Allied Assault (2002, PC)** in virtual reality. The game
+runs as it is: an `opengl32.dll` placed next to `MOHAA.exe` translates its OpenGL rendering to Direct3D 9 and draws
+every frame in true stereoscopic 3D for the headset. Look wherever you like, aim and shoot with your hand, hold
+rifles with both hands, throw grenades with your arm, steer mounted guns with your hands, look through the sniper
+scope and the binoculars, walk around your room. Missions, enemies, damage and rules are the original game's.
+
+**Version 0.8**: the whole single-player campaign can be played from start to finish, but some things are still
+rough. Feedback is welcome in the [Issues](../../issues).
+
+> A fan project, not affiliated with or endorsed by Electronic Arts. "Medal of Honor" is a trademark of its
+> respective owners. This repository does **not** contain the game or any part of it.
+
+☕ **Enjoying this mod?** If you'd like to say thanks, you can buy me a coffee on [Ko-fi](https://ko-fi.com/migcar69). Every coffee keeps the next game coming to VR. Thank you!
+
+## Requirements
+
+- **Your own copy of the game**: Medal of Honor: Allied Assault **War Chest** from **GOG** (`MOHAA.exe`). Only the original single-player game (Allied Assault) is supported, not Spearhead or
+  Breakthrough. The mod checks the game's code before touching it: with a different `MOHAA.exe` the VR functions
+  switch off and `pcvr.log` says so. No modified exe, no crack: everything happens in memory while the game runs.
+- Windows 10/11, a DirectX 9/11 graphics card.
+- A PC VR headset with two motion controllers and an **OpenXR runtime** (SteamVR). Tested with **PS VR2** (Sense
+  controllers, through SteamVR).
+
+## Installation
+
+1. Download the zip from the [Releases](../../releases) page.
+2. Extract it **into the game folder**, next to `MOHAA.exe` (for the GOG version, usually
+   `C:\GOG Games\Medal of Honor - Allied Assault War Chest`). Make a copy of the folder first if you want to keep
+   a clean installation.
+3. Start SteamVR, turn on the headset and both controllers, then run **`Play in VR.bat`**.
+
+`Play on PC.bat` starts the same game on the monitor, without VR. To remove the mod, delete `opengl32.dll` from the
+game folder. Settings are in `pcvr.ini` (its comments are in Italian; the main options are listed below); the log
+is `pcvr.log`.
+
+The mod also works with texture packs such as "MoHAA Complete 2x Remaster" (not included).
+
+## Controls
+
+| Controller | Action |
+|---|---|
+| Head | look anywhere; the head does not move your aim |
+| Right hand | holds the weapon: the shot goes where the barrel points (laser and red dot) |
+| Right trigger | fire |
+| Left trigger | secondary attack (rifle butt, pistol whip...) |
+| Left grip on the barrel | hold rifles and submachine guns with both hands (with one hand only the barrel sinks: see VR options) |
+| Right grip | use (doors, objects); with the right hand stretched out on a door: use towards the hand |
+| Grenades | hold the trigger, make the throwing gesture with your arm and release the trigger: the grenade leaves your hand at your hand's speed |
+| Pistol | a sharp swing of the right hand hits with the pistol butt |
+| Sniper rifle | bring the scope to your eye: inside it the scene is magnified, the red dot is where the shot lands |
+| Binoculars | in your left hand; either trigger uses them, each eyepiece has its own image |
+| Mounted guns | two yellow cubes appear by the handles: put your hands in them and squeeze both grips to take the gun; steer it with your hands, open both hands to let go |
+| Tank | right hand: turret and cannon; left stick: drive and turn the tank. The controller buzzes when the cannon has reloaded |
+| Left stick | walk and strafe towards where you look (pushed a little: walk, quietly; fully: run) |
+| Left stick click | short: game menu (ESC); held: laser and dot off / on |
+| Left stick click + left grip, held | VR options |
+| Right stick left / right | snap turn 30° (in the VR options: 45°, smooth or none) |
+| Right stick up (held) | quick weapon selection: a polygon with your weapons appears in front of your hand; put your hand on one and release the stick |
+| Right stick down | previous weapon |
+| Right stick click | short: quick save; held: recentre the view |
+| A / B | jump / crouch (held) |
+| X / Y | reload / objectives (held) |
+| Menu (left) | game menu |
+| Walking around the room | your soldier follows you, with the game's collisions |
+
+With the **left grip held**, other buttons do something else: left trigger / right grip = lean left / right, X =
+holster, Y or Menu = load the quick save, A = grenade, B = pistol, right stick up / down / left / right = rifle /
+submachine gun / machine gun / heavy weapon, left stick click = last weapon used.
+
+Menus, briefings and cutscenes appear on a virtual screen in front of you: the right controller is the mouse
+pointer, the right trigger clicks, A = Enter, B or Menu = ESC.
+
+## VR options
+
+Hold the left stick click together with the left grip. Changes are saved in `pcvr.ini`.
+
+| Option | Choices |
+|---|---|
+| Right stick turning | snap 30° / snap 45° / smooth / off |
+| Crosshair | laser / dot / the game's / none |
+| HUD (health, ammo, compass) | panel in front / on the left hand / on the right hand |
+| Headset brightness (gamma) | 1.0 ... 1.8 |
+| Left stick moves towards | head / left hand / weapon |
+| Room-scale walking | on / off |
+| Rifles and SMGs | **2 hands**: with one hand only the barrel sinks; **1/2 hands**: they stay level with one hand too |
+| Reload | automatic (an empty magazine reloads by itself) / manual (only with X) |
+| Throw grenades with your arm | on / off |
+| Mounted guns with your hands | on / off |
+| Jeep .30 cal turns with | headset / left stick |
+| Comfort vignette | off / light / full |
+
+Some other settings in `pcvr.ini`: `[vr] hud_distance`, `hud_width`, `hud_down` (HUD panel, metres),
+`[vr] screen_distance`, `screen_width` (virtual screen), `[mohaa] weapon_scale`, `[mohaa] melee_swing` (hand speed in
+m/s for the pistol whip, 0 = off), `[mohaa] gasmask_fov` (size of the gas mask lenses), `[mohaa] aim_deadzone`
+(degrees of hand tremor ignored while aiming, 0 = off), `[comandi] run_threshold` (how far the stick must go to run).
+
+## Known limits of version 0.8
+
+- Only tested with PS VR2 through SteamVR.
+- The game runs in a window on the desktop, which also shows the 3D world (handy for recording videos).
+- Air bubbles in the water of Omaha Beach look out of place in VR (with texture packs more than without).
+
+## Building from source
+
+You need Visual Studio 2022 (C++) and CMake 3.20 or later. The game is 32-bit, so the dll is too:
+
+```
+cmake -S . -B build -A Win32
+cmake --build build --config Release
+```
+
+The result is `build/bin/opengl32.dll` (with `openxr_loader.dll`). `tools/make_release.ps1 -Version x.y` builds it
+and packs the release zip in `dist/`.
+
+## Credits and license
+
+The code of this project is released under the [MIT license](LICENSE). The `opengl32.dll` also contains
+[QindieGL](https://github.com/crystice-softworks/QindieGL) by crystice-softworks (GPLv3,
+`third_party/QindieGL/LICENSE`; our changes are marked `PCVR:` and listed in `third_party/QindieGL/PCVR_PATCH.md`),
+so the dll is distributed under the GPLv3 and its complete source is this repository. The OpenXR loader
+(`openxr_loader.dll`) and headers are by the Khronos Group, Apache 2.0 license (`third_party/openxr/LICENSE`).
+The game belongs to its owners: do not share its files.

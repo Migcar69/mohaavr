@@ -1,0 +1,8682 @@
+// Modulo di Medal of Honor: Allied Assault (EA 2002, versione GOG "War Chest"; id Tech 3 modificato, OpenGL tradotto
+// in Direct3D 9 da QindieGL). Vedi docs/giochi/MOHAA.md. Impostazioni in pcvr.ini, sezioni [mohaa] e [comandi].
+//
+// Come disegna il gioco (catture tests\vr4, tests\arma*): funzioni fisse, modelview nella WORLD (VIEW = identita'),
+// proiezione destrorsa (OpenGL), coordinate del mondo di Quake 3 (Z in alto, 1 unita' ~ 1 pollice).
+//   cielo : draw prospettici con il viewport a profondita' 0.999..1 (skybox attorno alla telecamera)
+//   mondo : draw prospettici con profondita' 0..1; per il BSP la WORLD e' la matrice di vista del gioco
+//   arma  : draw prospettici con profondita' 0..0.3 (RF_DEPTHHACK di Quake 3): modello in prima persona
+//   2D    : proiezione ortografica, un viewport per ogni "widget" dell'interfaccia (mirino: 16x16 al centro)
+// Cosa fa il modulo:
+//   - cielo all'infinito (solo la rotazione della testa);
+//   - arma nella mano destra (o davanti agli occhi con aim = levetta), sempre davanti al mondo (EyesNear);
+//   - mira con la mano: ogni fotogramma scrive gli angoli di vista del client (cl.viewangles in MOHAA.exe) perche' la
+//     vista del gioco (da cui parte il colpo) punti al punto a crosshair_distance lungo la canna; body_transform toglie
+//     dagli occhi la rotazione della vista del gioco rispetto al corpo (il mondo resta fermo, la testa e' libera);
+//   - comandi: azioni = comandi della console del gioco (Cbuf_AddText: "+attackprimary", "reload"...), movimento
+//     analogico scritto nei pulsanti del client (in_forward/in_back/in_moveleft/in_moveright: frazione del fotogramma),
+//     direzione presa dalla testa, dal controller sinistro o dall'arma;
+//   - mirino nostro nel mondo (punto lungo la canna) al posto di quello del gioco;
+//   - r_nocull: niente culling del gioco per direzione di vista (la testa guarda dove il gioco non guarda).
+#include "game.h"
+#include "config.h"
+#include "log.h"
+#include "d3d9_hooks.h"
+#include "capture.h"
+#include "../vr/stereo.h"
+#include "../vr/vrmath.h"
+#include "pk3.h"
+#include <algorithm>
+#include <windows.h>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <string>
+#include <unordered_set>
+#include <vector>
+#include <array>
+#include <cstdlib>
+#include <unordered_map>
+#include <mutex>
+#include <thread>
+#include <atomic>
+
+// variabili d'ambiente delle prove (PCVR_..._LOG...): lette una volta sola e poi dalla cache (per nome, puntatore
+// della stringa). getenv della CRT prende un lock e scorre tutto l'ambiente: chiamato a ogni draw era il 5% del tempo
+// del thread che disegna (tests\perf3, profilo a campioni in m3l3)
+static __declspec(noinline) const char* env_cached(const char* name) {
+    thread_local std::unordered_map<const char*, const char*> cache;
+    auto it = cache.find(name);
+    if (it != cache.end()) return it->second;
+    const char* v = ::getenv(name);
+    cache.emplace(name, v);
+    return v;
+}
+#define getenv(name) env_cached(name)
+
+namespace game {
+
+using pcvr::cfg;
+using pcvr::logf;
+namespace vm = pcvr::vm;
+namespace st = pcvr::stereo;
+
+bool binoc_in_hand();   // binocolo in mano (sotto, fuori dallo spazio anonimo)
+bool binoc_on();        // binocolo disegnato nella mano sinistra in questo fotogramma
+void binoc_aim(pcvr::vm::Vec3& o, pcvr::vm::Vec3& d);   // centro e asse del binocolo (corpo, metri)
+// selezione rapida delle armi (definite piu' avanti, fuori dallo spazio anonimo)
+void wheel_toggle();
+void wpn_diff_probe();
+void tank_probe();
+bool pistol_in_hand_now();
+bool wheel_update(bool grip);
+void wheel_close(const char* why);
+void wheel_release();
+void wheel_preload(IDirect3DDevice9* dev);
+
+namespace {
+
+const float DEG = 57.2957795f, RAD = 0.0174532925f;
+
+float wrap180(float a) {
+    if (!std::isfinite(a)) return 0;
+    if (fabsf(a) > 720) a = fmodf(a, 360.0f);   // con valori enormi il ciclo non finiva (tests\mgy5)
+    while (a > 180) a -= 360;
+    while (a < -180) a += 360;
+    return a;
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// [mohaa] e [comandi] in pcvr.ini
+std::string ini_raw(const char* sec, const char* key, const char* def) {
+    char buf[512];
+    GetPrivateProfileStringA(sec, key, def, buf, sizeof(buf), cfg().ini_path.c_str());
+    std::string v = buf;
+    size_t c = v.find(';');
+    if (c != std::string::npos) v = v.substr(0, c);
+    while (!v.empty() && isspace((unsigned char)v.back())) v.pop_back();
+    size_t i = 0;
+    while (i < v.size() && isspace((unsigned char)v[i])) i++;
+    return v.substr(i);
+}
+std::string ini(const char* key, const char* def = "") { return ini_raw("mohaa", key, def); }
+float ini_f(const char* sec, const char* key, float def) {
+    std::string v = ini_raw(sec, key, "");
+    return v.empty() ? def : (float)atof(v.c_str());
+}
+
+struct Cfg {
+    bool sky_infinite = true;
+    bool terrain_nocull = true;  // cono e dettaglio del terreno dalla testa VR (ter_head_apply), non dalla vista del gioco
+    bool unarmed_head = true;            // senza arma in mano la vista del gioco segue la testa (scale, "usa")
+    int two_hands = 1;                   // armi lunghe: 1 = a una mano la canna scende (serve la sinistra), 0 = anche una mano
+    bool scope = true;                   // mirino del fucile da cecchino: la scena ingrandita nell'oculare
+    float scope_zoom = 4.0f;             // ingrandimento
+    float scope_radius_cm = 2.0f;        // raggio del vetro dell'oculare (il modello del gioco: ~1,7 cm)
+    float scope_eye_cm = 25.0f;          // l'immagine si disegna solo con un occhio entro questa distanza dall'oculare
+    int scope_size = 512;                // lato della texture (pixel)
+    bool auto_reload = true;             // false: col caricatore vuoto l'arma non si ricarica da sola (tasto di ricarica)
+    bool pistol_hide_left = true;        // pistola in mano: braccio sinistro del gioco non disegnato (sta a lato)
+    bool tank_hand = true;               // carro armato: torretta col controller destro, levetta sinistra guida
+    float tank_eye_drop = 0;             // carro armato: occhi piu' in basso della telecamera del gioco (unita'), solo la testa fuori
+    float tank_ready_buzz = 0.7f;        // carro armato: vibrazione del controller destro quando il cannone ha ricaricato (0 = no)
+    bool binoculars = true;              // binocolo: modello del gioco nella mano sinistra, immagine negli oculari
+    float gasmask_fov = 30.0f;           // maschera antigas attaccata al visore: raggio di una lente (gradi; a 45 il bordo era fuori dal campo del visore); 0 = pannello HUD come il gioco
+    float binoc_scale = 0.0f;            // grandezza del binocolo (1 = come il modello del gioco; 0 = oculari all'IPD)
+    float binoc_pitch = 60.0f;           // binocolo girato in giu' rispetto alla mano (gradi)
+    float binoc_hold[3] = {-5.0f, 3.0f, -2.0f};   // punto del modello (cm) che sta nella mano: tubo sinistro
+    bool auto_muzzle = true;             // armi non in tabella: bocca della canna imparata dai vertici del modello
+    bool aim_continuous = true;          // scarto vista-cl aggiornato a ogni fotogramma (ritardo imparato)
+    bool trigger_hold = true;            // mano ferma mentre si preme il grilletto
+    bool barrel_rest = true;             // laser e mira sulla canna a riposo (non segue rinculo e ricarica)
+    bool no_spread = true;               // niente dispersione dei colpi del giocatore (in memoria, gamex86.dll)
+    bool grenade_throw = true;           // granata lanciata col braccio: parte dalla mano con la velocita' del gesto
+    float melee_swing = 2.5f;            // colpo col calcio della pistola: velocita' della mano (m/s) che lo fa partire; 0 = no
+    float grenade_gain = 2.0f;           // velocita' della mano moltiplicata (col controller il braccio va piu' piano)
+    bool roomscale = true;               // passi veri: il personaggio cammina fin dove e' la testa
+    bool shot_from_hand = true;          // il colpo parte dalla bocca dell'arma VR (non dal soldato del gioco)
+    bool use_touch = true;               // "usa" col braccio teso: verso la mano destra (tocchi la porta e stringi)
+    float grip_roll = 0;                 // gradi: rollio della mano destra attorno alla canna (taratura: tara_rollio)
+    float aim_hide_hold = 0.6f;          // levetta sinistra tenuta (s): laser e puntino spenti/accesi; 0 = mai
+    float use_touch_reach = 0.40f;       // mano a piu' di tanti metri dalla testa = braccio teso
+    float aim_deadzone = 0.0f;           // zona morta della rotazione della mano destra (gradi; 0 = spenta)
+    float scope_stabilize = 1.0f;        // mirino: filtro del tremolio della mano (Hz di taglio da fermi; 0 = spento)
+    int trigger_hold_ms = 60;            // dopo lo sparo la mira resta ferma al massimo tanto (prima 300: il laser si
+                                         // bloccava sul punto del colpo, prova dell'utente)
+    bool arm_split = false;              // a due mani il braccio destro disegnato resta con la mano vera, il resto col fucile
+    bool weapon_bob = false;             // oscillazione dell'arma camminando (vm_sway_*, vm_offset_vel_*): false = tolta
+    float sleeve_hide = 25.0f;           // arma puntata in giu' di piu' di tanti gradi: manica nascosta (0 = mai)
+    bool laser_adjust = false;           // sessione di regolazione: levetta destra su/giu' = laser piu' su/giu' (parallelo)
+    bool mg_hands = true;                // mitragliatrici fisse: cubi gialli delle maniglie, si sale/scende e si mira con le mani
+    float mg_zone[4] = {0.80f, 0.10f, -0.05f, 0.12f}; // maniglie: dietro il perno, di lato, in su, lato del cubo (metri)
+    float mg_laser[2] = {0.0f, 0.10f};   // laser della mitragliatrice: avanti e in su dal perno (metri)
+    bool mg_jeep_stick = false;          // .30 della jeep: l'anello attorno a te gira con la levetta sinistra (false: col visore)
+    float mg_jeep_speed = 90;            // gradi al secondo con la levetta sinistra tutta spinta
+    bool recenter_on_load = true;        // ricentro quando compare un livello o un salvataggio caricato
+    bool sprites = true;                 // billboard (alberi lontani) girati verso la testa invece che verso la vista del gioco
+    bool eye_comp = true;                // toglie lo spostamento della telecamera del gioco con la mira (occhi del modello)
+    bool nocull = true;                  // r_nocull 1: il gioco non scarta quello che e' fuori dalla sua vista
+    bool cull_head = true;               // il gioco scarta con un cono attorno alla testa (non nocull): meno draw
+    std::string crosshair = "laser";     // laser | punto | gioco | no
+    float crosshair_distance = 20;       // metri (mira con la mano: il gioco mira al punto a questa distanza sulla canna)
+    float crosshair_size = 0.25f;        // gradi (raggio del punto)
+    float laser_beam = 0.6f;             // laser: opacita' del raggio (0 = solo il punto)
+    bool aim_hand = true;                // mano | levetta
+    float grip[3] = {4.4f, -7.8f, 4.2f}; // armi sconosciute: mano destra nello spazio della vista del gioco (unita' del gioco)
+    float grip_pitch = 0;                // gradi: canna del modello inclinata (+ = in su), da togliere
+    float weapon_scale = 1;
+    // comandi
+    bool controllers = true;
+    std::string turn = "scatti";         // scatti | continua
+    float snap_deg = 30, turn_speed = 120, pitch_speed = 90;
+    std::string move_dir = "testa";      // testa | mano_sinistra | arma
+    float deadzone = 0.15f, run_threshold = 0.7f;
+    std::string walk_cmd = "+speed";     // tenuto quando la levetta e' poco inclinata (camminare)
+    bool walk_when_held = true;          // il comando sopra fa camminare quando e' tenuto (MOHAA: corsa predefinita)
+    float vignette_move = 0.0f, vignette_turn = 0.0f;
+    float recenter_hold = 0.8f;
+    std::string r_stick_tap = "savegame quick";   // levetta destra premuta e lasciata prima di recenter_hold
+    bool log_input = false;
+} C;
+
+// ------------------------------------------------------------------------------------------------------------
+// MOHAA.exe (GOG, base 0x400000): indirizzi trovati con tools\pe_xref.py (vedi docs/giochi/MOHAA.md). Ogni
+// indirizzo si usa solo se i byte del codice attorno sono quelli attesi (un exe diverso spegne la funzione).
+struct KButton { int down[2]; unsigned downtime, msec; int active, wasPressed; };
+struct CVar { const char* name; char* string; char* reset; char* latched; int flags, modified, modcount; float value; int integer; };
+
+namespace eng {
+bool ok = false;
+void (*Cbuf_AddText)(const char*) = nullptr;
+void (*Sys_QueEvent)(int time, int type, int value, int value2, int ptrLength, void* ptr) = nullptr;   // SE_KEY 1, SE_MOUSE 3
+const int SE_KEY = 1, SE_MOUSE = 3, K_MOUSE1 = 181;
+float* viewangles = nullptr;          // cl.viewangles: [0] beccheggio (+ = in giu'), [1] imbardata (+ = a sinistra), [2] rollio
+KButton *k_forward = nullptr, *k_back = nullptr, *k_left = nullptr, *k_right = nullptr;
+int* frame_msec = nullptr;
+CVar** r_nocull = nullptr;
+int* cursor = nullptr;
+bool nodecull_ok = false;
+CVar** ter_cull = nullptr;   // cvar ter_cull (registrato a 0x4D637D, letto da 0x4D37F5)   // codice di R_RecursiveWorldNode come atteso (vedi world_node_cull)
+
+// Il gioco scarta i nodi della mappa (BSP: superfici, modelli statici) fuori dal suo frustum, che segue la mira e non
+// la testa: in R_AddWorldSurfaces (0x4C01A8: call R_RecursiveWorldNode con planeBits 0x0F/0x1F in edx) r_nocull non
+// conta. Con nocull = 1 i planeBits diventano 0 (xor edx,edx): niente scarto per frustum dei nodi. Solo in memoria,
+// sul processo in esecuzione; l'exe sul disco non cambia. false = byte diversi (altra versione): non si tocca.
+bool world_node_cull(bool cull) {
+    if (!nodecull_ok) return false;
+    BYTE* a = (BYTE*)0x4C01A0;
+    static const BYTE orig[8] = {0x1B, 0xD2, 0x83, 0xE2, 0x10, 0x83, 0xC2, 0x0F};
+    static const BYTE none[8] = {0x31, 0xD2, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
+    DWORD old;
+    if (!VirtualProtect(a, 8, PAGE_EXECUTE_READWRITE, &old)) return false;
+    memcpy(a, cull ? orig : none, 8);
+    VirtualProtect(a, 8, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), a, 8);
+    return true;
+}                // posizione del mouse del client/menu (pixel del backbuffer): x, y
+
+// Dispersione dei colpi del giocatore ([mohaa] no_spread = 1, chiesto dall'utente): nel codice di sparo delle armi
+// (gamex86.dll, Weapon::Shoot, firetype bullet) la dispersione (bulletspread min/max interpolati con la velocita',
+// per firespreadmult...) si calcola solo se il proprietario dell'arma e' un client: "je" a 0x3116987B (RVA 0x16987B)
+// che la salta per gli altri (nemici: dispersione 0 qui, la loro precisione e' altrove). Diventa un salto sempre:
+// dispersione 0 per il giocatore con tutte le armi a proiettile. Solo in memoria, controllata a ogni fotogramma.
+// Byte diversi (altra versione): non si tocca.
+int no_spread_patch() {   // 1 = applicata ora, 0 = niente da fare, -1 = codice diverso
+    // a ogni fotogramma: il gioco ricarica gamex86.dll a ogni caricamento (anche del salvataggio rapido), spesso allo
+    // stesso indirizzo, e la modifica sparisce (prima si guardava solo se cambiava l'indirizzo: dopo il primo
+    // caricamento la dispersione tornava)
+    static int bad_logged = 0;
+    HMODULE g = GetModuleHandleA("gamex86.dll");
+    if (!g) return 0;
+    BYTE* a = (BYTE*)g + 0x16987B;
+    static const BYTE orig[6] = {0x0F, 0x84, 0xC6, 0x01, 0x00, 0x00};   // je +0x1C6 (-> 0x31169A47)
+    static const BYTE jmp[6] = {0xE9, 0xC7, 0x01, 0x00, 0x00, 0x90};    // jmp +0x1C7 (stesso bersaglio), nop
+    __try {
+        if (memcmp(a, jmp, 6) == 0) return 0;   // gia' fatto
+        if (memcmp(a, orig, 6) != 0) return bad_logged++ ? 0 : -1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return bad_logged++ ? 0 : -1; }
+    DWORD old;
+    if (!VirtualProtect(a, 6, PAGE_EXECUTE_READWRITE, &old)) return -1;
+    memcpy(a, jmp, 6);
+    VirtualProtect(a, 6, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), a, 6);
+    if (getenv("PCVR_FWD_VIEW")) {   // prova: Weapon::GetMuzzlePosition usa sempre la direzione della vista
+        BYTE* b = (BYTE*)g + 0x168C1C;
+        if (b[0] == 0x74 && b[1] == 0x58 && VirtualProtect(b, 2, PAGE_EXECUTE_READWRITE, &old)) {
+            b[0] = 0x90; b[1] = 0x90;
+            VirtualProtect(b, 2, old, &old);
+            FlushInstructionCache(GetCurrentProcess(), b, 2);
+            logf("mohaa: (prova) direzione del colpo dalla vista forzata");
+        }
+    }
+    return 1;
+}
+
+// Ricarica manuale (opzione "Reload: manual", richiesta dell'utente 14-12). La condizione RELOAD dello stato del torso
+// (global/mike_torso.st; CondReload a gamex86 0x3112CEC0) e' vera se Weapon::ShouldReload (0x3116CBF0) e ci sono
+// munizioni. ShouldReload: Weapon+0x4C8 ("deve ricaricare": lo mette il comando reload e anche l'ultimo colpo) oppure
+// caricatore (+0x554) con 0 colpi (+0x55C) e munizioni di riserva (0x3116A580, thiscall con modo 0). Azzerare solo
+// +0x4C8 non bastava (tests\autoric4: ricarica partita lo stesso dal caricatore vuoto). La funzione diventa un salto a
+// should_reload_hook: per le armi del giocatore (Entity+0x3F0 = giocatore), granate escluse, con la ricarica manuale
+// risponde 0 finche' la mod non ha mandato "reload" da meno di 1,5 s; altrimenti fa quello che faceva il gioco.
+ULONGLONG reload_t = 0;   // ultimo "reload" mandato dalla mod (ricarica manuale)
+int __fastcall should_reload_hook(BYTE* w) {
+    HMODULE g = GetModuleHandleA("gamex86.dll");
+    __try {
+        bool block = false;
+        if (!C.auto_reload && GetTickCount64() - reload_t >= 1500) {
+            const BYTE* gl = (const BYTE*)g + 0x215718;
+            const BYTE* ge = *(const BYTE* const*)(gl + 0x90);
+            const BYTE* pl = ge ? *(const BYTE* const*)(ge + 0x308) : nullptr;
+            if (pl && *(const BYTE* const*)(w + 0x3F0) == pl) {
+                const BYTE* sd = *(const BYTE* const*)(w + 0x4D4);
+                const char* t = sd ? *(const char* const*)sd : nullptr;
+                block = !(t && !_stricmp(t, "grenade"));
+            }
+        }
+        if (*(const int*)(w + 0x4C8)) return block ? 0 : 1;
+        if (*(const int*)(w + 0x554) && !*(const int*)(w + 0x55C)) {
+            if (block) return 0;
+            typedef int(__thiscall * AmmoAvail)(BYTE*, int);
+            return ((AmmoAvail)((BYTE*)g + 0x16A580))(w, 0) ? 1 : 0;
+        }
+        return 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
+
+int reload_patch() {   // 1 = applicata ora, 0 = niente da fare, -1 = codice diverso
+    static int bad_logged = 0;
+    HMODULE g = GetModuleHandleA("gamex86.dll");
+    if (!g) return 0;
+    BYTE* a = (BYTE*)g + 0x16CBF0;
+    static const BYTE orig[6] = {0x8B, 0x81, 0xC8, 0x04, 0x00, 0x00};   // mov eax, [ecx+0x4C8]
+    BYTE jmp[6] = {0xE9, 0, 0, 0, 0, 0x90};
+    int32_t rel = (int32_t)((BYTE*)&should_reload_hook - (a + 5));
+    memcpy(jmp + 1, &rel, 4);
+    __try {
+        if (memcmp(a, jmp, 6) == 0) return 0;
+        if (memcmp(a, orig, 6) != 0) return bad_logged++ ? 0 : -1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return bad_logged++ ? 0 : -1; }
+    DWORD old;
+    if (!VirtualProtect(a, 6, PAGE_EXECUTE_READWRITE, &old)) return -1;
+    memcpy(a, jmp, 6);
+    VirtualProtect(a, 6, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), a, 6);
+    return 1;
+}
+
+bool bytes_at(uintptr_t a, const char* hex) {
+    const BYTE* p = (const BYTE*)a;
+    for (const char* h = hex; h[0] && h[1]; h += 2) {
+        unsigned v;
+        sscanf(h, "%2x", &v);
+        if (*p++ != (BYTE)v) return false;
+    }
+    return true;
+}
+
+
+void init() {
+    HMODULE exe = GetModuleHandleW(nullptr);
+    if ((uintptr_t)exe != 0x400000) { logf("mohaa: exe a %p, non a 0x400000: niente accesso al motore", exe); return; }
+    __try {
+        // Cbuf_AddText(const char*): mov edx,[esp+4]; push esi; push edi; mov edi,edx; or ecx,-1
+        bool cb = bytes_at(0x44BF80, "8B54240456578BFA83C9FF");
+        // CL_AdjustAngles: fstp [cl.viewangles+4] / [cl.viewangles]
+        bool va = bytes_at(0x434276, "D91D180B1001") && bytes_at(0x4342B9, "D91D140B1001");
+        // CL_KeyMove: push in_forward / in_back (0x12F6FE0 / 0x12F70C0), in_moveright / in_moveleft
+        bool km = bytes_at(0x4343B0, "68E06F2F01") && bytes_at(0x4343CB, "68C0702F01") &&
+                  bytes_at(0x434336, "68A0702F01") && bytes_at(0x434353, "6840702F01");
+        // CL_KeyState: frame_msec
+        bool fm = bytes_at(0x433D36, "8B15D86F2F01");
+        // r_nocull = ri.Cvar_Get(...) in R_Register
+        bool nc = bytes_at(0x48E527, "68F09A5500") && bytes_at(0x48E541, "A3B46C3E01");
+        // Sys_QueEvent: mov ecx,[eventHead]; mov edx,[eventTail]
+        bool qe = bytes_at(0x482640, "8B0D448FCC008B152077CC00");
+        // funzione che legge la posizione del mouse del client: mov ecx,[0x10FFDEC] ... mov edx,[0x10FFDF0]
+        bool cu = bytes_at(0x434428, "8B0DECFD0F01") && bytes_at(0x434438, "8B15F0FD0F01");
+        if (cu) cursor = (int*)0x10FFDEC;
+        if (bytes_at(0x4D637D, "6848405600") && bytes_at(0x4D6399, "A3DC762F01") && bytes_at(0x4D37F5, "A1DC762F01"))
+            ter_cull = (CVar**)0x12F76DC;
+        nodecull_ok = bytes_at(0x4C0198, "8B15D0453101F7DA1BD283E21083C20FE853000000");
+        if (cb) Cbuf_AddText = (void (*)(const char*))0x44BF80;
+        if (qe) Sys_QueEvent = (void (*)(int, int, int, int, int, void*))0x482640;
+        if (va) viewangles = (float*)0x1100B14;
+        if (km) {
+            k_forward = (KButton*)0x12F6FE0; k_back = (KButton*)0x12F70C0;
+            k_right = (KButton*)0x12F70A0; k_left = (KButton*)0x12F7040;
+        }
+        if (fm) frame_msec = (int*)0x12F6FD8;
+        if (nc) r_nocull = (CVar**)0x13E6CB4;
+        ok = cb && va;
+        logf("mohaa: motore: Cbuf_AddText %d, Sys_QueEvent %d, cl.viewangles %d, pulsanti di movimento %d, frame_msec %d, r_nocull %d, cursore %d",
+             cb, qe, va, km, fm, nc, cu);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        logf("mohaa: motore non riconosciuto (eccezione leggendo l'exe)");
+    }
+}
+
+void key(int k, bool down) {
+    if (Sys_QueEvent) Sys_QueEvent(0, SE_KEY, k, down ? 1 : 0, 0, nullptr);
+}
+void mouse(int dx, int dy) {
+    if (Sys_QueEvent && (dx || dy)) Sys_QueEvent(0, SE_MOUSE, dx, dy, 0, nullptr);
+}
+
+void cmd(const char* text) {
+    if (!Cbuf_AddText) return;
+    if (!strncmp(text, "reload", 6)) reload_t = GetTickCount64();
+    std::string s = text;
+    if (s.empty() || s.back() != '\n') s += '\n';
+    Cbuf_AddText(s.c_str());
+}
+}  // namespace eng
+
+// ------------------------------------------------------------------------------------------------------------
+// Vista del gioco. La WORLD dei draw del BSP e' la matrice di vista (Quake 3 -> telecamera OpenGL). Si cerca una volta
+// (dopo i primi fotogrammi in partita) dove il renderer tiene questa matrice nella memoria dell'exe
+// (backEnd.viewParms.world.modelMatrix): da li' ogni draw sa la vista del fotogramma corrente.
+struct ViewFinder {
+    std::vector<vm::Mat4> frame_worlds;   // WORLD dei draw del mondo nel fotogramma
+    std::vector<uintptr_t> cand;
+    std::vector<unsigned> hits;
+    unsigned frames_checked = 0, world_draws = 0;
+    uintptr_t addr = 0;
+    int scans = 0;
+    bool known_tried = false;
+} VF;
+
+vm::Mat4 g_view = vm::Mat4::identity();   // vista del gioco (mondo -> telecamera OpenGL) del fotogramma corrente
+bool g_have_view = false;
+vm::Mat4 g_last_mode = vm::Mat4::identity();
+bool g_have_mode = false;
+
+bool same12(const float* a, const float* b) { return memcmp(a, b, 12 * sizeof(float)) == 0; }
+
+int scan_floats(const float* want, uintptr_t* out, int max) {
+    // .data/.bss dell'exe
+    uintptr_t lo = 0x541000, hi = 0x541000 + 0xEA716D;
+    int n = 0;
+    __try {
+        for (uintptr_t a = lo; a + 64 <= hi && n < max; a += 4)
+            if (*(const float*)a == want[0] && same12((const float*)a, want)) out[n++] = a;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return n;
+}
+
+// prove: coppie (a, b) consecutive, come int o come float (bit 0 dell'indirizzo = float)
+int find_pairs(float a, float b, uintptr_t* out, int max) {
+    uintptr_t lo = 0x541000, hi = 0x541000 + 0xEA716D;
+    int n = 0, ia = (int)a, ib = (int)b;
+    __try {
+        for (uintptr_t p = lo; p + 8 <= hi && n < max; p += 4) {
+            const int* q = (const int*)p;
+            const float* f = (const float*)p;
+            if (q[0] == ia && q[1] == ib && (ia || ib)) out[n++] = p;
+            else if (f[0] == a && f[1] == b && (a != 0 || b != 0)) out[n++] = p | 1;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return n;
+}
+
+// prove: istantanea della memoria dei dati e confronto (posti che cambiano di dx, con il successivo di dy)
+std::vector<BYTE> g_snap;
+int diff_scan(const BYTE* old, float dx, float dy, uintptr_t* out, int max) {
+    uintptr_t lo = 0x541000, hi = 0x541000 + 0xEA716D;
+    int n = 0;
+    __try {
+        for (uintptr_t p = lo; p + 8 <= hi && n < max; p += 4) {
+            const int* q = (const int*)p; const int* o = (const int*)(old + (p - lo));
+            const float* f = (const float*)p; const float* of = (const float*)(old + (p - lo));
+            if (q[0] - o[0] == (int)dx && q[1] - o[1] == (int)dy && (dx != 0 || dy != 0)) out[n++] = p;
+            else if (fabsf((f[0] - of[0]) - dx) < 0.01f && fabsf((f[1] - of[1]) - dy) < 0.01f && (dx != 0 || dy != 0) &&
+                     fabsf(f[0]) < 1e6f && fabsf(f[1]) < 1e6f) out[n++] = p | 1;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return n;
+}
+bool copy_region(BYTE* dst) {
+    __try { memcpy(dst, (const void*)0x541000, 0xEA716C); return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+void static_snap(bool take, float dx, float dy) {
+    if (take) {
+        g_snap.resize(0xEA716C);
+        logf("mohaa: (prova) istantanea della memoria %s", copy_region(g_snap.data()) ? "presa" : "fallita");
+        return;
+    }
+    if (g_snap.empty()) return;
+    uintptr_t out[64];
+    int n = diff_scan(g_snap.data(), dx, dy, out, 64);
+    std::string l;
+    for (int i = 0; i < n; i++) { char t[24]; sprintf(t, " %08X%s", (unsigned)(out[i] & ~1u), (out[i] & 1) ? "f" : "i"); l += t; }
+    logf("mohaa: (prova) cambiati di %.1f %.1f: %d posti:%s", dx, dy, n, l.c_str());
+}
+
+// Indirizzo trovato in tutte le prove (m1l1, m1l2a, m2l1, m5l1a): backEnd.viewParms.world.modelMatrix. Si prova
+// per primo (confermato dai draw del mondo come i posti trovati con la ricerca).
+const uintptr_t VF_KNOWN = 0x137F53C;
+
+void vf_seed_known() {
+    VF.cand.assign(1, VF_KNOWN);
+    VF.hits.assign(1, 0);
+    VF.frames_checked = 0;
+    VF.world_draws = 0;
+    logf("mohaa: matrice di vista: provo l'indirizzo noto %08X", (unsigned)VF_KNOWN);
+}
+
+void vf_scan(const std::vector<vm::Mat4>& ms) {
+    VF.cand.clear();
+    VF.hits.clear();
+    VF.scans++;
+    uintptr_t found[32];
+    int n = 0;
+    for (const auto& m : ms) n += scan_floats(&m.m[0][0], found + n, 32 - n);
+    VF.cand.assign(found, found + n);
+    VF.hits.assign(VF.cand.size(), 0);
+    VF.frames_checked = 0;
+    VF.world_draws = 0;
+    std::string s;
+    for (auto a : VF.cand) { char b[16]; sprintf(b, " %08X", (unsigned)a); s += b; }
+    if (VF.scans <= 5 || VF.scans % 50 == 0)
+        logf("mohaa: matrice di vista cercata nella memoria dell'exe (%d matrici, ricerca %d): %d posti%s", (int)ms.size(),
+             VF.scans, (int)VF.cand.size(), s.c_str());
+}
+
+// matrice di vista corrente dalla memoria (se trovata)
+bool vf_read(vm::Mat4& out) {
+    if (!VF.addr) return false;
+    memcpy(out.m, (const void*)VF.addr, sizeof(out.m));
+    return true;
+}
+
+// dalla vista: avanti/destra/su nel mondo di Quake 3; imbardata e beccheggio come gli angoli del gioco (gradi)
+struct ViewAxes { vm::Vec3 f, r, u; float yaw, pitch; };
+ViewAxes axes_of(const vm::Mat4& w) {
+    ViewAxes a;
+    a.r = {w.m[0][0], w.m[1][0], w.m[2][0]};
+    a.u = {w.m[0][1], w.m[1][1], w.m[2][1]};
+    a.f = {-w.m[0][2], -w.m[1][2], -w.m[2][2]};
+    a.yaw = atan2f(a.f.y, a.f.x) * DEG;
+    a.pitch = -asinf((std::max)(-1.0f, (std::min)(1.0f, a.f.z))) * DEG;
+    return a;
+}
+float dot(const vm::Vec3& a, const vm::Vec3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+
+// ------------------------------------------------------------------------------------------------------------
+// Corpo e mira con la mano. Il corpo ha un'imbardata nel mondo del gioco (gradi di Quake 3, + = a sinistra), che cambia
+// solo con la levetta destra. body_transform porta lo spazio della telecamera del gioco (sinistrorso) nello spazio del
+// corpo: cosi' negli occhi il mondo e' fermo qualunque cosa faccia la vista del gioco (mira, rinculo, inclinazione).
+struct Aim {
+    bool init = false;
+    float body_yaw = 0;           // gradi, mondo del gioco
+    bool active = false;          // body_transform attiva in questo fotogramma
+    float tgt_yaw = 0, tgt_pitch = 0;   // direzione voluta nel mondo del gioco (gradi)
+    bool have_tgt = false;
+    int big_turn = 0;             // fotogrammi di fila con la vista del gioco a piu' di 60 gradi dalla mira
+    bool head_aim = false;        // vista del gioco dalla testa (nessuna arma in mano)
+    int no_follow = 0;            // fotogrammi in cui la vista del gioco non segue la mira (telecamera del gioco)
+    int tgt_jump = 0;             // fotogrammi di tolleranza dopo un salto della mira voluta
+    int frames_2d = 0;            // fotogrammi senza mondo di fila
+} A;
+bool mg_mounted();   // sulla mitragliatrice fissa (sotto)
+bool tank_on();      // alla guida del carro armato (sotto)
+void tank_reset();
+void tank_pos_log();
+void tank_write_aim();
+bool tank_eye_off(float view_yaw, vm::Vec3& o);
+void mg_write_aim();
+bool mg_aim_direct();
+void mg_body_offset(vm::Mat4& b, const vm::Mat4& view);
+
+vm::Mat4 body_from_view(const vm::Mat4& view) {
+    ViewAxes a = axes_of(view);
+    float y = A.body_yaw * RAD;
+    vm::Vec3 fb{cosf(y), sinf(y), 0}, rb{sinf(y), -cosf(y), 0}, ub{0, 0, 1};
+    const vm::Vec3* ca[3] = {&a.r, &a.u, &a.f};   // assi della telecamera sinistrorsa (x destra, y su, z avanti)
+    const vm::Vec3* ba[3] = {&rb, &ub, &fb};
+    vm::Mat4 b = vm::Mat4::identity();
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) b.m[i][j] = dot(*ca[i], *ba[j]);
+    return b;
+}
+
+// posizione della telecamera nel mondo da una matrice di vista: -t * R^T
+vm::Vec3 cam_pos(const vm::Mat4& v) {
+    float p[3] = {0, 0, 0};
+    for (int k = 0; k < 3; k++) for (int j = 0; j < 3; j++) p[k] -= v.m[3][j] * v.m[k][j];
+    return {p[0], p[1], p[2]};
+}
+vm::Vec3 g_last_cam;
+int g_noweapon = 0;   // fotogrammi 3D di fila senza il modello dell'arma
+bool g_view_vf = false;   // g_view di questo fotogramma letta dalla memoria del renderer (non ripiego)
+// la vista in memoria corrisponde ai draw del mondo dell'ultimo fotogramma (all'inizio del training resta un valore
+// vecchio finche' la vista non cambia: allora si usa la matrice piu' frequente fra i draw)
+bool g_vf_trusted = true;
+bool g_vf_match = false;  // ... e in questo fotogramma
+int g_vf_n = 0, g_mode_n = 0;   // draw del mondo con la vista in memoria / con la matrice piu' frequente
+bool g_have_last_cam = false;
+// vista dalla memoria al primo draw 3D: quando si viene colpiti (seminterrato di m1l2a, nemico che spara) in quel
+// momento la memoria ha ancora l'orientamento di un modello (telecamera "a" 480 95 5 con il giocatore a 1902 4106
+// -430; a fine fotogramma la memoria e' di nuovo giusta). Presa per vista, cambiava lo scarto vista-cl di 90 gradi:
+// cl.viewangles girato, mira sospesa e corpo reinizializzato ogni 2 s mentre ti sparano (tests\hit4). Lontana dalla
+// telecamera dell'ultimo fotogramma: si usa il ripiego (vista del fotogramma prima); a fine fotogramma la vista si
+// prende dalla memoria se corrisponde ai draw del mondo (caricamenti, salti: un fotogramma di ripiego). Un controllo
+// al primo draw del mondo non serve: la memoria ha la matrice del draw in corso, modello compreso
+// Telecamera vera del fotogramma: tr.viewParms.or.origin del renderer (MOHAA.exe 0x131474C, letta anche dalla
+// preparazione del terreno a 0x4D3648). Una matrice e' la vista solo se la sua telecamera e' li' (entro 4 unita').
+// Serve perche' i pezzi di mappa mossi come entita' senza rotazione (bunker di m3l1b: 269 draw con origine 1696 -1268
+// 320) hanno come WORLD la vista traslata: uguale alla memoria al loro draw e anche la piu' frequente. Presa per vista,
+// l'orientamento era giusto ma la telecamera era a 50 m: niente cubi gialli alle mitragliatrici (prova dell'utente
+// 13/12/2026, tests\mgcubi1..4), testa nel mondo, colpo dalla mano e passi veri spostati.
+bool view_origin(vm::Vec3& o) {
+    __try {
+        const float* f = (const float*)0x131474C;
+        if (!std::isfinite(f[0]) || !std::isfinite(f[1]) || !std::isfinite(f[2])) return false;
+        if (f[0] == 0 && f[1] == 0 && f[2] == 0) return false;
+        o = vm::Vec3{f[0], f[1], f[2]};
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+// 1 = la telecamera di m e' quella vera, 0 = no, -1 = non si sa (telecamera vera non leggibile)
+int view_is_camera(const vm::Mat4& m) {
+    vm::Vec3 o;
+    if (!view_origin(o)) return -1;
+    vm::Vec3 c = cam_pos(m);
+    float dx = c.x - o.x, dy = c.y - o.y, dz = c.z - o.z;
+    return dx * dx + dy * dy + dz * dz < 4.0f * 4.0f ? 1 : 0;
+}
+bool vf_read_view(vm::Mat4& m) {
+    if (!vf_read(m)) return false;
+    int vc = view_is_camera(m);
+    if (vc >= 0) return vc == 1;
+    if (!g_have_last_cam) return true;
+    vm::Vec3 c = cam_pos(m);
+    float dx = c.x - g_last_cam.x, dy = c.y - g_last_cam.y, dz = c.z - g_last_cam.z;
+    return dx * dx + dy * dy + dz * dz < 128.0f * 128.0f;
+}
+// Vista del fotogramma dal backend del renderer: backEnd.viewParms.world.modelMatrix (0x137F394; la matrice del BSP sta
+// anche in tr.viewParms.world.modelMatrix 0x131447C e, al draw del BSP, nella memoria VF 0x137F53C = backEnd.or:
+// ricerca in tests\ruote10; 0x1314804 dedotto dall'origine 0x131474C era sbagliato). E' ferma per tutta la scena, mentre la memoria
+// VF al primo draw ha ancora la matrice del modello in disegno: col ripiego (vista del fotogramma prima) i modelli
+// disegnati prima del BSP avevano negli occhi una vista diversa dai draw dopo. Camion Opel di m4l2 (prova dell'utente
+// 13/12/2026, tests\ruote1..8): il draw 0 e' tutte le ruote con una texture chiara 16x16, ridisegnate subito dopo
+// con le texture vere (stessi vertici e matrici): nel 2D le vere le coprono (profondita' uguale), negli occhi i bordi
+// bianchi spuntavano fuori. Usata solo se nei fotogrammi prima era uguale alla WORLD del BSP (g_bev_ok).
+int g_bev_ok = 0;
+bool bev_read(vm::Mat4& m) {
+    __try { memcpy(m.m, (const void*)0x137F394, sizeof(m.m)); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    for (int i = 0; i < 16; i++) if (!std::isfinite((&m.m[0][0])[i])) return false;
+    return true;
+}
+// vista per il primo draw 3D del fotogramma: backend (se confermato), memoria VF, ripiego
+void view_fallback();
+void take_frame_view() {
+    vm::Mat4 m;
+    if (g_bev_ok > 0 && bev_read(m) && view_is_camera(m) == 1) { g_view = m; g_have_view = true; g_view_vf = true; return; }
+    if (g_vf_trusted && vf_read_view(m)) { g_view = m; g_have_view = true; g_view_vf = true; return; }
+    view_fallback();
+}
+// a un draw del BSP con la vista vera (WORLD = memoria VF, telecamera vera): il backend e' uguale?
+extern int g_frame_no;
+void bev_check(const vm::Mat4& W) {
+    static int last_frame = -1, said = 0;
+    if (last_frame == g_frame_no) return;
+    vm::Mat4 m, b;
+    if (!vf_read(m) || !same12(&m.m[0][0], &W.m[0][0]) || view_is_camera(m) != 1) return;
+    last_frame = g_frame_no;
+    bool eq = bev_read(b) && same12(&b.m[0][0], &W.m[0][0]);
+    if (eq) { if (g_bev_ok < 1000) g_bev_ok++; if (g_bev_ok == 1 && said++ < 3) logf("mohaa: vista del backend (0x137F394) = vista del BSP: usata dal primo draw"); }
+    else { if (g_bev_ok > 0 && said++ < 6) logf("mohaa: vista del backend diversa da quella del BSP: non usata"); g_bev_ok = 0; }
+}
+
+// Ripiego quando la memoria al primo draw non e' la vista (ha la matrice del modello in disegno): la vista confermata
+// del fotogramma prima, non la matrice piu' frequente. Stanza di m2l2a (prova dell'utente 12/12/2026, tests\bianco*):
+// primo draw un modello e matrice piu' frequente quella di un modello in scala 0,008 (19 draw contro i 13 del BSP):
+// occhi fuori dalla stanza, tutto del colore della nebbia. La piu' frequente resta l'ultimo ripiego.
+vm::Mat4 g_prev_view = vm::Mat4::identity();
+bool g_have_prev_view = false;
+void view_fallback() {
+    if (g_have_prev_view) g_view = g_prev_view;
+    else if (g_have_mode) g_view = g_last_mode;
+    else return;
+    g_have_view = true;
+}
+
+// La telecamera del gioco sta sugli occhi del modello del soldato, che si piega con la mira: abbassando la mira va
+// avanti, alzandola indietro (tests\posa2, training, in piedi: unita' rispetto alla mira orizzontale, lungo la
+// direzione orizzontale della vista e in su). Con la mira della mano il mondo si muoveva con la mano: si tolgono questi
+// spostamenti, cosi' l'origine del corpo resta ferma.
+struct EyeShift { float pitch, fwd, up; };
+const EyeShift g_eye_shift[] = {
+    {-90, -9.6f, -3.0f}, {-78.86f, -8.7f, -2.4f}, {-68.8f, -7.7f, -1.8f}, {-58.77f, -6.7f, -1.3f}, {-48.77f, -5.6f, -0.9f},
+    {-38.81f, -4.5f, -0.6f}, {-28.89f, -3.4f, -0.3f}, {-19.0f, -2.3f, -0.1f}, {-9.14f, -1.2f, 0}, {0.7f, 0, 0},
+    {10.52f, 2.3f, -0.1f}, {20.32f, 4.5f, -0.3f}, {30.12f, 6.7f, -0.7f}, {39.9f, 8.9f, -1.2f}, {49.7f, 11.0f, -1.9f},
+    {59.5f, 13.1f, -2.8f}, {69.31f, 15.1f, -3.7f}, {79.14f, 17.0f, -4.9f}, {90, 19.0f, -6.3f}};
+
+// accovacciati lo spostamento e' circa il 59% (tests\posa4); la scala passa da 1 a 0.59 in ~0.3 s, come la telecamera
+float g_eye_scale = 1;
+const float EYE_SCALE_CROUCH = 0.59f;
+
+void eye_shift(float pitch, float& fwd, float& up) {
+    const int n = sizeof(g_eye_shift) / sizeof(g_eye_shift[0]);
+    if (pitch <= g_eye_shift[0].pitch) { fwd = g_eye_shift[0].fwd; up = g_eye_shift[0].up; return; }
+    for (int i = 1; i < n; i++) {
+        if (pitch <= g_eye_shift[i].pitch) {
+            const EyeShift &a = g_eye_shift[i - 1], &b = g_eye_shift[i];
+            float t = (pitch - a.pitch) / (b.pitch - a.pitch);
+            fwd = a.fwd + (b.fwd - a.fwd) * t;
+            up = a.up + (b.up - a.up) * t;
+            return;
+        }
+    }
+    fwd = g_eye_shift[n - 1].fwd; up = g_eye_shift[n - 1].up;
+}
+
+// dallo spazio della telecamera del gioco allo spazio del corpo, con lo spostamento degli occhi del modello tolto
+vm::Mat4 body_full(const vm::Mat4& view) {
+    vm::Mat4 b = body_from_view(view);
+    // sulla mitragliatrice la telecamera gira attorno al perno (niente spostamento degli occhi del modello) e il corpo
+    // e' spostato in modo che le maniglie restino nelle mani al momento della salita
+    if (mg_mounted()) { mg_body_offset(b, view); return b; }
+    ViewAxes a = axes_of(view);
+    if (tank_on()) {
+        // carro: la telecamera del gioco sta 79 unita' (2 m) davanti al perno della torretta e gira con lei (tests\tank3:
+        // 1,3 m di lato fra torretta a 70 e a 31 gradi). Gli occhi vanno sul perno, al centro della torretta
+        vm::Vec3 o;
+        if (tank_eye_off(a.yaw, o)) {
+            float y = A.body_yaw * RAD;
+            vm::Vec3 fb{cosf(y), sinf(y), 0}, rb{sinf(y), -cosf(y), 0};
+            b.m[3][0] = dot(o, rb); b.m[3][1] = o.z; b.m[3][2] = dot(o, fb);
+        }
+        return b;
+    }
+    if (!C.eye_comp) return b;
+    float fwd = 0, up = 0;
+    eye_shift(a.pitch, fwd, up);
+    fwd *= g_eye_scale; up *= g_eye_scale;
+    float y = A.body_yaw * RAD, vy = a.yaw * RAD;
+    vm::Vec3 fb{cosf(y), sinf(y), 0}, rb{sinf(y), -cosf(y), 0};
+    vm::Vec3 o{cosf(vy) * fwd, sinf(vy) * fwd, up};   // spostamento della telecamera nel mondo
+    // un punto alla telecamera finisce a +o nello spazio del corpo (l'origine del corpo e' la telecamera senza spostamento)
+    b.m[3][0] = dot(o, rb); b.m[3][1] = o.z; b.m[3][2] = dot(o, fb);
+    return b;
+}
+
+// inversa di una trasformazione rigida (rotazione + traslazione, vettori riga)
+vm::Mat4 rigid_inverse(const vm::Mat4& m) {
+    vm::Mat4 r = vm::Mat4::identity();
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) r.m[i][j] = m.m[j][i];
+    for (int j = 0; j < 3; j++) r.m[3][j] = -(m.m[3][0] * r.m[0][j] + m.m[3][1] * r.m[1][j] + m.m[3][2] * r.m[2][j]);
+    return r;
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// Fotogramma (classificazione dei draw)
+struct Frame {
+    int sky = 0, world = 0, weapon = 0, cross = 0, hud = 0, sprites = 0;
+} F, F_last;
+enum class Kind { Other, Sky, World, Weapon, Sprite } g_kind = Kind::Other;
+// entita' traslate disegnate nel fotogramma (modello = WORLD * inversa della vista, senza rotazione): posizione
+// disegnata della piattaforma sotto i piedi (carrozza del treno), per i passi veri; e prova PCVR_CAM_LOG
+struct CamEnt { pcvr::vm::Vec3 p; int n; };
+std::vector<CamEnt> g_cam_ents;
+const bool g_cam_log_on = getenv("PCVR_CAM_LOG") != nullptr;
+bool g_collect_ents = false;                    // passi veri su una piattaforma: raccogliere le entita' disegnate
+
+// Billboard (alberi lontani, "deformVertexes autosprite2"): il motore gira ogni quadrato attorno al suo asse lungo
+// perche' resti parallelo alla vista del gioco (che segue la mano). Riconosciuti dai vertici (QindieGL:
+// pcvr::gl_last_positions): 4 vertici, normale = avanti del gioco senza la componente lungo l'asse. Per ogni occhio
+// si gira il quadrato attorno al suo asse verso l'occhio (draw_eyes: WORLD cambiata, rimessa in after_eyes).
+struct SpriteDraw {
+    vm::Vec3 ctr, axis, fp;     // spazio della telecamera del gioco (OpenGL): centro, asse lungo, avanti del gioco
+    D3DMATRIX world;            // WORLD del gioco
+} g_spr;
+vm::Vec3 v3add(const vm::Vec3& a, const vm::Vec3& b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+vm::Vec3 v3sub(const vm::Vec3& a, const vm::Vec3& b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+vm::Vec3 v3cross(const vm::Vec3& a, const vm::Vec3& b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
+float v3len(const vm::Vec3& a) { return sqrtf(a.x * a.x + a.y * a.y + a.z * a.z); }
+vm::Vec3 v3scale(const vm::Vec3& a, float k) { return {a.x * k, a.y * k, a.z * k}; }
+
+bool sprite_check(const vm::Mat4& W, const float (*xyz)[3]) {
+    vm::Vec3 c[4];
+    for (int i = 0; i < 4; i++) {
+        const float* p = xyz[i];
+        for (int j = 0; j < 3; j++) (&c[i].x)[j] = p[0] * W.m[0][j] + p[1] * W.m[1][j] + p[2] * W.m[2][j] + W.m[3][j];
+    }
+    vm::Vec3 e01 = v3sub(c[1], c[0]), e12 = v3sub(c[2], c[1]);
+    // quadrato: lati opposti uguali
+    if (v3len(v3sub(v3sub(c[2], c[3]), e01)) > 0.01f * v3len(e01) + 0.01f) return false;
+    vm::Vec3 n = v3cross(e01, e12);
+    float ln = v3len(n);
+    if (ln < 1e-3f) return false;
+    n = v3scale(n, 1 / ln);
+    const vm::Vec3 fwd{0, 0, -1};
+    vm::Vec3 cand[2] = {e12, e01};
+    if (v3len(e01) > v3len(e12)) { cand[0] = e01; cand[1] = e12; }   // prima il lato piu' lungo (come Quake 3)
+    for (const vm::Vec3& e : cand) {
+        vm::Vec3 a = v3scale(e, 1 / v3len(e));
+        vm::Vec3 fp = v3sub(fwd, v3scale(a, dot(fwd, a)));
+        float lf = v3len(fp);
+        if (lf < 0.2f) continue;
+        fp = v3scale(fp, 1 / lf);
+        if (fabsf(dot(n, fp)) > 0.9995f) {
+            g_spr.axis = a;
+            g_spr.fp = fp;
+            g_spr.ctr = v3scale(vm::Vec3{c[0].x + c[1].x + c[2].x + c[3].x, c[0].y + c[1].y + c[2].y + c[3].y,
+                                         c[0].z + c[1].z + c[2].z + c[3].z}, 0.25f);
+            return true;
+        }
+    }
+    return false;
+}
+// Un quadrato qualsiasi (porta di m4l3: un lato per draw, 4 vertici, entita' con la sua WORLD) passa sprite_check
+// quando per caso e' parallelo alla vista del gioco, cioe' secondo dove punta l'arma: veniva girato verso l'occhio e la
+// porta si inclinava (prova dell'utente 13/12/2026, tests\porte7). Un billboard vero ha i vertici rifatti dal motore
+// a ogni vista (deformVertexes) e passa sempre; i vertici di un modello restano uguali. Vertici che una volta non
+// sono passati: mai piu' billboard (fino a 8192 quadrati, poi si ricomincia).
+std::unordered_set<uint64_t> g_not_sprite;
+uint64_t quad_key(const float (*xyz)[3]) {
+    uint64_t h = 1469598103934665603ull;
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 3; j++) { uint32_t u; memcpy(&u, &xyz[i][j], 4); h = (h ^ u) * 1099511628211ull; }
+    return h;
+}
+// Particelle (bolle d'aria nell'acqua di m3l1a, utente 16/12; tests\bolle2): piu' quadrati in un draw, ognuno parallelo
+// al piano della telecamera del gioco (Quake 3: RB_AddQuadStamp con gli assi della vista). La telecamera del gioco
+// segue la mano: le bolle erano girate verso l'arma e dalla testa si vedevano di sbieco. Riconosciute dai vertici
+// (gruppi di 4 consecutivi, parallelogrammi, normale lungo z della telecamera); in on_eye (occhio sinistro, prima del
+// primo ridisegno) ogni quadrato e' rifatto nel vertex buffer rivolto verso l'occhio, con lo stesso centro e lati.
+struct PartDraw { bool on = false; int n = 0; vm::Mat4 W; } g_part;
+std::unordered_set<uint64_t> g_not_part;
+uint64_t quad_key(const float (*xyz)[3]);
+bool particle_check(const vm::Mat4& W, const float (*xyz)[3], int n) {
+    if (n < 4 || n % 4 != 0) return false;
+    for (int q = 0; q < n; q += 4) {
+        vm::Vec3 c[4];
+        for (int i = 0; i < 4; i++) {
+            const float* p = xyz[q + i];
+            for (int j = 0; j < 3; j++) (&c[i].x)[j] = p[0] * W.m[0][j] + p[1] * W.m[1][j] + p[2] * W.m[2][j] + W.m[3][j];
+        }
+        // parallelogramma con i vertici in qualunque ordine (QindieGL: 0 1 3 2): il vertice opposto a 0 e' quello con
+        // c0 + ck = somma degli altri due
+        float s = (std::max)(v3len(v3sub(c[1], c[0])), (std::max)(v3len(v3sub(c[2], c[0])), v3len(v3sub(c[3], c[0]))));
+        if (s < 1e-3f) return false;
+        int opp = -1;
+        for (int k = 1; k < 4; k++) {
+            int a1 = k == 1 ? 2 : 1, a2 = 6 - k - a1;
+            if (v3len(v3sub(v3add(c[0], c[k]), v3add(c[a1], c[a2]))) <= 0.01f * s + 0.01f) { opp = k; break; }
+        }
+        if (opp < 0) return false;
+        int a1 = opp == 1 ? 2 : 1, a2 = 6 - opp - a1;
+        vm::Vec3 nn = v3cross(v3sub(c[a1], c[0]), v3sub(c[a2], c[0]));
+        float ln = v3len(nn);
+        if (ln < 1e-6f || fabsf(nn.z) / ln < 0.999f) return false;
+    }
+    return true;
+}
+// rifa i quadrati nel vertex buffer (posizioni = primi 3 float di ogni vertice, come in QindieGL) verso l'occhio
+// eye (spazio della telecamera del gioco, OpenGL) con su = up dell'occhio
+void particle_face(IDirect3DDevice9* dev, const vm::Vec3& eye, const vm::Vec3& up) {
+    IDirect3DVertexBuffer9* vb = nullptr;
+    UINT off = 0, stride = 0;
+    if (FAILED(dev->GetStreamSource(0, &vb, &off, &stride)) || !vb) return;
+    const float (*xyz)[3] = nullptr;
+    int n = pcvr::gl_last_positions(&xyz);
+    BYTE* p = nullptr;
+    // inversa della parte 3x3 di WORLD (non sempre rigida: il bagliore lontano di m3l1a ha scala 14, e con la sola
+    // trasposta diventava enorme e bianco, tests\omaha_bianco4)
+    const vm::Mat4& W = g_part.W;
+    float a00 = W.m[0][0], a01 = W.m[0][1], a02 = W.m[0][2], a10 = W.m[1][0], a11 = W.m[1][1], a12 = W.m[1][2],
+          a20 = W.m[2][0], a21 = W.m[2][1], a22 = W.m[2][2];
+    float det = a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20);
+    if (fabsf(det) < 1e-9f) { vb->Release(); return; }
+    float id = 1 / det;
+    float inv[3][3] = {{(a11 * a22 - a12 * a21) * id, (a02 * a21 - a01 * a22) * id, (a01 * a12 - a02 * a11) * id},
+                       {(a12 * a20 - a10 * a22) * id, (a00 * a22 - a02 * a20) * id, (a02 * a10 - a00 * a12) * id},
+                       {(a10 * a21 - a11 * a20) * id, (a01 * a20 - a00 * a21) * id, (a00 * a11 - a01 * a10) * id}};
+    if (n == g_part.n && stride >= 12 && SUCCEEDED(vb->Lock(off, (UINT)n * stride, (void**)&p, D3DLOCK_NOOVERWRITE))) {
+        auto to_cam = [&](const float* v) {
+            vm::Vec3 r;
+            for (int j = 0; j < 3; j++) (&r.x)[j] = v[0] * W.m[0][j] + v[1] * W.m[1][j] + v[2] * W.m[2][j] + W.m[3][j];
+            return r;
+        };
+        for (int q = 0; q < n; q += 4) {
+            vm::Vec3 c[4], ctr{0, 0, 0};
+            for (int i = 0; i < 4; i++) { c[i] = to_cam(xyz[q + i]); ctr = v3add(ctr, v3scale(c[i], 0.25f)); }
+            vm::Vec3 f = v3sub(eye, ctr);
+            float lf = v3len(f);
+            if (lf < 1e-3f) continue;
+            f = v3scale(f, 1 / lf);
+            vm::Vec3 r = v3cross(up, f);
+            float lr = v3len(r);
+            if (lr < 1e-3f) continue;
+            r = v3scale(r, 1 / lr);
+            vm::Vec3 u = v3cross(f, r);
+            for (int i = 0; i < 4; i++) {
+                // offset dal centro nel piano della telecamera del gioco (x destra, y su) -> sugli assi verso l'occhio
+                vm::Vec3 o = v3sub(c[i], ctr);
+                vm::Vec3 w = v3add(ctr, v3add(v3scale(r, o.x), v3scale(u, o.y)));
+                w = v3sub(w, vm::Vec3{W.m[3][0], W.m[3][1], W.m[3][2]});
+                float* dst = (float*)(p + (size_t)(q + i) * stride);
+                // riga per matrice (v' = v * M): modello = (telecamera - traslazione) * inversa
+                for (int j = 0; j < 3; j++) dst[j] = w.x * inv[0][j] + w.y * inv[1][j] + w.z * inv[2][j];
+            }
+        }
+        vb->Unlock();
+    }
+    vb->Release();
+}
+bool sprite_check_known(const vm::Mat4& W, const float (*xyz)[3]) {
+    uint64_t k = quad_key(xyz);
+    if (g_not_sprite.count(k)) return false;
+    if (sprite_check(W, xyz)) return true;
+    if (g_not_sprite.size() > 8192) g_not_sprite.clear();
+    g_not_sprite.insert(k);
+    return false;
+}
+st::HandInfo g_hand[2];
+bool g_hand_ok[2] = {};
+D3DMATRIX g_draw_view;           // VIEW del draw corrente (identita' in MOHAA, per sicurezza)
+
+bool is_crosshair_vp(const D3DVIEWPORT9& vp, int bb_w, int bb_h) {
+    float cx = vp.X + vp.Width * 0.5f, cy = vp.Y + vp.Height * 0.5f;
+    return fabsf(cx - bb_w * 0.5f) < 3 && fabsf(cy - bb_h * 0.5f) < 3 && vp.Width <= 64 && vp.Height <= 64;
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// Comandi
+// Azione: comando della console del gioco. "+comando" = tenuto (premuto/lasciato con il pulsante), altri = alla pressione;
+// "alterna:+comando" = premere una volta lo tiene, la seconda lo lascia; "ricentra"; "nulla". Piu' comandi con ';'.
+struct Action {
+    enum Kind { None, Hold, Press, Toggle, Recenter, Key, Capture, RollCal, WeaponWheel } kind = None;
+    std::string cmd;
+    int key = 0;
+};
+int key_from_name(std::string n) {
+    for (auto& c : n) c = (char)toupper((unsigned char)c);
+    if (n == "ESC" || n == "ESCAPE") return 27;
+    if (n == "INVIO" || n == "ENTER") return 13;
+    if (n == "TAB") return 9;
+    if (n == "SPAZIO" || n == "SPACE") return 32;
+    if (n == "MOUSE1") return 181;
+    if (n == "MOUSE2") return 182;
+    if (n.size() == 1) return tolower((unsigned char)n[0]);
+    return atoi(n.c_str());
+}
+Action parse_action(const std::string& s0) {
+    Action a;
+    std::string s = s0;
+    if (s.empty() || s == "nulla" || s == "none") return a;
+    if (s == "ricentra") { a.kind = Action::Recenter; return a; }
+    if (s == "cattura") { a.kind = Action::Capture; return a; }
+    if (s == "selezione_armi") { a.kind = Action::WeaponWheel; return a; }   // poligono con le armi (vedi draw_wheel)
+    if (s == "tara_rollio") { a.kind = Action::RollCal; return a; }   // come il tasto di cattura (F11): occhi del visore
+    if (s.rfind("alterna:", 0) == 0) { a.kind = Action::Toggle; a.cmd = s.substr(8); return a; }
+    if (s.rfind("tasto:", 0) == 0) { a.kind = Action::Key; a.key = key_from_name(s.substr(6)); return a; }
+    a.cmd = s;
+    a.kind = s[0] == '+' ? Action::Hold : Action::Press;
+    return a;
+}
+
+enum In { L_TRIG, R_TRIG, L_GRIP, R_GRIP, L_PRI, L_SEC, R_PRI, R_SEC, L_MENU, L_STICK, R_STICK, R_UP, R_DOWN,
+          R_LEFT, R_RIGHT, N_IN };
+const char* IN_KEY[N_IN] = {"l_trigger", "r_trigger", "l_grip", "r_grip", "l_primary", "l_secondary", "r_primary",
+                            "r_secondary", "l_menu", "l_stick", "r_stick", "r_stick_up", "r_stick_down",
+                            "r_stick_left", "r_stick_right"};
+// predefiniti (vedi README; lista dei comandi del gioco: ui/BIND.SCR in Pak0.pk3): strato normale e strato con
+// l'impugnatura sinistra tenuta ("alt_"). Levetta destra a sinistra/destra: nello strato normale gira il corpo; con
+// un'azione alt_ definita, tenendo l'impugnatura sinistra fa quella e non gira.
+const char* IN_DEF[N_IN] = {"+attacksecondary", "+attackprimary", "", "+use", "reload", "+scores",
+                            "+moveup", "+movedown", "tasto:ESC", "tasto:ESC", "ricentra", "selezione_armi", "weapprev",
+                            "", ""};
+const char* IN_DEF_ALT[N_IN] = {"+leanleft", "", "", "+leanright", "holster", "cattura",
+                                "useweaponclass grenade", "useweaponclass pistol", "loadgame quick", "uselast",
+                                "savegame quick", "useweaponclass rifle", "useweaponclass smg",
+                                "useweaponclass mg", "useweaponclass heavy"};
+Action g_act[N_IN], g_act_alt[N_IN];
+int g_layer = L_GRIP;
+
+struct Ctl {
+    bool prev[N_IN] = {};
+    bool layer_at_press[N_IN] = {};
+    bool grip_prev[2] = {};
+    bool toggled[N_IN][2] = {};
+    bool snap_armed = true;
+    float rstick_hold = 0;
+    float lstick_hold = 0;          // levetta sinistra premuta da (s)
+    bool lstick_long = false;       // pressione lunga gia' usata (laser e puntino)
+    bool both_sticks = false;       // levette premute insieme (taratura del rollio)
+    bool recentered_this_hold = false;
+    LARGE_INTEGER last{};
+    float moving = 0, turning = 0;   // per la vignettatura
+    float fwd = 0, side = 0;         // movimento voluto (-1..1) rispetto alla vista del gioco
+    bool walk_auto = false;          // comando di camminata tenuto da noi
+    unsigned cmds = 0;
+} K;
+
+void load_cfg() {
+    C.sky_infinite = ini("sky_infinite", "1") != "0";
+    C.nocull = ini("nocull", "1") != "0";
+    C.cull_head = ini("cull_head", "1") != "0";
+    C.eye_comp = ini("eye_compensation", "1") != "0";
+    C.sprites = ini("billboards", "1") != "0";
+    C.recenter_on_load = ini("recenter_on_load", "1") != "0";
+    C.no_spread = ini("no_spread", "1") != "0";
+    C.grenade_throw = ini("grenade_throw", "1") != "0";
+    C.shot_from_hand = ini("shot_from_hand", "1") != "0";
+    C.grenade_gain = ini_f("mohaa", "grenade_gain", C.grenade_gain);
+    C.sleeve_hide = ini_f("mohaa", "sleeve_hide", C.sleeve_hide);
+    C.arm_split = ini("arm_split", "0") != "0";
+    C.aim_hide_hold = ini_f("mohaa", "aim_hide_hold", C.aim_hide_hold);
+    C.grip_roll = ini_f("mohaa", "grip_roll", C.grip_roll);
+    C.trigger_hold_ms = (int)ini_f("mohaa", "trigger_hold_ms", (float)C.trigger_hold_ms);
+    C.scope_stabilize = ini_f("mohaa", "scope_stabilize", C.scope_stabilize);
+    C.melee_swing = ini_f("mohaa", "melee_swing", C.melee_swing);
+    C.aim_deadzone = (std::max)(0.0f, (std::min)(3.0f, ini_f("mohaa", "aim_deadzone", C.aim_deadzone)));
+    C.use_touch = ini_f("mohaa", "use_touch", C.use_touch ? 1.0f : 0.0f) != 0;
+    C.roomscale = ini_f("mohaa", "roomscale", C.roomscale ? 1.0f : 0.0f) != 0;
+    C.use_touch_reach = ini_f("mohaa", "use_touch_reach", C.use_touch_reach);
+    C.laser_adjust = ini("laser_adjust", "0") != "0";
+    C.mg_hands = ini("mg_hands", "1") != "0";
+    {
+        std::string z = ini("mg_zone", "");
+        if (!z.empty()) sscanf_s(z.c_str(), "%f %f %f %f", &C.mg_zone[0], &C.mg_zone[1], &C.mg_zone[2], &C.mg_zone[3]);
+        z = ini("mg_laser", "");
+        if (!z.empty()) sscanf_s(z.c_str(), "%f %f", &C.mg_laser[0], &C.mg_laser[1]);
+    }
+    C.mg_jeep_stick = ini("mg_jeep_turn", "visore") == "levetta";
+    C.mg_jeep_speed = ini_f("mohaa", "mg_jeep_turn_speed", C.mg_jeep_speed);
+    C.barrel_rest = ini("barrel_rest", "1") != "0";
+    C.trigger_hold = ini("trigger_hold", "1") != "0";
+    C.aim_continuous = ini("aim_continuous", "1") != "0";
+    C.auto_muzzle = ini("auto_muzzle", "1") != "0";
+    C.scope = ini("scope", "1") != "0";
+    C.two_hands = (int)ini_f("mohaa", "two_hands", (float)C.two_hands);
+    C.scope_zoom = (std::max)(1.0f, ini_f("mohaa", "scope_zoom", C.scope_zoom));
+    C.scope_radius_cm = ini_f("mohaa", "scope_radius_cm", C.scope_radius_cm);
+    C.scope_eye_cm = ini_f("mohaa", "scope_eye_cm", C.scope_eye_cm);
+    C.scope_size = (int)ini_f("mohaa", "scope_size", (float)C.scope_size);
+    C.binoculars = ini("binoculars", "1") != "0";
+    C.pistol_hide_left = ini("pistol_hide_left", "1") != "0";
+    C.auto_reload = ini("auto_reload", "1") != "0";
+    C.tank_hand = ini("tank_hand", "1") != "0";
+    C.tank_eye_drop = (std::max)(0.0f, (std::min)(200.0f, (float)atof(ini("tank_eye_drop", "0").c_str())));
+    C.tank_ready_buzz = (std::max)(0.0f, (std::min)(1.0f, (float)atof(ini("tank_ready_buzz", "0.7").c_str())));
+    C.binoc_scale = (std::max)(0.0f, (std::min)(3.0f, ini_f("mohaa", "binoc_scale", C.binoc_scale)));
+    C.gasmask_fov = (std::max)(0.0f, (std::min)(75.0f, ini_f("mohaa", "gasmask_fov", C.gasmask_fov)));
+    C.binoc_pitch = ini_f("mohaa", "binoc_pitch", C.binoc_pitch);
+    {
+        std::string h = ini("binoc_hold", "");
+        float a[3];
+        if (sscanf(h.c_str(), "%f %f %f", &a[0], &a[1], &a[2]) == 3) memcpy(C.binoc_hold, a, sizeof(a));
+    }
+    C.unarmed_head = ini("unarmed_head_aim", "1") != "0";
+    C.weapon_bob = ini("weapon_bob", "0") != "0";
+    C.terrain_nocull = ini("terrain_nocull", "1") != "0";
+    C.crosshair = ini("crosshair", "laser");
+    C.laser_beam = ini_f("mohaa", "laser_beam", C.laser_beam);
+    C.crosshair_distance = ini_f("mohaa", "crosshair_distance", C.crosshair_distance);
+    C.crosshair_size = ini_f("mohaa", "crosshair_size", C.crosshair_size);
+    C.aim_hand = ini("aim", "mano") != "levetta";
+    {
+        std::string g = ini("weapon_grip", "");   // impugnatura delle armi sconosciute
+        if (!g.empty()) sscanf_s(g.c_str(), "%f %f %f %f", &C.grip[0], &C.grip[1], &C.grip[2], &C.grip_pitch);
+    }
+    C.weapon_scale = ini_f("mohaa", "weapon_scale", 1.0f);
+    C.controllers = ini_raw("comandi", "enabled", "1") != "0";
+    C.turn = ini_raw("comandi", "turn", "scatti");
+    C.snap_deg = ini_f("comandi", "snap_degrees", C.snap_deg);
+    C.turn_speed = ini_f("comandi", "turn_speed", C.turn_speed);
+    C.pitch_speed = ini_f("comandi", "pitch_speed", C.pitch_speed);
+    C.move_dir = ini_raw("comandi", "move_direction", "testa");
+    C.deadzone = ini_f("comandi", "deadzone", C.deadzone);
+    C.run_threshold = ini_f("comandi", "run_threshold", C.run_threshold);
+    C.walk_cmd = ini_raw("comandi", "walk_command", "+speed");
+    C.vignette_move = ini_f("comandi", "move_vignette", C.vignette_move);
+    C.vignette_turn = ini_f("comandi", "turn_vignette", C.vignette_turn);
+    C.recenter_hold = ini_f("comandi", "recenter_hold", C.recenter_hold);
+    C.r_stick_tap = ini_raw("comandi", "r_stick_tap", C.r_stick_tap.c_str());
+    C.log_input = ini_raw("comandi", "log", "0") == "1";
+    std::string layer = ini_raw("comandi", "layer", "l_grip");
+    g_layer = -1;
+    for (int i = 0; i < N_IN; i++) if (layer == IN_KEY[i]) g_layer = i;
+    for (int i = 0; i < N_IN; i++) {
+        g_act[i] = parse_action(ini_raw("comandi", IN_KEY[i], IN_DEF[i]));
+        std::string ak = std::string("alt_") + IN_KEY[i];
+        g_act_alt[i] = parse_action(ini_raw("comandi", ak.c_str(), IN_DEF_ALT[i]));
+    }
+}
+
+unsigned long long g_crouch_keys = 0;   // ingressi che tengono +movedown
+
+// "+cmd" con un numero di tasto finto (300 + ingresso): Quake 3 tiene due tasti per pulsante e riconosce la ripetizione
+void hold_cmd(const std::string& c, int in, bool down) {
+    // piu' comandi separati da ';': ognuno con il suo + / -
+    size_t s = 0;
+    while (s <= c.size()) {
+        size_t e = c.find(';', s);
+        if (e == std::string::npos) e = c.size();
+        std::string one = c.substr(s, e - s);
+        while (!one.empty() && one[0] == ' ') one.erase(0, 1);
+        if (!one.empty()) {
+            char buf[160];
+            if (one[0] == '+') snprintf(buf, sizeof(buf), "%c%s %d", down ? '+' : '-', one.c_str() + 1, 300 + in);
+            else if (down) snprintf(buf, sizeof(buf), "%s", one.c_str());
+            else buf[0] = 0;
+            if (one == "+movedown") {   // accovacciato (per lo spostamento degli occhi del modello: eye_shift)
+                if (down) g_crouch_keys |= 1ull << (in & 63); else g_crouch_keys &= ~(1ull << (in & 63));
+            }
+            if (buf[0]) { eng::cmd(buf); K.cmds++; if (C.log_input) logf("mohaa: comando '%s'", buf); }
+        }
+        s = e + 1;
+    }
+}
+
+// "usa" toccando: impugnatura destra col braccio teso -> per qualche fotogramma la vista del gioco punta verso la
+// mano (la traccia di "usa" parte dalla telecamera lungo la vista), poi si manda +use. Prima "usa" andava dove
+// puntava l'arma (laser) o la testa, non dove si toccava la porta (richiesta dell'utente)
+struct TouchUse {
+    bool active = false, down = false, sent = false;
+    int frames = 0;
+} TU;
+
+bool mg_near_any();
+bool mg_veh_stick();
+void opt_ingame(bool lstick, bool lgrip);
+int g_body_inits = 0;        // volte che il corpo e' stato inizializzato (caricamenti, livelli)
+bool g_veh_reset = false;
+bool g_pause_keep = false;    // pausa sulla .30 della jeep: al ritorno il corpo riprende g_pause_rel (gradi dalla jeep)
+float g_pause_rel = 0;     // .30 della jeep: corpo da rimettere dritto nella jeep e ricentro (salita, livello ricaricato)
+int g_mg_dism = 0;           // fotogrammi di compensazione dopo la discesa dalla mitragliatrice (passi veri fermi)
+int g_mg_grace = 0;          // fotogrammi dopo una salita/discesa dalla mitragliatrice (mg_update)
+bool g_hand_touch = false;   // mano destra su una superficie (touch_read, piu' sotto)
+bool g_aim_hidden = false;   // laser e puntino nascosti (levetta sinistra tenuta); la misura del laser continua
+bool touch_reach() {
+    if (!C.use_touch || !g_hand_ok[1]) return false;
+    float hq[4], hp[3];
+    if (!st::head_pose(hq, hp)) return false;
+    const float* p = g_hand[1].p;
+    float dx = p[0] - hp[0], dy = p[1] - hp[1], dz = p[2] - hp[2];
+    return sqrtf(dx * dx + dy * dy + dz * dz) > C.use_touch_reach;
+}
+
+void touch_use_update() {
+    if (!TU.active) return;
+    TU.frames++;
+    if (TU.frames == 3) { eng::cmd("+use 352"); K.cmds++; TU.sent = true; }
+    if (TU.sent && !TU.down && TU.frames >= 6) { eng::cmd("-use 352"); K.cmds++; TU.active = false; }
+    if (TU.frames > 600) { if (TU.sent) eng::cmd("-use 352"); TU.active = false; }
+}
+
+void roll_calibrate();
+void do_action(const Action& a, int in, bool layer, bool down, bool edge_down, bool edge_up) {
+    switch (a.kind) {
+    case Action::Hold: if (edge_down || edge_up) hold_cmd(a.cmd, in, down); break;
+    case Action::Press: if (edge_down) hold_cmd(a.cmd, in, true); break;
+    case Action::Toggle:
+        if (edge_down) {
+            bool& t = K.toggled[in][layer ? 1 : 0];
+            t = !t;
+            hold_cmd(a.cmd, in + (layer ? 20 : 0), t);
+        }
+        break;
+    case Action::Recenter: if (edge_down) st::recenter(); break;
+    case Action::Capture:
+        if (edge_down) { logf("mohaa: cattura dal controller"); pcvr::capture::request(false); }
+        break;
+    case Action::RollCal:
+        if (edge_down) roll_calibrate();
+        break;
+    case Action::WeaponWheel:   // aperto finche' la levetta e' tenuta (richiesta dell'utente)
+        if (edge_down) wheel_toggle();
+        if (edge_up) wheel_release();
+        break;
+    case Action::Key: if (edge_down || edge_up) eng::key(a.key, down); break;
+    default: break;
+    }
+}
+
+float dz(float v) {
+    float a = fabsf(v);
+    if (a < C.deadzone) return 0;
+    return (v > 0 ? 1 : -1) * (a - C.deadzone) / (1 - C.deadzone);
+}
+
+// movimento analogico: frazione del fotogramma in cui i pulsanti in_forward... risultano premuti (CL_KeyState)
+void write_move() {
+    if (!eng::k_forward || !eng::frame_msec) return;
+    int fm = *eng::frame_msec;
+    if (fm <= 0 || fm > 200) fm = 11;
+    auto put = [&](KButton* k, float f) {
+        if (f <= 0.001f) return;
+        unsigned ms = (unsigned)(f * fm + 0.5f);
+        if (ms > k->msec) k->msec = ms;
+    };
+    put(eng::k_forward, K.fwd);
+    put(eng::k_back, -K.fwd);
+    put(eng::k_right, K.side);
+    put(eng::k_left, -K.side);
+}
+
+// prove: controller finti (GAME hand ...) per qualche fotogramma
+int g_test_frames = 0;
+
+// Strappo del grilletto: premendo il grilletto la mano ruota un poco (a 11 m 1 grado = 19 cm), e il colpo parte al
+// fotogramma del server dopo la pressione. Da quando il grilletto comincia a scendere (0.15) l'orientamento della mano
+// destra resta quello di quel momento (arma, laser, mira) fino a 0.3 s dopo lo sparo (0.5), al massimo 0.6 s in tutto;
+// lasciato prima di sparare: libero subito. [mohaa] trigger_hold = 0 lo toglie.
+struct TrigHold {
+    bool on = false, fired = false;
+    float q[4] = {0, 0, 0, 1};
+    ULONGLONG t0 = 0, tf = 0;
+    float max_dev = 0, prev = 0;
+} TH;
+
+float quat_angle(const float* a, const float* b) {
+    float d = fabsf(a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]);
+    return 2 * acosf((std::min)(1.0f, d)) * DEG;
+}
+
+void two_hands_apply();
+bool shot_seen_since(ULONGLONG t);
+void grenade_track();
+bool g_scope_close = false;   // occhio nel mirino (fotogramma prima; scope_update)
+bool scope_weapon();
+// mirino: l'ingrandimento moltiplica il tremolio della mano (6x: mezzo grado di mano = 3 gradi nel vetro). Filtro
+// "one euro" sulla rotazione della mano destra con l'occhio nel mirino: fermi taglia a scope_stabilize Hz, nei movimenti
+// veloci il taglio sale e il ritardo sparisce (prova dell'utente: "sparare con lo sniper e' frustrante, tutto trema")
+void scope_stabilize() {
+    static float sq[4];
+    static float speed = 0;
+    static bool on = false;
+    static LARGE_INTEGER t_prev{};
+    LARGE_INTEGER t, fr;
+    QueryPerformanceCounter(&t); QueryPerformanceFrequency(&fr);
+    float dt = t_prev.QuadPart ? (float)(t.QuadPart - t_prev.QuadPart) / (float)fr.QuadPart : 0.011f;
+    t_prev = t;
+    dt = (std::max)(0.001f, (std::min)(dt, 0.1f));
+    st::HandInfo& h = g_hand[1];
+    if (C.scope_stabilize <= 0 || !g_hand_ok[1] || !g_scope_close || !scope_weapon()) { on = false; return; }
+    if (!on) {
+        static int n = 0;
+        if (n++ < 20) logf("mohaa: mirino: filtro del tremolio acceso (%.1f Hz)", C.scope_stabilize);
+        memcpy(sq, h.q, sizeof sq); speed = 0; on = true; return;
+    }
+    float a_deg = quat_angle(sq, h.q);
+    float sp = a_deg / dt;                                       // gradi al secondo (dal valore filtrato)
+    float ad = 1 / (1 + 1 / (2 * 3.14159f * 1.0f * dt));         // velocita' filtrata a 1 Hz
+    speed += (sp - speed) * ad;
+    float fc = C.scope_stabilize + 0.08f * speed;                // 50 gradi/s: 5 Hz
+    float al = 1 / (1 + 1 / (2 * 3.14159f * fc * dt));
+    float d = sq[0] * h.q[0] + sq[1] * h.q[1] + sq[2] * h.q[2] + sq[3] * h.q[3];
+    float sgn = d < 0 ? -1.0f : 1.0f;
+    float n = 0;
+    for (int k = 0; k < 4; k++) { sq[k] += (sgn * h.q[k] - sq[k]) * al; n += sq[k] * sq[k]; }
+    n = 1 / sqrtf(n);
+    for (int k = 0; k < 4; k++) { sq[k] *= n; h.q[k] = sq[k]; }
+}
+
+vm::Quat q_nlerp(vm::Quat a, vm::Quat b, float t);
+// Zona morta della mira (richiesta dell'utente 16/12: "armi meno tremolanti se tremano un po' le mani"): la rotazione
+// della mano destra data al gioco resta ferma finche' quella vera non se ne scosta di piu' di aim_deadzone gradi; oltre,
+// la segue restando a aim_deadzone (niente scatto). Ferma, si riallinea piano alla mano vera (1 grado al secondo:
+// il tremolio, piu' veloce, resta tagliato). Dopo le due mani (anche la canna fra le mani) e prima del mirino.
+void aim_deadzone_apply() {
+    static float hq[4];
+    static bool on = false;
+    static ULONGLONG t_prev = 0;
+    ULONGLONG now = GetTickCount64();
+    float dt = t_prev ? (std::min)(0.1f, (now - t_prev) / 1000.0f) : 0.011f;
+    t_prev = now;
+    st::HandInfo& h = g_hand[1];
+    if (C.aim_deadzone <= 0 || !g_hand_ok[1]) { on = false; return; }
+    if (!on) {
+        memcpy(hq, h.q, sizeof hq); on = true;
+        static int n = 0;
+        if (n++ < 3) logf("mohaa: zona morta della mira %.2f gradi", C.aim_deadzone);
+        return;
+    }
+    float a = quat_angle(hq, h.q);   // gradi
+    if (a > 1e-4f) {
+        float step = a > C.aim_deadzone ? a - C.aim_deadzone : (std::min)(a, 1.0f * dt);
+        vm::Quat r = q_nlerp(vm::Quat{hq[0], hq[1], hq[2], hq[3]}, vm::Quat{h.q[0], h.q[1], h.q[2], h.q[3]}, step / a);
+        hq[0] = r.x; hq[1] = r.y; hq[2] = r.z; hq[3] = r.w;
+    }
+    if (getenv("PCVR_DZ_LOG")) {
+        static float last[4] = {0, 0, 0, 1};
+        logf("mohaa: (prova) zona morta: mano vera a %.2f gradi da quella data, data mossa di %.3f gradi", quat_angle(hq, h.q), quat_angle(last, hq));
+        memcpy(last, hq, sizeof last);
+    }
+    memcpy(h.q, hq, sizeof hq);
+}
+
+// Colpo col calcio della pistola (richiesta dell'utente 16/12). Nel gioco solo le pistole hanno il corpo a corpo
+// (colt45.tik, p38.tik, silencedpistol.tik: secondary firetype melee, bulletrange 64 = ~1,6 m, danno 25, quiet); le
+// altre armi no (non si cambiano le regole). Un colpo secco della mano destra con la pistola in mano (velocita' sopra
+// melee_swing m/s, retta sugli ultimi 60 ms) fa "+attacksecondary"; per 0,4 s la vista del gioco (da cui parte il
+// colpo) guarda il punto 40 cm piu' avanti della mano lungo il gesto: colpisce cio' che la mano va a colpire.
+static bool gp_fit(const float* ts, const float* ps, int i0, int i1, float v[3]);
+struct Melee {
+    float t[16], p[16 * 3];
+    int n = 0;
+    ULONGLONG fired = 0, release = 0;
+    bool down = false;
+    vm::Vec3 target{0, 0, 0};   // spazio del corpo, metri
+    vm::Vec3 hand{0, 0, 0}, dir{0, 0, 1};   // mano e direzione del gesto al colpo (corpo)
+} MEL;
+// colpo del gioco (GetMuzzlePosition) durante il colpo col calcio: parte 20 cm dietro la mano lungo il gesto, nella
+// direzione del gesto (la portata del gioco, 64 unita', resta: ~1,4 m oltre la mano)
+bool melee_ray(vm::Vec3& o, vm::Vec3& d) {
+    if (!MEL.fired || GetTickCount64() - MEL.fired > 500) return false;   // il gioco colpisce 70-220 ms dopo il comando (melee1/2)
+    o = v3sub(MEL.hand, v3scale(MEL.dir, 0.2f));
+    d = MEL.dir;
+    return true;
+}
+bool melee_aim(vm::Vec3& t) {
+    if (!MEL.fired || GetTickCount64() - MEL.fired > 400) return false;
+    t = MEL.target;
+    return true;
+}
+void melee_update() {
+    ULONGLONG now = GetTickCount64();
+    if (MEL.down && now >= MEL.release) { hold_cmd("+attacksecondary", 41, false); MEL.down = false; }
+    if (C.melee_swing <= 0 || !g_hand_ok[1] || !A.active) { MEL.n = 0; return; }
+    static LARGE_INTEGER f{}, t0{};
+    LARGE_INTEGER c;
+    if (!f.QuadPart) { QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0); }
+    QueryPerformanceCounter(&c);
+    float ts = (float)(c.QuadPart - t0.QuadPart) / (float)f.QuadPart;
+    const st::HandInfo& h = g_hand[1];
+    if (MEL.n == 16) { memmove(MEL.t, MEL.t + 1, 15 * sizeof(float)); memmove(MEL.p, MEL.p + 3, 45 * sizeof(float)); MEL.n = 15; }
+    MEL.t[MEL.n] = ts; memcpy(MEL.p + MEL.n * 3, h.p, 3 * sizeof(float)); MEL.n++;
+    if (MEL.n < 4 || now - MEL.fired < 700 || !pistol_in_hand_now()) return;
+    int i1 = MEL.n - 1, i0 = i1;
+    while (i0 > 0 && MEL.t[i1] - MEL.t[i0 - 1] <= 0.06f) i0--;
+    float v[3];
+    if (!gp_fit(MEL.t, MEL.p, i0, i1, v)) return;
+    float sp = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    if (sp < C.melee_swing) return;
+    {   // non verso il corpo (pistola riportata indietro, per ricaricare o abbassarla): solo in avanti o di lato
+        float hq[4], hp[3];
+        if (st::head_pose(hq, hp)) {
+            vm::Vec3 out{h.p[0] - hp[0], 0, h.p[2] - hp[2]};
+            float ol = v3len(out);
+            if (ol > 0.05f && (v[0] * out.x + v[2] * out.z) / (ol * sp) < -0.3f) return;
+        }
+    }
+    MEL.fired = now; MEL.release = now + 100; MEL.down = true;
+    MEL.target = vm::Vec3{h.p[0] + v[0] / sp * 0.4f, h.p[1] + v[1] / sp * 0.4f, h.p[2] + v[2] / sp * 0.4f};
+    MEL.hand = vm::Vec3{h.p[0], h.p[1], h.p[2]};
+    MEL.dir = vm::Vec3{v[0] / sp, v[1] / sp, v[2] / sp};
+    hold_cmd("+attacksecondary", 41, true);
+    st::haptic(1, 0.6f, 0.05f);
+    logf("mohaa: colpo col calcio della pistola: mano a %.1f m/s, verso %.2f %.2f %.2f", sp, v[0] / sp, v[1] / sp, v[2] / sp);
+}
+
+void read_hands() {
+    for (int i = 0; i < 2; i++) g_hand_ok[i] = st::hand(i, g_hand[i]) && g_hand[i].tracked;
+    if (g_hand_ok[1] && C.grip_roll != 0) {   // rollio tarato della mano destra (attorno al suo asse in avanti)
+        st::HandInfo& h = g_hand[1];
+        vm::Quat q = vm::qmul(vm::Quat{h.q[0], h.q[1], h.q[2], h.q[3]}, vm::quat_axis(0, 0, 1, C.grip_roll * RAD));
+        h.q[0] = q.x; h.q[1] = q.y; h.q[2] = q.z; h.q[3] = q.w;
+    }
+    grenade_track();
+    two_hands_apply();
+    melee_update();
+    aim_deadzone_apply();
+    scope_stabilize();
+    if (!C.trigger_hold || !g_hand_ok[1]) { TH.on = false; return; }
+    st::HandInfo& h = g_hand[1];
+    ULONGLONG now = GetTickCount64();
+    float prev = TH.prev; TH.prev = h.trigger;
+    if (!TH.on) {
+        if (h.trigger > 0.15f && h.trigger < 0.5f && prev <= 0.15f) {   // comincia a premere (non mentre lascia)
+            TH.on = true; TH.fired = false; TH.t0 = now; TH.max_dev = 0;
+            memcpy(TH.q, h.q, sizeof TH.q);
+        }
+        return;
+    }
+    if (!TH.fired && h.trigger >= 0.5f) { TH.fired = true; TH.tf = now; }
+    float dev = quat_angle(TH.q, h.q);
+    TH.max_dev = (std::max)(TH.max_dev, dev);
+    // dopo lo sparo la mano si libera appena l'arma disegnata comincia l'animazione del colpo (l'animazione viene dal
+    // server: il colpo e' gia' partito), al massimo 0,3 s dopo. Prima sempre 0,3 s: il laser restava fermo sul punto
+    // del colpo mentre si spostava l'arma (prova dell'utente)
+    bool end = (!TH.fired && h.trigger < 0.1f) || (TH.fired && (now - TH.tf > (ULONGLONG)C.trigger_hold_ms || shot_seen_since(TH.tf))) ||
+               now - TH.t0 > 600;
+    if (end) {
+        static int n_log = 0;
+        if (TH.fired && (n_log++ < 40 || getenv("PCVR_AIM_LOG")))
+            logf("mohaa: grilletto: mano tenuta ferma %d ms, la mano vera si e' girata fino a %.1f gradi",
+                 (int)(now - TH.t0), TH.max_dev);
+        TH.on = false;
+        return;
+    }
+    memcpy(h.q, TH.q, sizeof TH.q);
+}
+
+bool two_hands_held();
+bool scope_weapon();
+bool grenade_in_hand();
+void laser_adjust_update(float stick_y, float dt);
+void mg_controls(bool* in);
+vm::Vec3 world_to_body(const vm::Vec3& w);
+extern bool g_vehicle;
+extern ULONGLONG g_fire_ms;
+bool mg_mounted();
+// Passi veri: spostandosi davvero nella stanza si spostava solo la vista; il personaggio (dove il gioco colpisce, da
+// dove "usa" apre le porte) restava indietro (prova dell'utente: la porta "toccata" era a 3,8 m). Ora con la testa a
+// piu' di 10 cm dal centro (in orizzontale) il personaggio cammina verso di lei; di quanto si e' mosso, tanto si sposta
+// il riferimento del visore (shift_reference): la vista resta dov'e' e la testa torna al centro.
+struct RoomScale {
+    bool have = false, driving = false, blocked = false, said = false;
+    vm::Vec3 W{};                  // origine del corpo nel mondo all'ultimo fotogramma (unita')
+    int still = 0;
+    float blk_x = 0, blk_z = 0;
+    float moved = 0;               // metri percorsi (log)
+    int ground = -1;               // entita' sotto i piedi all'ultimo fotogramma (-1 = nessuna / il mondo)
+    vm::Vec3 gpos{};               // sua origine (unita')
+    float carried = 0;             // metri portati dalla piattaforma (log)
+    bool have_dpos = false;        // posizione disegnata della piattaforma nel fotogramma prima
+    vm::Vec3 dpos{};
+} RS;
+
+// Piattaforma sotto i piedi (barca di Omaha, m3l1a): playerState.groundEntityNum a client+0x40 (client = Entity+0x50;
+// 1022 = il mondo, 1023 = in aria; tests\barca3: 63 sulla barca, 113 sulla rampa, 1022 sulla spiaggia), origine
+// dell'entita' a Entity+0x14. Solo entita' vere (non il mondo): false altrimenti.
+bool ground_platform(int& num, vm::Vec3& pos) {
+    HMODULE gm = GetModuleHandleA("gamex86.dll");
+    if (!gm) return false;
+    const BYTE* gl = (const BYTE*)gm + 0x215718;
+    __try {
+        const BYTE* ge = *(const BYTE* const*)(gl + 0x90);
+        int sz = *(const int*)(gl + 0x94), n = *(const int*)(gl + 0x98);
+        if (!ge || sz != 0x364 || n < 2 || n > 4096) return false;
+        const BYTE* pl = *(const BYTE* const*)(ge + 0x308);
+        if (!pl) return false;
+        const BYTE* cl = *(const BYTE* const*)(pl + 0x50);
+        if (!cl) return false;
+        int g = *(const int*)(cl + 0x40);
+        if (g <= 0 || g >= n || g >= 1022) return false;
+        const BYTE* e = *(const BYTE* const*)(ge + (size_t)g * sz + 0x308);
+        if (!e) return false;
+        const float* o = (const float*)(e + 0x14);
+        if (!std::isfinite(o[0]) || !std::isfinite(o[1]) || !std::isfinite(o[2])) return false;
+        num = g;
+        pos = vm::Vec3{o[0], o[1], o[2]};
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+// Giocatore incollato a un'entita' dallo script ($player glue: cassone del camion di m4l3, 13/12/2026): il gioco gli
+// mette l'origine dell'entita' a ogni fotogramma (m_pGlueMaster, Entity+0x248; tests\camion3: punta all'entita' 232,
+// a distanza 0, e torna nullo dopo unglue). Lo spostamento del mezzo non e' passi nostri, e il personaggio non puo'
+// camminare: i passi veri lo prendevano per un passo all'indietro e spostavano il centro (testa lasciata indietro).
+float g_glue_yaw = 0;   // imbardata dell'entita' a cui e' incollato il giocatore (Entity+0x24; tests\gira1)
+// altezza dell'ingombro del giocatore (Entity+0x70, massimo z): 94 in piedi, 54 accovacciato, 32 da morto
+// (tests\morte5, accov1); -1 = non leggibile
+float player_height() {
+    HMODULE gm = GetModuleHandleA("gamex86.dll");
+    if (!gm) return -1;
+    const BYTE* gl = (const BYTE*)gm + 0x215718;
+    __try {
+        const BYTE* ge = *(const BYTE* const*)(gl + 0x90);
+        if (!ge || *(const int*)(gl + 0x94) != 0x364) return -1;
+        const BYTE* pl = *(const BYTE* const*)(ge + 0x308);
+        if (!pl) return -1;
+        return *(const float*)(pl + 0x70);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
+}
+
+int player_glued() {
+    HMODULE gm = GetModuleHandleA("gamex86.dll");
+    if (!gm) return -1;
+    const BYTE* gl = (const BYTE*)gm + 0x215718;
+    __try {
+        const BYTE* ge = *(const BYTE* const*)(gl + 0x90);
+        int sz = *(const int*)(gl + 0x94), n = *(const int*)(gl + 0x98);
+        if (!ge || sz != 0x364 || n < 2 || n > 4096) return -1;
+        const BYTE* pl = *(const BYTE* const*)(ge + 0x308);
+        if (!pl) return -1;
+        const BYTE* m = *(const BYTE* const*)(pl + 0x248);
+        if (!m) return -1;
+        for (int i = 1; i < n; i++)
+            if (*(const BYTE* const*)(ge + (size_t)i * sz + 0x308) == m) {
+                g_glue_yaw = ((const float*)m)[0x24 / 4];
+                return i;
+            }
+        return -1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
+}
+
+vm::Vec3 body_origin_world() {
+    vm::Mat4 bf = body_full(g_view);
+    float y = A.body_yaw * RAD;
+    vm::Vec3 fb{cosf(y), sinf(y), 0}, rb{sinf(y), -cosf(y), 0};
+    vm::Vec3 c = cam_pos(g_view);
+    return vm::Vec3{c.x - rb.x * bf.m[3][0] - fb.x * bf.m[3][2], c.y - rb.y * bf.m[3][0] - fb.y * bf.m[3][2], c.z - bf.m[3][1]};
+}
+
+// Mitragliatrice di un mezzo (VehicleTurretGun, gamex86: costruttore 0x3107F000, tabella virtuale RVA 0x1A27E8;
+// sottoclasse di TurretGun) con proprietario il giocatore: all'inizio di m1l3a lo script attacca il giocatore alla .30
+// della jeep (attachturretslot). Non e' una TurretGun: mg_find non la vede, i passi veri restavano accesi e con la testa
+// a piu' di 10 cm dal centro compensavano lo spostamento della jeep (shift_reference): la vista restava ferma nel
+// punto di partenza e la jeep se ne andava (prova dell'utente 11/12/2026, tests\jeep8).
+bool g_veh_turret = false;
+int g_recenter_again = 0;        // fotogrammi al secondo ricentro dopo un caricamento
+int g_respawn_wait = 0;           // fotogrammi da aspettare prima di riprendere la mira dopo la ripartenza
+bool g_respawn_recenter = false;  // la prossima inizializzazione del corpo ricentra (ripartenza dopo la morte)
+float g_pause_body = 0;           // imbardata del corpo all'entrata in pausa / menu
+bool g_pause_have_body = false;
+void veh_turret_check() {
+    bool on = false;
+    HMODULE gm = GetModuleHandleA("gamex86.dll");
+    if (gm && g_have_view) {
+        uintptr_t vvt = (uintptr_t)gm + 0x1A27E8;
+        const BYTE* gl = (const BYTE*)gm + 0x215718;
+        __try {
+            const BYTE* ge = *(const BYTE* const*)(gl + 0x90);
+            int sz = *(const int*)(gl + 0x94), n = *(const int*)(gl + 0x98);
+            if (ge && sz == 0x364 && n > 1 && n <= 4096) {
+                const BYTE* pl = *(const BYTE* const*)(ge + 0x308);
+                for (int i = 1; i < n && pl; i++) {
+                    const BYTE* e = *(const BYTE* const*)(ge + (size_t)i * sz + 0x308);
+                    if (e && *(const uintptr_t*)e == vvt && *(const BYTE* const*)(e + 0x3F0) == pl) {
+                        on = true;
+                        static int nl = 0, nf = 0;
+                        if (getenv("PCVR_VT_LOG") && *getenv("PCVR_VT_LOG") == '2' && nf++ < 400) {
+                            const float* f = (const float*)e;
+                            vm::Vec3 c = cam_pos(g_view);
+                            logf("mohaa: (vt) perno - telecamera %.1f %.1f %.1f, angoli arma %.1f %.1f, vista %.1f",
+                                 f[0x14 / 4] - c.x, f[0x18 / 4] - c.y, f[0x1C / 4] - c.z, f[0x20 / 4], f[0x24 / 4],
+                                 axes_of(g_view).yaw);
+                        }
+                        if (getenv("PCVR_VT_LOG") && nl++ % 45 == 0) {
+                            const float* f = (const float*)e;
+                            logf("mohaa: (vt) origine %.1f %.1f %.1f angoli %.1f %.1f %.1f; 68C %.1f %.1f 698 %.1f %.1f; "
+                                 "limiti %.1f %.1f centro %.1f +-%.1f; vista %.1f",
+                                 f[0x14 / 4], f[0x18 / 4], f[0x1C / 4], f[0x20 / 4], f[0x24 / 4], f[0x28 / 4],
+                                 f[0x68C / 4], f[0x690 / 4], f[0x698 / 4], f[0x69C / 4], f[0x6AC / 4], f[0x6B0 / 4],
+                                 f[0x6B4 / 4], f[0x6B8 / 4], axes_of(g_view).yaw);
+                            {
+                                // (prova) puntatori a entita' (il mezzo?) e i loro angoli; campi 0x71C..0x75C
+                                char b[1200]; int k = 0;
+                                for (int j = 0x300; j < 0x7EC && k < 1000; j += 4) {
+                                    const BYTE* q = *(const BYTE* const*)(e + j);
+                                    if (!q || q == pl) continue;
+                                    for (int m = 1; m < n; m++)
+                                        if (*(const BYTE* const*)(ge + (size_t)m * sz + 0x308) == q) {
+                                            const float* qa = (const float*)(q + 0x20);
+                                            k += sprintf(b + k, " +%X->%d (%.1f %.1f %.1f)", j, m, qa[0], qa[1], qa[2]);
+                                            break;
+                                        }
+                                }
+                                logf("mohaa: (vt) entita':%s", b);
+                                k = 0;
+                                for (int j = 0x71C; j < 0x7D0; j += 4) k += sprintf(b + k, " %X=%.2f", j, *(const float*)(e + j));
+                                logf("mohaa: (vt) 71C..:%s", b);
+                            }
+                            if (nl == 1) {
+                                char b[1200]; int k = 0;
+                                for (int j = 0x6A0; j < 0x7EC && k < 1100; j += 4) {
+                                    float x = *(const float*)(e + j);
+                                    if (fabsf(x) > 0.01f && fabsf(x) < 100000) k += sprintf(b + k, " %X=%.1f", j, x);
+                                }
+                                logf("mohaa: (vt) campi:%s", b);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) { on = false; }
+    }
+    if (on != g_veh_turret)
+        logf("mohaa: %s", on ? "sulla mitragliatrice di un mezzo (jeep): passi veri spenti, si va col mezzo"
+                             : "lasciata la mitragliatrice del mezzo: passi veri di nuovo accesi");
+    g_veh_turret = on;
+}
+
+// prova (PCVR_GROUND_LOG): campi del client del giocatore (playerState) per trovare l'entita' sotto i piedi
+void ground_probe() {
+    static int cnt = 0;
+    if (!getenv("PCVR_GROUND_LOG") || cnt++ % 30) return;
+    HMODULE gm = GetModuleHandleA("gamex86.dll");
+    if (!gm) return;
+    const BYTE* gl = (const BYTE*)gm + 0x215718;
+    __try {
+        const BYTE* ge = *(const BYTE* const*)(gl + 0x90);
+        int sz = *(const int*)(gl + 0x94), n = *(const int*)(gl + 0x98);
+        if (!ge || sz != 0x364) return;
+        const BYTE* pl = *(const BYTE* const*)(ge + 0x308);
+        if (!pl) return;
+        const BYTE* cl = *(const BYTE* const*)(pl + 0x50);
+        if (!cl) return;
+        const float* eo = (const float*)(pl + 0x14);
+        const float* co = (const float*)(cl + 0x14);
+        char b[600]; int k = 0;
+        for (int j = 0x2C; j <= 0x60; j += 4) k += sprintf(b + k, " %X=%d", j, *(const int*)(cl + j));
+        logf("mohaa: (prova) terra: entita' %.1f %.1f %.1f, client+14 %.1f %.1f %.1f, int:%s", eo[0], eo[1], eo[2], co[0], co[1], co[2], b);
+        int g = *(const int*)(cl + 0x40);
+        if (g > 0 && g < n) {
+            const BYTE* e = *(const BYTE* const*)(ge + (size_t)g * sz + 0x308);
+            if (e) { const float* o = (const float*)(e + 0x14); logf("mohaa: (prova) terra: entita' %d a %.1f %.1f %.1f", g, o[0], o[1], o[2]); }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+void roomscale(float stick_mag) {
+    float hq[4], hp[3];
+    ground_probe();
+    veh_turret_check();
+    int glued = player_glued();
+    {
+        static int was_glued = -1;
+        if (glued != was_glued)
+            logf(glued >= 0 ? "mohaa: giocatore incollato all'entita' %d dallo script: passi veri spenti, si va con lei"
+                            : "mohaa: giocatore non piu' incollato: passi veri di nuovo accesi", glued);
+        was_glued = glued;
+        // il corpo gira con l'entita' (camion che curva): come uno scatto della levetta, della variazione della sua
+        // imbardata (Entity+0x24, angoli a +0x20; tests\gira1: da -2 a -169 gradi lungo la strada di m4l3)
+        static int yaw_ent = -1; static float yaw_prev = 0;
+        if (glued >= 0 && glued == yaw_ent && std::isfinite(g_glue_yaw)) {
+            float d = wrap180(g_glue_yaw - yaw_prev);
+            if (fabsf(d) < 20 && d != 0 && eng::viewangles && A.active && !mg_mounted() && !tank_on()) {
+                A.body_yaw = wrap180(A.body_yaw + d);
+                eng::viewangles[1] += d;
+            }
+        }
+        yaw_ent = glued; yaw_prev = g_glue_yaw;
+    }
+    bool ok = C.roomscale && A.active && g_have_view && !mg_mounted() && !tank_on() && !g_vehicle && !g_veh_turret && !g_mg_dism && glued < 0 && st::head_pose(hq, hp);
+    if (!ok) { RS.have = false; RS.driving = false; RS.ground = -1; RS.have_dpos = false; g_collect_ents = false; return; }
+    // spostamento della piattaforma sotto i piedi (barca): non sono passi nostri. Prima veniva compensato come se lo
+    // fossero: la testa restava indietro, il soldato camminava all'indietro sulla barca e finiva in acqua (prova
+    // dell'utente 13/12/2026, Omaha)
+    vm::Vec3 carry{0, 0, 0};
+    {
+        int gn = -1; vm::Vec3 gp{};
+        bool on = ground_platform(gn, gp);
+        // posizione DISEGNATA della piattaforma: l'entita' traslata del fotogramma piu' vicina alla sua origine sul
+        // server. Il server la sposta a scatti (treno di m6l3: 0 per ~4 fotogrammi, poi 5,6 unita'), la telecamera e la
+        // carrozza disegnata insieme e di continuo (tests\treno4: scarto fra le due entro 0,02 unita'): con lo spostamento
+        // del server i passi veri spostavano la vista avanti e indietro di 2-8 cm a ogni fotogramma (prova dell'utente
+        // 16/12/2026, "nella carrozza quando mi guardo attorno trema tutto"; tests\treno5)
+        g_collect_ents = on;
+        const CamEnt* de = nullptr;
+        if (on) {
+            float bd = 32;
+            for (const CamEnt& e : g_cam_ents) { float dd = v3len(v3sub(e.p, gp)); if (dd < bd) { bd = dd; de = &e; } }
+        }
+        if (on && gn == RS.ground) {
+            carry = de && RS.have_dpos ? v3sub(de->p, RS.dpos) : v3sub(gp, RS.gpos);
+            if (v3len(carry) > 64) carry = vm::Vec3{0, 0, 0};   // salto (caricamento): non e' movimento
+        }
+        RS.have_dpos = de != nullptr;
+        if (de) RS.dpos = de->p;
+        static const bool no_carry = getenv("PCVR_NO_CARRY") != nullptr;   // prova: comportamento di prima
+        if (no_carry) carry = vm::Vec3{0, 0, 0};
+        static int nlog = 0;
+        if (on && gn != RS.ground && nlog < 40) { nlog++; logf("mohaa: passi veri: in piedi sull'entita' %d (piattaforma: il suo spostamento non conta come passi)", gn); }
+        else if (!on && RS.ground >= 0 && nlog < 40) { nlog++; logf("mohaa: passi veri: scesi dall'entita' %d (%.1f m portati)", RS.ground, RS.carried); }
+        if (!on || gn != RS.ground) RS.carried = 0;
+        RS.ground = on ? gn : -1;
+        RS.gpos = gp;
+        RS.carried += v3len(carry) / cfg().vr_units_per_meter;
+    }
+    vm::Vec3 m{0, 0, 0};
+    if (RS.have) {
+        vm::Vec3 b = world_to_body(v3add(RS.W, carry));
+        m = vm::Vec3{-b.x, 0, -b.z};
+    }
+    float ml = sqrtf(m.x * m.x + m.z * m.z);
+    bool was = RS.driving;
+    if (RS.have && was && stick_mag == 0 && ml < 0.5f && ml > 0) {
+        st::shift_reference(m.x, m.z);
+        RS.moved += ml;
+    }
+    RS.W = body_origin_world();
+    RS.have = true;
+    float hx = hp[0] - (was ? m.x : 0), hz = hp[2] - (was ? m.z : 0);
+    float hl = sqrtf(hx * hx + hz * hz);
+    if (stick_mag > 0) { RS.driving = false; return; }
+    if (was) {
+        RS.still = ml < 0.001f ? RS.still + 1 : 0;
+        if (RS.still > 45) {   // contro un muro: si smette di spingere finche' la testa non si sposta di 15 cm
+            RS.blocked = true; RS.blk_x = hx; RS.blk_z = hz; RS.driving = false; RS.still = 0;
+            logf("mohaa: passi veri: il personaggio non riesce ad avanzare (muro?)");
+            return;
+        }
+    }
+    if (RS.blocked) {
+        if (sqrtf((hx - RS.blk_x) * (hx - RS.blk_x) + (hz - RS.blk_z) * (hz - RS.blk_z)) < 0.15f) return;
+        RS.blocked = false;
+    }
+    RS.driving = hl > 0.10f || (was && hl > 0.03f);
+    if (!RS.driving) {
+        if (was && getenv("PCVR_ROOM_LOG")) logf("mohaa: (prova) passi veri: fermo, testa a %.3f %.3f, percorsi %.2f m", hx, hz, RS.moved);
+        return;
+    }
+    if (!RS.said) { RS.said = true; logf("mohaa: passi veri: il personaggio segue la testa"); }
+    float view_rel = -wrap180(axes_of(g_view).yaw - A.body_yaw);
+    float a = (atan2f(hx, hz) * DEG - view_rel) * RAD;
+    float f = cosf(a), sd = sinf(a), mm = (std::max)(fabsf(f), fabsf(sd));
+    float sp = (std::max)(0.15f, (std::min)(1.0f, hl * 2.0f));
+    K.fwd = f / mm * sp;
+    K.side = sd / mm * sp;
+    K.moving = sp;
+    if (getenv("PCVR_ROOM_LOG")) logf("mohaa: (prova) passi veri: testa %.3f %.3f, mosso %.3f %.3f, velocita' %.2f", hx, hz, m.x, m.z, sp);
+}
+
+void update_controls(float dt) {
+    st::HandInfo* h = g_hand;
+    bool any = g_hand_ok[0] || g_hand_ok[1];
+    K.moving = K.turning = 0;
+    K.fwd = K.side = 0;
+    if (!C.controllers || !any || !eng::ok) return;
+
+    if ((g_hand_ok[1] && h[1].trigger > 0.5f) || (g_hand_ok[0] && h[0].trigger > 0.5f)) g_fire_ms = GetTickCount64();   // (traccianti della .30 della jeep)
+    bool in[N_IN] = {h[0].trigger > 0.5f, h[1].trigger > 0.5f, h[0].squeeze > 0.5f, h[1].squeeze > 0.5f,
+                     h[0].primary, h[0].secondary, h[1].primary, h[1].secondary, h[0].menu, h[0].stick_click,
+                     h[1].stick_click, false, false, false, false};
+    // levetta destra su/giu' = azioni (con la mira con la mano); con aim = levetta guarda su/giu'
+    if (C.aim_hand) {
+        bool up_prev = K.prev[R_UP], dn_prev = K.prev[R_DOWN];
+        in[R_UP] = h[1].stick_y > (up_prev ? 0.5f : 0.8f) && fabsf(h[1].stick_x) < 0.6f;
+        in[R_DOWN] = h[1].stick_y < (dn_prev ? -0.5f : -0.8f) && fabsf(h[1].stick_x) < 0.6f;
+    }
+    {
+        bool l_prev = K.prev[R_LEFT], r_prev = K.prev[R_RIGHT];
+        in[R_LEFT] = h[1].stick_x < (l_prev ? -0.5f : -0.8f) && fabsf(h[1].stick_y) < 0.6f;
+        in[R_RIGHT] = h[1].stick_x > (r_prev ? 0.5f : 0.8f) && fabsf(h[1].stick_y) < 0.6f;
+    }
+    bool raw_grip[2] = {in[L_GRIP], in[R_GRIP]};
+    // selezione rapida delle armi aperta: l'impugnatura destra prende la miniatura (non e' "usa")
+    bool wheel_grip = wheel_update(g_hand_ok[1] && h[1].squeeze > 0.5f);
+    if (wheel_grip) in[R_GRIP] = false;
+    mg_controls(in);   // mitragliatrice fissa: le impugnature sulle maniglie non sono "usa" / livello alternativo
+    touch_use_update();
+    // la sinistra che tiene il fucile (due mani) stringe l'impugnatura: non e' il livello alternativo (X ricarica)
+    bool layer = g_layer >= 0 && in[g_layer] && !(g_layer == 2 && two_hands_held());
+    // sessione di regolazione del laser: la levetta su/giu' alza/abbassa il laser invece di cambiare arma (le armi
+    // restano sul livello alternativo: impugnatura sinistra + levetta su/giu' = fucile / mitra; A/B = granata / pistola)
+    if (C.laser_adjust && !layer && !grenade_in_hand()) {
+        laser_adjust_update(fabsf(h[1].stick_x) < 0.6f ? h[1].stick_y : 0, dt);
+        in[R_UP] = in[R_DOWN] = false;
+    }
+    // fucile col cannocchiale: lo zoom del gioco (colpo secondario) nasconde l'arma e il mirino VR: niente grilletto
+    // sinistro senza livello (con il livello resta "sporgiti a sinistra")
+    if (!layer && scope_weapon()) in[0] = false;
+    // binocolo nella mano sinistra: il suo grilletto e' il "fuoco" del binocolo (activateitem del gioco: il punto
+    // guardato, es. lo strike aereo), come il grilletto destro
+    if (!layer && binoc_on()) {
+        in[1] = in[1] || in[0];
+        in[0] = false;
+    }
+    for (int g = 0; g < 2; g++) {   // impugnature: ogni pressione nel log (porta che non si apriva nel visore)
+        int i = L_GRIP + g;
+        if (raw_grip[g] && !K.grip_prev[g]) {
+            static int n = 0;
+            if (n++ < 300) {
+                const char* what;
+                if (!in[i]) what = i == R_GRIP && wheel_grip ? "selezione armi" : "bloccata (mitragliatrice fissa vicina)";
+                else if (i == g_layer) what = "livello alternativo (tenuta)";
+                else if (layer && g_act_alt[i].kind != Action::None) what = g_act_alt[i].cmd.c_str();
+                else what = g_act[i].cmd.c_str();
+                logf("mohaa: impugnatura %s premuta (%.2f)%s: %s", g ? "destra" : "sinistra", h[g].squeeze,
+                     layer && i != g_layer ? ", sinistra tenuta" : "", what);
+            }
+        }
+        K.grip_prev[g] = raw_grip[g];
+    }
+    // levetta sinistra premuta + impugnatura sinistra tenute: opzioni VR (il click della levetta non fa la sua azione)
+    {
+        bool lg = g_hand_ok[0] && h[0].squeeze > 0.5f;
+        if (in[L_STICK] && lg) K.lstick_long = true;
+        opt_ingame(in[L_STICK], lg);
+    }
+    for (int i = 0; i < N_IN; i++) {
+        if (i == g_layer) { K.prev[i] = in[i]; continue; }
+        bool edge = in[i] && !K.prev[i], rel = !in[i] && K.prev[i];
+        if (edge) K.layer_at_press[i] = layer;
+        bool alt = K.layer_at_press[i] && g_act_alt[i].kind != Action::None;
+        const Action& a = alt ? g_act_alt[i] : g_act[i];
+        if (i == 0) {
+            // le due levette premute insieme: taratura del rollio (si fa col fucile tenuto a due mani, l'utente); i
+            // click e le pressioni lunghe delle due levette (corsa, laser, salvataggio, ricentro) non scattano
+            bool both = in[L_STICK] && in[R_STICK];
+            if (both && !K.both_sticks) roll_calibrate();
+            if (both) { K.lstick_long = true; K.recentered_this_hold = true; }
+            K.both_sticks = both || (K.both_sticks && (in[L_STICK] || in[R_STICK]));
+        }
+        if (i == R_STICK && a.kind == Action::Recenter) {
+            // ricentro tenendo premuta la levetta (recenter_hold secondi)
+            if (in[i]) {
+                K.rstick_hold += dt;
+                if (K.rstick_hold >= C.recenter_hold && !K.recentered_this_hold) { st::recenter(); K.recentered_this_hold = true; }
+            } else {
+                // click breve: r_stick_tap (salvataggio rapido)
+                if (K.prev[i] && !K.recentered_this_hold && !C.r_stick_tap.empty()) {
+                    hold_cmd(C.r_stick_tap, i, true);
+                    logf("mohaa: levetta destra (click): '%s'", C.r_stick_tap.c_str());
+                }
+                K.rstick_hold = 0; K.recentered_this_hold = false;
+            }
+        } else if (i == L_STICK && !alt && C.aim_hide_hold > 0) {
+            // levetta sinistra: click = la sua azione (passo/corsa) al rilascio; tenuta aim_hide_hold secondi = laser e
+            // puntino rosso spenti / di nuovo accesi (richiesta dell'utente)
+            if (in[i]) {
+                K.lstick_hold += dt;
+                if (K.lstick_hold >= C.aim_hide_hold && !K.lstick_long) {
+                    K.lstick_long = true;
+                    g_aim_hidden = !g_aim_hidden;
+                    logf("mohaa: levetta sinistra tenuta: laser e puntino %s", g_aim_hidden ? "spenti" : "accesi");
+                }
+            } else {
+                if (K.prev[i] && !K.lstick_long) {
+                    do_action(a, i, alt, true, true, false);
+                    do_action(a, i, alt, false, false, true);
+                }
+                K.lstick_hold = 0; K.lstick_long = false;
+            }
+        } else if (i == L_STICK && alt) {
+            // con l'impugnatura sinistra: l'azione alternativa al rilascio (tenuta = opzioni VR, sopra)
+            if (!in[i]) {
+                if (K.prev[i] && !K.lstick_long) {
+                    do_action(a, i, alt, true, true, false);
+                    do_action(a, i, alt, false, false, true);
+                }
+                K.lstick_hold = 0; K.lstick_long = false;
+            }
+        } else if (i == R_GRIP && !alt && a.kind == Action::Hold && a.cmd == "+use" && (TU.active || (edge && touch_reach() && g_hand_touch && !mg_near_any()))) {
+            if (edge && !TU.active) {
+                TU = TouchUse{}; TU.active = true; TU.down = true;
+                logf("mohaa: usa: mano sulla superficie e impugnatura destra: vista del gioco verso la mano");
+            }
+            if (rel) TU.down = false;
+        } else if (in[i] || K.prev[i]) {
+            do_action(a, i, alt, in[i], edge, rel);
+        }
+        K.prev[i] = in[i];
+    }
+
+    // levetta sinistra: direzione nel corpo (testa, controller sinistro o arma), poi rispetto alla vista del gioco
+    float lx = dz(h[0].stick_x), ly = dz(h[0].stick_y);
+    float mag = sqrtf(lx * lx + ly * ly);
+    if (mag > 1) { lx /= mag; ly /= mag; mag = 1; }
+    if (mag > 0) {
+        // imbardata (gradi, + = a destra) della direzione di riferimento nello spazio del corpo
+        float ref = 0;
+        if (C.move_dir == "mano_sinistra" && g_hand_ok[0]) {
+            vm::Vec3 d = vm::qrot(vm::Quat{h[0].q[0], h[0].q[1], h[0].q[2], h[0].q[3]}, {0, 0, 1});
+            ref = atan2f(d.x, d.z) * DEG;
+        } else if (C.move_dir == "testa") {
+            float q[4], p[3];
+            if (st::head_pose(q, p)) {
+                vm::Vec3 d = vm::qrot(vm::Quat{q[0], q[1], q[2], q[3]}, {0, 0, 1});
+                ref = atan2f(d.x, d.z) * DEG;
+            }
+        } else {
+            ref = A.active ? -wrap180(A.tgt_yaw - A.body_yaw) : 0;   // arma
+        }
+        // vista del gioco rispetto al corpo (+ = a destra)
+        float view_rel = 0;
+        if (A.active && g_have_view) view_rel = -wrap180(axes_of(g_view).yaw - A.body_yaw);
+        float stick_ang = atan2f(lx, ly) * DEG;            // 0 = avanti, + = a destra
+        float a = (ref + stick_ang - view_rel) * RAD;      // rispetto alla vista del gioco
+        // velocita' piena del gioco in quella direzione (il gioco ha solo corsa e camminata: la velocita' e'
+        // max(|avanti|, |lato|)): il componente maggiore va a 1
+        float f = cosf(a), sd = sinf(a), m = (std::max)(fabsf(f), fabsf(sd));
+        K.fwd = f / m;
+        K.side = sd / m;
+        K.moving = mag;
+    }
+    if (mg_veh_stick()) { K.fwd = K.side = 0; K.moving = 0; mag = 0; }   // la levetta sinistra gira la .30 della jeep
+    // carro armato: la levetta guida il mezzo com'e' (avanti/indietro = marcia, lato = sterzo, comandi del gioco), non
+    // girata verso la testa o la mano (in tests\tank1 la levetta a destra diventava avanti 0,35 + lato 1)
+    if (tank_on()) { K.fwd = ly; K.side = lx; K.moving = mag; }
+    roomscale(mag);
+    // camminare con la levetta poco inclinata
+    // anche coi passi veri (il personaggio segue la testa, ~1 m/s: molto sotto il passo del gioco): prima andava in
+    // corsa, piu' rumorosa (nelle animazioni del gioco i passi sono "walk" o "run"; richiesta dell'utente 16/12)
+    bool walk = (mag > 0.01f && mag < C.run_threshold) || (mag <= 0.01f && RS.driving);
+    if (walk != K.walk_auto && !C.walk_cmd.empty()) {
+        if (getenv("PCVR_ROOM_LOG")) logf("mohaa: (prova) modalita' passo %s (levetta %.2f, passi veri %d)", walk ? "si'" : "no", mag, (int)RS.driving);
+        hold_cmd(C.walk_cmd, 40, walk == C.walk_when_held);
+        K.walk_auto = walk;
+    }
+
+    // levetta destra: girare (scatti o continua)
+    float rx = dz(h[1].stick_x), ry = dz(h[1].stick_y);
+    float turn = 0;   // gradi, + = a destra
+    // con l'impugnatura sinistra e azioni alt_ sulla levetta destra a sinistra/destra non si gira
+    bool lr_alt = layer && (g_act_alt[R_LEFT].kind != Action::None || g_act_alt[R_RIGHT].kind != Action::None);
+    if (lr_alt || K.layer_at_press[R_LEFT] && K.prev[R_LEFT] || K.layer_at_press[R_RIGHT] && K.prev[R_RIGHT]) {
+        K.snap_armed = false;   // niente scatto lasciando l'impugnatura con la levetta ancora spinta
+    } else if (C.turn == "no") {
+        // rotazione con la levetta spenta (opzioni VR)
+    } else if (C.turn == "continua") {
+        turn = rx * C.turn_speed * dt;
+        K.turning = fabsf(rx);
+    } else {
+        if (fabsf(h[1].stick_x) < 0.3f) K.snap_armed = true;
+        if (K.snap_armed && fabsf(h[1].stick_x) > 0.7f && !in[R_UP] && !in[R_DOWN]) {
+            turn = (h[1].stick_x > 0 ? 1 : -1) * C.snap_deg;
+            K.snap_armed = false;
+            K.turning = 1;
+        }
+    }
+    // sulla mitragliatrice si gira con le mani (sulla .30 della jeep: girandosi col visore, MG.ring)
+    if (mg_mounted()) turn = 0;
+    // nel carro si gira solo il corpo (la torretta la punta la mano: cl.viewangles non conta)
+    if (tank_on() && turn != 0) { if (A.active) A.body_yaw = wrap180(A.body_yaw - turn); turn = 0; }
+    if (eng::viewangles && turn != 0) {
+        if (A.active) A.body_yaw = wrap180(A.body_yaw - turn);
+        eng::viewangles[1] -= turn;   // il gioco gira subito con il corpo
+    }
+    if (!C.aim_hand && eng::viewangles && C.pitch_speed > 0 && ry != 0)
+        eng::viewangles[0] = (std::max)(-85.0f, (std::min)(85.0f, eng::viewangles[0] - ry * C.pitch_speed * dt));
+}
+
+// mira con la mano: angoli voluti dal controller destro (punto a crosshair_distance lungo la canna, visto dalla
+// testa del gioco = origine del corpo). La vista disegnata = cl.viewangles + uno scarto del gioco (delta_angles del
+// server, veicoli); la vista puo' arrivare in ritardo di qualche fotogramma (sul camion di m1l1 il gioco non predice):
+// una correzione in retroazione andrebbe in oscillazione. Si stima lo scarto (vista - cl.viewangles di "lag"
+// fotogrammi prima) e si scrivono gli angoli voluti meno lo scarto (anello aperto).
+int g_frame_no = 0;   // fotogrammi (on_frame_begin)
+
+struct AimHist {
+    float cl_yaw[64] = {}, cl_pitch[64] = {};
+    unsigned n = 0;
+    float off_yaw = 0, off_pitch = 0;
+    bool have_off = false;
+    int off_frame = 0;            // fotogramma dell'ultimo aggiornamento dello scarto
+    int lag = 6;                  // fotogrammi fra la scrittura di cl.viewangles e la vista disegnata (stimato)
+    // prova del ritardo (GAME step)
+    int step_frames = 0;
+    float step_base = 0;
+} H;
+
+// Ritardo della vista rispetto a cl.viewangles, imparato quando la mira si muove: per ogni k (1..8 fotogrammi) lo
+// scarto vista - cl di k fotogrammi prima; con il k giusto resta costante mentre la mano si muove, con gli altri no.
+// Con il ritardo sicuro lo scarto si aggiorna a ogni fotogramma (anche con la mano che si muove): il rinculo delle
+// armi (viewkick: la vista salta su di 1-2 gradi a ogni colpo e poi torna) si segue subito. Prima si aggiornava solo
+// con la mira ferma da 9 fotogrammi: col tremolio vero della mano lo scarto restava quello del rinculo e il colpo
+// dopo partiva 1-1,5 gradi sotto il laser (Thompson, prova dell'utente).
+struct LagEst {
+    float err[9] = {};            // errore medio (gradi) per ritardo k
+    float prev_y[9] = {}, prev_p[9] = {};
+    bool have_prev = false;
+    int L = 0;                    // ritardo sicuro (0 = non ancora)
+    int moving_frames = 0;
+} LE;
+
+bool aim_offset_continuous(const ViewAxes& v) {
+    if (H.n < 12) return false;
+    float cy[9], cp[9];
+    for (int k = 1; k <= 8; k++) {
+        cy[k] = wrap180(v.yaw - H.cl_yaw[(H.n - k) & 63]);
+        cp[k] = v.pitch - H.cl_pitch[(H.n - k) & 63];
+    }
+    float mv = fabsf(wrap180(H.cl_yaw[(H.n - 1) & 63] - H.cl_yaw[(H.n - 2) & 63])) +
+               fabsf(H.cl_pitch[(H.n - 1) & 63] - H.cl_pitch[(H.n - 2) & 63]);
+    if (LE.have_prev && mv > 0.03f) {
+        LE.moving_frames++;
+        for (int k = 1; k <= 8; k++) {
+            float d = fabsf(wrap180(cy[k] - LE.prev_y[k])) + fabsf(cp[k] - LE.prev_p[k]);
+            LE.err[k] = LE.err[k] * 0.95f + (std::min)(d, 5.0f) * 0.05f;
+        }
+        if (LE.moving_frames > 30) {
+            int best = 1, second = 0;
+            for (int k = 2; k <= 8; k++) if (LE.err[k] < LE.err[best]) best = k;
+            float sec = 1e9f;
+            for (int k = 1; k <= 8; k++) if (k != best && LE.err[k] < sec) { sec = LE.err[k]; second = k; }
+            // isteresi: un ritardo imparato resta finche' un altro non e' chiaramente migliore (il rinculo alza
+            // l'errore di tutti per qualche fotogramma)
+            int L = LE.L;
+            if (!L) L = LE.err[best] < 0.5f * sec ? best : 0;
+            else if (best != L && LE.err[best] < 0.5f * LE.err[L]) L = best;
+            if (L != LE.L) logf("mohaa: ritardo della vista %s (%d fotogrammi; errori %.3f / %.3f)",
+                               L ? "imparato" : "incerto", L ? L : best, LE.err[best], sec);
+            LE.L = L;
+            (void)second;
+        }
+    }
+    float dL = LE.L && LE.have_prev ? fabsf(wrap180(cy[LE.L] - LE.prev_y[LE.L])) + fabsf(cp[LE.L] - LE.prev_p[LE.L]) : 99;
+    for (int k = 1; k <= 8; k++) { LE.prev_y[k] = cy[k]; LE.prev_p[k] = cp[k]; }
+    LE.have_prev = true;
+    if (!LE.L || !C.aim_continuous) return false;
+    // la vista deve seguire cl.viewangles: se il gioco la tiene lui (scala, filmati) lo scarto cambierebbe a ogni
+    // fotogramma e inseguirlo farebbe scappare cl.viewangles; si usa solo se e' stabile (rinculo: pochi decimi)
+    if (dL > 0.6f || A.no_follow > 0) return false;
+    float ny = cy[LE.L], np_ = cp[LE.L];
+    if (fabsf(wrap180(ny - H.off_yaw)) > 10 || fabsf(np_ - H.off_pitch) > 10) return false;   // salto: regola vecchia
+    H.off_yaw = ny;
+    H.off_pitch = np_;
+    H.have_off = true;
+    H.off_frame = g_frame_no;
+    return true;
+}
+
+void aim_estimate_offset(const ViewAxes& v) {
+    if (aim_offset_continuous(v)) return;
+    // con cl.viewangles fermo da almeno lag+3 fotogrammi, lo scarto e' la differenza attuale
+    int need = H.lag + 3;
+    if (H.n < (unsigned)need) return;
+    float y0 = H.cl_yaw[(H.n - 1) & 63], p0 = H.cl_pitch[(H.n - 1) & 63];
+    for (int i = 2; i <= need; i++) {
+        if (fabsf(wrap180(H.cl_yaw[(H.n - i) & 63] - y0)) > 0.05f || fabsf(H.cl_pitch[(H.n - i) & 63] - p0) > 0.05f) return;
+    }
+    float ny = wrap180(v.yaw - y0), np_ = v.pitch - p0;
+    if (getenv("PCVR_AIM_LOG") && (fabsf(wrap180(ny - H.off_yaw)) > 0.2f || fabsf(np_ - H.off_pitch) > 0.2f))
+        logf("mohaa: (prova) scarto vista-cl stimato %.2f %.2f -> %.2f %.2f (vista %.2f %.2f)", H.off_yaw, H.off_pitch, ny, np_, v.yaw, v.pitch);
+    H.off_yaw = ny;
+    H.off_pitch = np_;
+    H.have_off = true;
+    H.off_frame = g_frame_no;
+}
+
+void aim_record() {
+    if (!eng::viewangles) return;
+    H.cl_yaw[H.n & 63] = eng::viewangles[1];
+    H.cl_pitch[H.n & 63] = eng::viewangles[0];
+    H.n++;
+}
+
+float aim_distance();
+void barrel_ray(vm::Vec3& o, vm::Vec3& d, float* start);
+bool mg_aim(float& yaw, float& pitch);
+bool mg_ray(vm::Vec3& o, vm::Vec3& d);
+bool mg_mounted();
+
+// prova: oggetto Player del server (gamex86), trovato cercando in memoria gli angoli degli occhi (Player+0x714:
+// beccheggio, imbardata, 0) uguali alla vista, con la tabella virtuale dentro gamex86. Per la traccia dei colpi.
+const BYTE* g_player_obj = nullptr;
+const BYTE* g_player_cand[2] = {};
+int find_player(float pitch, float yaw) {
+    HMODULE gm = GetModuleHandleA("gamex86.dll");
+    if (!gm) return 0;
+    uintptr_t lo = (uintptr_t)gm, hi = lo + 0x400000;
+    int found = 0;
+    MEMORY_BASIC_INFORMATION mbi;
+    for (uintptr_t a = 0x10000; a < 0x7FFF0000 && VirtualQuery((void*)a, &mbi, sizeof mbi); a = (uintptr_t)mbi.BaseAddress + mbi.RegionSize) {
+        if (mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE || !(mbi.Protect & (PAGE_READWRITE)) || (mbi.Protect & PAGE_GUARD)) continue;
+        const BYTE* b = (const BYTE*)mbi.BaseAddress;
+        size_t n = mbi.RegionSize;
+        for (size_t i = 0; i + 0x720 <= n; i += 4) {
+            const float* f = (const float*)(b + i + 0x714);
+            if (!(f[0] == f[0]) || !(f[1] == f[1]) || fabsf(f[1]) > 1000) continue;
+            if ((fabsf(f[0] - pitch) > 0.3f && fabsf(f[0] + pitch) > 0.3f) || f[2] != 0) continue;
+            float dy = fmodf(f[1] - yaw + 720.0f, 360.0f);
+            if (dy > 0.3f && dy < 359.7f) continue;
+            uintptr_t vt = *(const uintptr_t*)(b + i);
+            if (vt < lo || vt >= hi) continue;
+            if (found < 2) g_player_cand[found] = b + i;
+            if (!found) g_player_obj = b + i;
+            logf("mohaa: (prova) Player? %p (tabella %p, occhi %.2f %.2f)", b + i, (void*)vt, f[0], f[1]);
+            found++;
+        }
+    }
+    return found;
+}
+
+void read_player_eyes(float& p, float& y, int k = 0) {
+    const BYTE* o = g_player_cand[k];
+    if (!o) return;
+    __try { p = *(const float*)(o + 0x714); y = *(const float*)(o + 0x718); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { g_player_cand[k] = nullptr; }
+}
+
+// sussulto quando si viene colpiti: il gioco alza e gira la vista di colpo (30 gradi in su e 11 di lato con
+// cl.viewangles fermo, seminterrato di m1l2a) e in un secondo circa la riporta dov'era. Prendere quel salto come nuovo
+// scarto vista-cl girava cl.viewangles; quando il gioco riportava la vista lo scarto non lo seguiva piu': errore
+// crescente, mira sospesa e corpo rigirato ogni 2 s mentre ti sparano (tests\hit6). Durante il sussulto lo scarto
+// resta quello di prima (la vista sussulta e torna come senza VR) e non conta come "il gioco comanda la vista".
+struct Flinch { int frames = 0; float prev_dev = 0; int n = 0; } FL;
+
+void flinch_update(const ViewAxes& v) {
+    // dopo un caricamento o una reinizializzazione del corpo lo scarto e' ancora una prima stima: niente sussulti
+    static int inits = -1, quiet = 0;
+    if (g_body_inits != inits) { inits = g_body_inits; quiet = 90; }
+    int k = LE.L ? LE.L : H.lag;
+    if (quiet > 0 || !H.have_off || H.n <= (unsigned)k || A.no_follow >= 45) {
+        if (quiet > 0) quiet--;
+        FL.frames = 0; FL.prev_dev = 0; return;
+    }
+    float dy = wrap180(v.yaw - H.cl_yaw[(H.n - k) & 63] - H.off_yaw), dp = v.pitch - H.cl_pitch[(H.n - k) & 63] - H.off_pitch;
+    float dev = sqrtf(dy * dy + dp * dp);
+    if (dev - FL.prev_dev > 5) {   // anche un colpo nuovo mentre la vista sta ancora tornando
+        if (FL.n++ < 20) logf("mohaa: sussulto (colpito?): vista spostata di %.1f gradi (%.1f di lato, %.1f in alto), scarto vista-cl tenuto", dev, dy, dp);
+        FL.frames = 150;
+    } else if (FL.frames > 0) {
+        if (dev < 2 && FL.frames < 140) FL.frames = 0;   // tornata
+        else FL.frames--;
+    }
+    FL.prev_dev = dev;
+}
+
+void update_aim() {
+    A.have_tgt = false;
+    if (!g_have_view || !eng::viewangles) return;
+    ViewAxes v = axes_of(g_view);
+    if (H.step_frames > 0) {   // prova: quanti fotogrammi ci mette la vista a seguire cl.viewangles
+        logf("mohaa: (prova) passo: cl.viewangles %.2f, vista %.2f (%+.2f dalla partenza)", eng::viewangles[1], v.yaw,
+             wrap180(v.yaw - H.step_base));
+        H.step_frames--;
+    }
+    if (!A.active || !g_hand_ok[1]) { aim_record(); return; }
+    flinch_update(v);
+    if (FL.frames == 0) aim_estimate_offset(v);
+    if (!H.have_off) {   // prima stima: come se la vista fosse gia' aggiornata
+        H.off_yaw = wrap180(v.yaw - eng::viewangles[1]);
+        H.off_pitch = v.pitch - eng::viewangles[0];
+        H.have_off = true;
+    }
+    const st::HandInfo& h = g_hand[1];
+    vm::Quat q{h.q[0], h.q[1], h.q[2], h.q[3]};
+    vm::Vec3 o{h.p[0], h.p[1], h.p[2]};
+    // senza arma in mano (scala: il gioco la rinfodera; holster) la vista del gioco segue la testa: sulla scala il
+    // gioco sale o scende secondo dove guardi (global/mike_torso.st: LOOKING_UP "-30"), "usa" va dove guardi
+    float hq[4], hp[3];
+    bool head = C.unarmed_head && g_noweapon >= 10 && st::head_pose(hq, hp);
+    if (head) { q = vm::Quat{hq[0], hq[1], hq[2], hq[3]}; o = vm::Vec3{hp[0], hp[1], hp[2]}; }
+    vm::Vec3 bo, bd;
+    if (!head) barrel_ray(bo, bd, nullptr);   // la mira segue la canna (laser), non il raggio del controller
+    if (head != A.head_aim) {
+        A.head_aim = head;
+        logf("mohaa: vista del gioco dalla %s", head ? "testa (nessuna arma in mano)" : "mano (arma)");
+    }
+    vm::Vec3 d = vm::qrot(q, {0, 0, 1});
+    if (!head) { o = bo; d = bd; }
+    float D = head ? C.crosshair_distance : aim_distance();   // metri (laser: dove il raggio tocca il mondo)
+    // binocolo: la vista del gioco (e "usa" del binocolo: il punto per lo strike) va dove guarda il binocolo, il centro
+    // delle due immagini; punto lontano (200 m): binocolo e telecamera del gioco stanno a pochi cm
+    if (head && binoc_on()) { binoc_aim(o, d); D = 200.0f; }
+    vm::Vec3 t{o.x + d.x * D, o.y + d.y * D, o.z + d.z * D};
+    if (!head) melee_aim(t);   // colpo col calcio: la vista va dove va la mano
+    // il colpo parte dalla telecamera del gioco, che con il beccheggio si sposta (occhi del modello che si piega:
+    // eye_shift): nello spazio del corpo e' a +o di body_full. Direzione dalla telecamera, non dall'origine del corpo
+    // (prima: ~1 grado di scarto sul bancone a 1.6 m, tests\laser5)
+    if (C.eye_comp) {
+        vm::Mat4 bf = body_full(g_view);
+        float upm = cfg().vr_units_per_meter;
+        t.x -= bf.m[3][0] / upm; t.y -= bf.m[3][1] / upm; t.z -= bf.m[3][2] / upm;
+    }
+    if (tank_on() && getenv("PCVR_TANK_LOG") && g_frame_no % 45 == 0) {
+        vm::Mat4 bf = body_full(g_view);
+        logf("mohaa: (carro) raggio da %.2f %.2f %.2f dir %.2f %.2f %.2f, D %.1f, punto %.2f %.2f %.2f, spostamento %.1f %.1f %.1f, testa %d", o.x, o.y, o.z, d.x, d.y, d.z, D, t.x, t.y, t.z,
+             bf.m[3][0], bf.m[3][1], bf.m[3][2], head ? 1 : 0);
+    }
+    float ty = atan2f(t.x, t.z) * DEG;                            // + = a destra del corpo
+    float tp = atan2f(t.y, sqrtf(t.x * t.x + t.z * t.z)) * DEG;   // + = in su
+    if (getenv("PCVR_FOLLOW_LOG") && g_frame_no % 5 == 0) {   // prova: da dove viene la mira voluta
+        vm::Mat4 bf = body_full(g_view);
+        logf("mohaa: (prova) mira: raggio da %.2f %.2f %.2f dir %.2f %.2f %.2f, D %.2f m, telecamera nel corpo %.1f %.1f %.1f, punto %.2f %.2f %.2f, testa %d",
+             o.x, o.y, o.z, d.x, d.y, d.z, D, bf.m[3][0], bf.m[3][1], bf.m[3][2], t.x, t.y, t.z, head ? 1 : 0);
+    }
+    A.tgt_yaw = wrap180(A.body_yaw - ty);
+    A.tgt_pitch = -tp;
+    mg_aim(A.tgt_yaw, A.tgt_pitch);   // mitragliatrice fissa: la direzione la danno le mani sulle maniglie
+    if (TU.active) {   // "usa" toccando: la vista del gioco verso la punta delle dita della mano destra
+        const st::HandInfo& hh = g_hand[1];
+        vm::Vec3 hf = vm::qrot(vm::Quat{hh.q[0], hh.q[1], hh.q[2], hh.q[3]}, {0, 0, 1});
+        vm::Vec3 u{hh.p[0] + hf.x * 0.08f, hh.p[1] + hf.y * 0.08f, hh.p[2] + hf.z * 0.08f};
+        if (C.eye_comp) {
+            vm::Mat4 bf = body_full(g_view);
+            float upm = cfg().vr_units_per_meter;
+            u.x -= bf.m[3][0] / upm; u.y -= bf.m[3][1] / upm; u.z -= bf.m[3][2] / upm;
+        }
+        A.tgt_yaw = wrap180(A.body_yaw - atan2f(u.x, u.z) * DEG);
+        A.tgt_pitch = -atan2f(u.y, sqrtf(u.x * u.x + u.z * u.z)) * DEG;
+    }
+    A.have_tgt = true;
+    if (getenv("PCVR_BINOC_LOG") && binoc_on() && g_frame_no % 30 == 0)
+        logf("mohaa: (prova) binocolo: mira voluta %.2f %.2f, vista del gioco %.2f %.2f, asse %.3f %.3f %.3f, corpo %.2f",
+             A.tgt_yaw, A.tgt_pitch, v.yaw, v.pitch, d.x, d.y, d.z, A.body_yaw);
+    float ey = wrap180(A.tgt_yaw - v.yaw), ep = A.tgt_pitch - v.pitch;
+    // la vista del gioco non segue (telecamera del gioco, filmato...): dopo un po' si lascia fare al gioco
+    // errore come angolo fra le due direzioni, non come differenza d'imbardata: guardando in basso (pistola puntata ai
+    // piedi, beccheggio 70-85 gradi) l'imbardata cambia molto per spostamenti piccoli e la differenza superava 25/60
+    // gradi anche con la vista che seguiva: mira sospesa, corpo girato, pistola fuori posizione (tests\giu1)
+    (void)ep;
+    float err;
+    {
+        float y1 = A.tgt_yaw / DEG, p1 = A.tgt_pitch / DEG, y2 = v.yaw / DEG, p2 = v.pitch / DEG;
+        float c = cosf(p1) * cosf(p2) * cosf(y1 - y2) + sinf(p1) * sinf(p2);
+        err = acosf((std::max)(-1.0f, (std::min)(1.0f, c))) * DEG;
+    }
+    // salita/discesa dalla mitragliatrice: il gioco sposta la vista e cambia lo scarto vista-cl, per qualche fotogramma
+    // la vista non e' dove la si vuole. Contarlo come "il gioco comanda" sospendeva la mira e girava il corpo verso
+    // l'arma (salita con "usa" da 125 gradi di lato: mondo girato e spostato, prova dell'utente; tests\mgs7)
+    // da saliti l'arma si ferma ai limiti del gioco (180 +-50) e la vista con lei mentre le mani vanno oltre: e' il fine
+    // corsa, non il gioco che comanda. Contarlo girava e spostava il corpo (corpo reinizializzato a 130/-136 gradi,
+    // sessione dell'utente 11/12; tests\mgy*)
+    if (g_mg_grace > 0 || mg_mounted() || tank_on()) err = 0;   // carro: la torretta gira piano, la vista arriva dopo
+    // prova (PCVR_FOLLOW_LOG): scarto fra mira voluta e vista del gioco, da dove arriva la vista (tests\hit*)
+    if (getenv("PCVR_FOLLOW_LOG") && err > 5) {
+        vm::Vec3 cp = cam_pos(g_view);
+        vm::Mat4 mm; bool okm = vf_read(mm); vm::Vec3 cm = cam_pos(mm), cmo = cam_pos(g_last_mode);
+        logf("mohaa: (prova) inseguimento: telecamera %.1f %.1f %.1f (%s), memoria ora %.1f %.1f %.1f (%d), piu' frequente %.1f %.1f %.1f; uguali %d/%d, fidata %d",
+             cp.x, cp.y, cp.z, g_view_vf ? "memoria" : "piu' frequente", cm.x, cm.y, cm.z, okm ? 1 : 0, cmo.x, cmo.y, cmo.z, g_vf_n, g_mode_n, g_vf_trusted ? 1 : 0);
+    }
+    if (getenv("PCVR_FOLLOW_LOG") && err > 5)
+        logf("mohaa: (prova) inseguimento: scarto %.1f gradi; voluta %.2f %.2f, vista %.2f %.2f; non segue %d, scatti %d; cl %.2f %.2f, scarto %.2f %.2f",
+             err, A.tgt_yaw, A.tgt_pitch, v.yaw, v.pitch, A.no_follow, A.big_turn, eng::viewangles[1], eng::viewangles[0], H.off_yaw, H.off_pitch);
+    // mira voluta che salta (inizializzazione del corpo, mano girata di colpo): la vista arriva con qualche fotogramma di
+    // ritardo e l'errore supera i 60 gradi per colpa nostra. Contarlo come "il gioco gira la vista" sospendeva la mira,
+    // il corpo ripartiva e la mano chiedeva di nuovo il giro: corpo rigirato ogni 2 s all'inizio di m1l2b (sessione
+    // dell'utente 11/12: -0, -148, 76, -39, -156...)
+    {
+        static float py = 0, pp = 0;
+        static int inits = -1;
+        float dj = fabsf(wrap180(A.tgt_yaw - py)) + fabsf(A.tgt_pitch - pp);
+        if (dj > 20 || inits != g_body_inits) A.tgt_jump = 30;
+        else if (A.tgt_jump > 0) A.tgt_jump--;
+        py = A.tgt_yaw; pp = A.tgt_pitch; inits = g_body_inits;
+    }
+    if (A.tgt_jump > 0) { A.big_turn = 0; if (err > 25) err = 0; }
+    if (err > 25 && FL.frames == 0) A.no_follow++; else A.no_follow = 0;
+    // il gioco ha girato la vista da solo di molto (scala presa dall'alto: 105 gradi verso la scala): subito, non dopo
+    // mezzo secondo, come uno scatto (il corpo segue la sua imbardata, l'orizzonte resta dritto)
+    if (err > 60) { if (++A.big_turn >= 3) A.no_follow = (std::max)(A.no_follow, 45); } else A.big_turn = 0;
+    // sulla mitragliatrice con la mira scritta nell'arma la vista del gioco non si tocca: ogni suo ritocco arrivava
+    // all'arma come una variazione (2 gradi di oscillazione con le mani ferme, tests\mgz7)
+    bool mg_direct = mg_aim_direct() || tank_on();
+    if (!mg_direct) eng::viewangles[1] = wrap180(A.tgt_yaw - H.off_yaw);
+    // si limita la mira voluta (il gioco tiene la vista entro +-87,9 gradi), non cl.viewangles: lo scarto in verticale
+    // fra cl.viewangles e la vista puo' essere grande (salvataggio davanti alla porta del training: 87,9 gradi, la
+    // vista = cl + 87,9). Limitando cl a +-89 la vista non saliva sopra l'orizzontale: mira sospesa ogni 2 s, arma fuori
+    // dalla mano (prova dell'utente, tests\por1)
+    float tp_ = (std::max)(-87.0f, (std::min)(87.0f, A.tgt_pitch));
+    if (!mg_direct) eng::viewangles[0] = wrap180(tp_ - H.off_pitch);
+    mg_write_aim();
+    tank_write_aim();
+    static int trace_n = 0;
+    static float trace_prev = 0;
+    if (getenv("PCVR_SHOT_TRACE")) {   // prova: vista, mira e cl.viewangles nei fotogrammi attorno a ogni pressione
+        float tr = g_hand[1].trigger;
+        if (tr > 0.15f && trace_prev <= 0.15f) trace_n = 40;
+        trace_prev = tr;
+        if (trace_n > 0) {
+            trace_n--;
+            // angoli degli occhi dell'ultimo comando elaborato dal server (gamex86: [0x31215dd8] -> usereyes_t)
+            float ep = -999, ey = -999, ep2 = -999, ey2 = -999;
+            read_player_eyes(ep, ey, 0);
+            read_player_eyes(ep2, ey2, 1);
+            logf("mohaa: (traccia) grilletto %.2f tenuta %d, vista %.2f %.2f, mira %.2f %.2f, cl %.2f %.2f, scarto %.2f %.2f, occhi server %.2f %.2f / %.2f %.2f",
+                 tr, TH.on ? 1 : 0, v.yaw, v.pitch, A.tgt_yaw, A.tgt_pitch, eng::viewangles[1], eng::viewangles[0],
+                 H.off_yaw, H.off_pitch, ey, ep, ey2, ep2);
+        }
+    }
+    aim_record();
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// Menu, briefing, caricamenti (fotogrammi senza mondo, sullo schermo virtuale): il raggio del controller destro porta il
+// cursore del gioco dove punta (eventi del mouse del motore: il gioco disegna il suo cursore); grilletto destro = clic,
+// Croce = Invio, Cerchio o Menu (sinistro) = ESC.
+struct Menu {
+    bool trig = false, esc = false, enter = false, have_pt = false;
+    float px = 0, py = 0;
+    int bb_w = 800, bb_h = 600;
+} M;
+
+bool menu_ray(const st::HandInfo& h, float& x, float& y) {
+    float yaw, pos[3];
+    if (!st::screen_pose(yaw, pos)) return false;
+    const pcvr::Config& c = cfg();
+    float sy = sinf(yaw), cy = cosf(yaw);
+    vm::Vec3 n{sy, 0, cy};
+    vm::Vec3 ctr{pos[0] + sy * c.vr_screen_distance, pos[1], pos[2] + cy * c.vr_screen_distance};
+    vm::Quat q{h.q[0], h.q[1], h.q[2], h.q[3]};
+    vm::Vec3 d = vm::qrot(q, {0, 0, 1});
+    float den = d.x * n.x + d.y * n.y + d.z * n.z;
+    if (den < 1e-3f) return false;
+    float t = ((ctr.x - h.p[0]) * n.x + (ctr.y - h.p[1]) * n.y + (ctr.z - h.p[2]) * n.z) / den;
+    if (t <= 0) return false;
+    vm::Vec3 hit{h.p[0] + d.x * t - ctr.x, h.p[1] + d.y * t - ctr.y, h.p[2] + d.z * t - ctr.z};
+    float lx = hit.x * cy - hit.z * sy;   // asse destro dello schermo: (cos, 0, -sin)
+    float w = c.vr_screen_width, hgt = w * M.bb_h / M.bb_w;
+    float u = lx / w + 0.5f, v = 0.5f - hit.y / hgt;
+    if (u < -0.05f || u > 1.05f || v < -0.05f || v > 1.05f) return false;
+    x = (std::min)((std::max)(u, 0.0f), 1.0f) * (M.bb_w - 1);
+    y = (std::min)((std::max)(v, 0.0f), 1.0f) * (M.bb_h - 1);
+    return true;
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// Opzioni VR (come in Medal of Honor: Underground VR, 12/12): levetta sinistra premuta + impugnatura sinistra tenute
+// OPT_HOLD secondi (in gioco o nel menu di pausa; in gioco si apre anche il menu di pausa del gioco, cosi' il fotogramma
+// va sullo schermo virtuale) aprono un pannello disegnato da noi sopra il menu (finisce sullo schermo virtuale e nella
+// finestra). Testi in inglese (l'utente). Levetta su/giu' o raggio = riga, A / grilletto / levetta a destra = valore
+// dopo, levetta a sinistra = valore prima, B o di nuovo la combinazione = chiudi (aperto in gioco: si torna a giocare). Ogni cambio vale subito e si
+// scrive in pcvr.ini (solo la riga di quell'opzione: commenti e resto del file restano).
+
+// riga "chiave = valore ; commento" della sezione: cambia solo il valore (il commento resta, se possibile in colonna)
+bool ini_write_value(const char* sec, const char* key, const std::string& val) {
+    const std::string& path = cfg().ini_path;
+    std::string txt;
+    if (FILE* f = fopen(path.c_str(), "rb")) {
+        char b[4096];
+        size_t n;
+        while ((n = fread(b, 1, sizeof b, f)) > 0) txt.append(b, n);
+        fclose(f);
+    } else return false;
+    auto lower = [](std::string x) { for (auto& ch : x) ch = (char)tolower((unsigned char)ch); return x; };
+    std::string want_sec = lower(sec), want_key = lower(key);
+    bool in = false, done = false;
+    size_t pos = 0, sec_end = std::string::npos;   // fine dell'ultima riga non vuota della sezione
+    std::string out;
+    while (pos < txt.size()) {
+        size_t e = txt.find('\n', pos);
+        size_t next = e == std::string::npos ? txt.size() : e + 1;
+        std::string line = txt.substr(pos, next - pos);
+        std::string body = line;
+        while (!body.empty() && (body.back() == '\n' || body.back() == '\r')) body.pop_back();
+        std::string eol = line.substr(body.size());
+        size_t i = body.find_first_not_of(" \t");
+        if (i != std::string::npos && body[i] == '[') {
+            if (in && !done && sec_end != std::string::npos) {
+                std::string add = std::string(key) + " = " + val + (eol.empty() ? "\r\n" : eol);
+                out.insert(sec_end, add);
+                done = true;
+            }
+            size_t j = body.find(']', i);
+            in = j != std::string::npos && lower(body.substr(i + 1, j - i - 1)) == want_sec;
+            sec_end = in ? out.size() + line.size() : std::string::npos;
+        } else if (in && i != std::string::npos && body[i] != ';') {
+            size_t eq = body.find('=', i);
+            if (eq != std::string::npos) {
+                std::string k = body.substr(i, eq - i);
+                while (!k.empty() && isspace((unsigned char)k.back())) k.pop_back();
+                if (!done && lower(k) == want_key) {
+                    size_t vs = body.find_first_not_of(" \t", eq + 1);
+                    if (vs == std::string::npos) vs = body.size();
+                    size_t sc = body.find(';', vs);
+                    std::string nl = body.substr(0, vs) + val;
+                    if (sc != std::string::npos) {
+                        size_t pad = nl.size() < sc ? sc - nl.size() : 1;
+                        nl += std::string(pad, ' ') + body.substr(sc);
+                    }
+                    line = nl + eol;
+                    done = true;
+                }
+            }
+            sec_end = out.size() + line.size();
+        } else if (in && i != std::string::npos) sec_end = out.size() + line.size();
+        out += line;
+        pos = next;
+    }
+    if (!done) {
+        if (in && sec_end != std::string::npos) out.insert(sec_end, std::string(key) + " = " + val + "\r\n");
+        else out += std::string("\r\n[") + sec + "]\r\n" + key + " = " + val + "\r\n";
+    }
+    if (out == txt) return true;
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) return false;
+    fwrite(out.data(), 1, out.size(), f);
+    fclose(f);
+    return true;
+}
+
+struct VrOpt {
+    const wchar_t* label;
+    std::vector<const wchar_t*> vals;
+    std::function<int()> get;
+    std::function<void(int)> set;   // applica e salva
+};
+std::vector<VrOpt>& vr_opts() {
+    static std::vector<VrOpt> o;
+    if (!o.empty()) return o;
+    auto save = [](const char* sec, const char* key, const std::string& v) {
+        if (!ini_write_value(sec, key, v)) logf("mohaa: opzioni VR: non riesco a scrivere %s in %s", key, cfg().ini_path.c_str());
+    };
+    o.push_back({L"Right stick turning", {L"30\u00b0 snaps", L"45\u00b0 snaps", L"smooth", L"off"},
+                 [] { return C.turn == "continua" ? 2 : C.turn == "no" ? 3 : C.snap_deg > 37 ? 1 : 0; },
+                 [save](int v) {
+                     C.turn = v == 2 ? "continua" : v == 3 ? "no" : "scatti";
+                     if (v < 2) C.snap_deg = v ? 45.0f : 30.0f;
+                     save("comandi", "turn", C.turn);
+                     if (v < 2) save("comandi", "snap_degrees", v ? "45" : "30");
+                 }});
+    o.push_back({L"Crosshair", {L"laser", L"dot", L"game's", L"none"},
+                 [] { return C.crosshair == "punto" ? 1 : C.crosshair == "gioco" ? 2 : C.crosshair == "no" ? 3 : 0; },
+                 [save](int v) { static const char* k[] = {"laser", "punto", "gioco", "no"}; C.crosshair = k[v]; save("mohaa", "crosshair", k[v]); }});
+    o.push_back({L"HUD (health, ammo, compass)", {L"panel in front", L"left hand", L"right hand"},
+                 [] { return cfg().vr_hud_attach; },
+                 [save](int v) { static const char* k[] = {"pannello", "mano_sinistra", "mano_destra"}; cfg().vr_hud_attach = v; save("vr", "hud_attach", k[v]); }});
+    o.push_back({L"Headset brightness (gamma)", {L"1.0", L"1.2", L"1.4", L"1.6", L"1.8"},
+                 [] { int i = (int)lroundf((cfg().vr_gamma - 1.0f) / 0.2f); return (std::max)(0, (std::min)(4, i)); },
+                 [save](int v) { char b[8]; snprintf(b, sizeof b, "%.1f", 1.0f + 0.2f * v); cfg().vr_gamma = 1.0f + 0.2f * v; save("vr", "gamma", b); }});
+    o.push_back({L"Left stick moves towards", {L"head", L"left hand", L"weapon"},
+                 [] { return C.move_dir == "mano_sinistra" ? 1 : C.move_dir == "arma" ? 2 : 0; },
+                 [save](int v) { static const char* k[] = {"testa", "mano_sinistra", "arma"}; C.move_dir = k[v]; save("comandi", "move_direction", k[v]); }});
+    o.push_back({L"Room-scale walking", {L"on", L"off"},
+                 [] { return C.roomscale ? 0 : 1; },
+                 [save](int v) { C.roomscale = v == 0; save("mohaa", "roomscale", v ? "0" : "1"); }});
+    // armi lunghe (richiesta dell'utente 14-12): "1/2 hands" = dritte anche con la sola destra, la sinistra puo' sempre
+    // prenderle; "2 hands" = come prima, con una mano sola la canna scende (two_hands = 1)
+    o.push_back({L"Rifles and SMGs", {L"1/2 hands", L"2 hands"},
+                 [] { return C.two_hands == 1 ? 1 : 0; },
+                 [save](int v) { C.two_hands = v; save("mohaa", "two_hands", v ? "1" : "0"); }});
+    o.push_back({L"Reload", {L"automatic", L"manual"},
+                 [] { return C.auto_reload ? 0 : 1; },
+                 [save](int v) { C.auto_reload = v == 0; save("mohaa", "auto_reload", v ? "0" : "1"); }});
+    o.push_back({L"Throw grenades with your arm", {L"on", L"off"},
+                 [] { return C.grenade_throw ? 0 : 1; },
+                 [save](int v) { C.grenade_throw = v == 0; save("mohaa", "grenade_throw", v ? "0" : "1"); }});
+    o.push_back({L"Mounted guns with your hands", {L"on", L"off"},
+                 [] { return C.mg_hands ? 0 : 1; },
+                 [save](int v) { C.mg_hands = v == 0; save("mohaa", "mg_hands", v ? "0" : "1"); }});
+    o.push_back({L"Jeep .30 cal turns with", {L"headset", L"left stick"},
+                 [] { return C.mg_jeep_stick ? 1 : 0; },
+                 [save](int v) { C.mg_jeep_stick = v == 1; save("mohaa", "mg_jeep_turn", v ? "levetta" : "visore"); }});
+    o.push_back({L"Comfort vignette", {L"off", L"light", L"full"},
+                 [] { float m = (std::max)(C.vignette_move, C.vignette_turn); return m <= 0.01f ? 0 : m < 0.75f ? 1 : 2; },
+                 [save](int v) {
+                     float f = v == 0 ? 0.0f : v == 1 ? 0.5f : 1.0f;
+                     C.vignette_move = C.vignette_turn = f;
+                     const char* t = v == 0 ? "0" : v == 1 ? "0.5" : "1";
+                     save("comandi", "move_vignette", t);
+                     save("comandi", "turn_vignette", t);
+                 }});
+    return o;
+}
+
+struct OptPanel {
+    bool open = false;
+    int sel = 0;
+    bool a_prev = false, b_prev = false, t_prev = false;
+    int ny = 0, nx = 0;                 // levetta: -1/0/1 gia' usata (si riarma tornando al centro)
+    bool ingame = false;                // aperto durante il gioco: chiudendo si toglie anche la pausa (ESC)
+    int wait = 0;                       // fotogrammi 3D ancora accettati aspettando il menu di pausa
+    float combo_t = 0;                  // combinazione tenuta da (s)
+    bool combo_used = false;            // gia' scattata: si aspetta che venga lasciata
+    ULONGLONG combo_last = 0;
+    bool swallow = false;               // chiuso: i tasti ancora premuti non vanno al gioco (B diventava ESC: partita ripresa)
+    int ray_row = -1;                   // riga sotto il raggio nel fotogramma prima (cambia la scelta solo spostandosi)
+    bool dirty = true;
+    IDirect3DTexture9* tex = nullptr;
+    int tw = 0, th = 0;                 // texture
+    int px = 0, py = 0, pw = 0, ph = 0; // riquadro nel backbuffer
+    int row_y0 = 0, row_h = 0;          // righe (pixel del pannello)
+} OP;
+
+void opt_layout() {
+    OP.pw = (std::min)(M.bb_w - 20, (int)(M.bb_w * 0.80f));
+    OP.ph = (std::min)(M.bb_h - 20, (int)(M.bb_h * 0.86f));
+    OP.px = (M.bb_w - OP.pw) / 2;
+    OP.py = (M.bb_h - OP.ph) / 2;
+    int n = (int)vr_opts().size();
+    OP.row_h = OP.ph / (n + 4);
+    OP.row_y0 = OP.row_h * 2;
+}
+
+const float OPT_HOLD = 0.6f;
+// levetta sinistra premuta + impugnatura sinistra: true al momento in cui e' tenuta da OPT_HOLD secondi
+bool opt_combo(bool held) {
+    ULONGLONG now = GetTickCount64();
+    float dt = OP.combo_last ? (float)(now - OP.combo_last) / 1000.0f : 0.0f;
+    OP.combo_last = now;
+    if (dt > 0.2f) dt = 0.2f;
+    if (!held) { OP.combo_t = 0; OP.combo_used = false; return false; }
+    OP.combo_t += dt;
+    if (OP.combo_t >= OPT_HOLD && !OP.combo_used) { OP.combo_used = true; return true; }
+    return false;
+}
+
+void opt_open(bool ingame) {
+    OP.open = true; OP.dirty = true; OP.sel = 0; OP.ny = OP.nx = 0; OP.ray_row = -2;   // -2: il raggio non sceglie finche' non si sposta
+    OP.ingame = ingame;
+    OP.wait = ingame ? 90 : 0;
+    OP.a_prev = g_hand_ok[1] && g_hand[1].primary; OP.b_prev = g_hand_ok[1] && g_hand[1].secondary;
+    OP.t_prev = g_hand_ok[1] && g_hand[1].trigger > 0.5f;
+    if (ingame) { eng::key(27, true); eng::key(27, false); }   // menu di pausa del gioco
+    logf("mohaa: opzioni VR aperte%s", ingame ? " (in gioco: pausa)" : "");
+}
+
+// in gioco (update_controls): la combinazione apre le opzioni
+void opt_ingame(bool lstick, bool lgrip) {
+    if (opt_combo(lstick && lgrip) && !OP.open) opt_open(true);
+}
+
+void opt_close() {
+    if (!OP.open) return;
+    OP.open = false;
+    if (OP.ingame) { eng::key(27, true); eng::key(27, false); }   // si torna a giocare
+    OP.swallow = true;
+    if (OP.tex) { OP.tex->Release(); OP.tex = nullptr; }
+    logf("mohaa: opzioni VR chiuse");
+}
+
+void opt_change(int d) {
+    auto& o = vr_opts()[OP.sel];
+    int n = (int)o.vals.size(), v = (o.get() + d + n) % n;
+    o.set(v);
+    OP.dirty = true;
+    char lb[128];
+    WideCharToMultiByte(CP_ACP, 0, o.label, -1, lb, sizeof lb, nullptr, nullptr);
+    char vb[64];
+    WideCharToMultiByte(CP_ACP, 0, o.vals[v], -1, vb, sizeof vb, nullptr, nullptr);
+    logf("mohaa: opzioni VR: %s = %s", lb, vb);
+}
+
+// true = il pannello ha preso i comandi (menu_update non li passa al gioco)
+bool opt_update() {
+    const st::HandInfo& l = g_hand[0];
+    const st::HandInfo& r = g_hand[1];
+    bool combo_held = g_hand_ok[0] && l.stick_click && l.squeeze > 0.5f;
+    bool combo = opt_combo(combo_held);
+    if (!OP.open) {
+        if (OP.swallow) {
+            bool held = combo_held || (g_hand_ok[0] && l.stick_click) || (g_hand_ok[1] && (r.primary || r.secondary || r.trigger > 0.5f)) ||
+                        (g_hand_ok[0] && l.menu);
+            if (held) return true;
+            OP.swallow = false;
+        }
+        if (combo) { opt_open(false); return true; }
+        return false;
+    }
+    OP.wait = 0;   // il menu c'e'
+    opt_layout();
+    int n = (int)vr_opts().size();
+    bool b = g_hand_ok[1] && r.secondary;
+    if (combo || (b && !OP.b_prev)) { OP.b_prev = b; opt_close(); return true; }
+    OP.b_prev = b;
+    // levetta (una qualsiasi): su/giu' sceglie la riga, destra/sinistra cambia il valore
+    float sy = 0, sx = 0;
+    for (int i = 0; i < 2; i++)
+        if (g_hand_ok[i]) {
+            if (fabsf(g_hand[i].stick_y) > fabsf(sy)) sy = g_hand[i].stick_y;
+            if (fabsf(g_hand[i].stick_x) > fabsf(sx)) sx = g_hand[i].stick_x;
+        }
+    int dy = sy > 0.6f ? -1 : sy < -0.6f ? 1 : 0;   // su = riga prima
+    if (fabsf(sy) < 0.3f) OP.ny = 0;
+    if (dy && !OP.ny) { OP.sel = (OP.sel + dy + n) % n; OP.ny = dy; OP.dirty = true; }
+    int dx = sx > 0.6f ? 1 : sx < -0.6f ? -1 : 0;
+    if (fabsf(sx) < 0.3f) OP.nx = 0;
+    if (dx && !OP.nx && fabsf(sx) > fabsf(sy)) { opt_change(dx); OP.nx = dx; }
+    // raggio del controller destro: la riga sotto il punto
+    float mx, my;
+    bool hit = false;
+    if (g_hand_ok[1] && menu_ray(r, mx, my)) {
+        int ry = (int)my - OP.py - OP.row_y0;
+        if (mx >= OP.px && mx < OP.px + OP.pw && ry >= 0 && ry < OP.row_h * n) {
+            int s = ry / OP.row_h;
+            if (OP.ray_row != -2 && s != OP.ray_row && s != OP.sel) { OP.sel = s; OP.dirty = true; }
+            OP.ray_row = s;
+            hit = OP.sel == s;
+        } else if (OP.ray_row != -2) OP.ray_row = -1;
+    } else if (OP.ray_row != -2) OP.ray_row = -1;
+    bool a = g_hand_ok[1] && r.primary;
+    if (a && !OP.a_prev) opt_change(1);
+    OP.a_prev = a;
+    bool t = g_hand_ok[1] && r.trigger > 0.5f;
+    if (t && !OP.t_prev && hit) opt_change(1);
+    OP.t_prev = t;
+    return true;
+}
+
+void opt_render(IDirect3DDevice9* dev) {
+    if (OP.tex && (OP.tw != OP.pw || OP.th != OP.ph)) { OP.tex->Release(); OP.tex = nullptr; }
+    if (!OP.tex) {
+        if (FAILED(dev->CreateTexture(OP.pw, OP.ph, 1, D3DUSAGE_DYNAMIC, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &OP.tex, nullptr))) {
+            static bool said = false;
+            if (!said) { said = true; logf("mohaa: opzioni VR: texture %dx%d non creata", OP.pw, OP.ph); }
+            OP.tex = nullptr;
+            return;
+        }
+        OP.tw = OP.pw; OP.th = OP.ph; OP.dirty = true;
+    }
+    if (!OP.dirty) return;
+    OP.dirty = false;
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = OP.tw;
+    bi.bmiHeader.biHeight = -OP.th;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HDC dc = CreateCompatibleDC(nullptr);
+    HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bmp || !bits) { if (bmp) DeleteObject(bmp); DeleteDC(dc); return; }
+    HGDIOBJ ob = SelectObject(dc, bmp);
+    RECT all{0, 0, OP.tw, OP.th};
+    HBRUSH bg = CreateSolidBrush(RGB(22, 26, 30));
+    FillRect(dc, &all, bg);
+    DeleteObject(bg);
+    HBRUSH frame = CreateSolidBrush(RGB(150, 140, 90));
+    FrameRect(dc, &all, frame);
+    DeleteObject(frame);
+    SetBkMode(dc, TRANSPARENT);
+    int rh = OP.row_h;
+    HFONT big = CreateFontW(-(rh * 7 / 10), 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe UI");
+    HFONT fnt = CreateFontW(-(rh * 5 / 10), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe UI");
+    HFONT sml = CreateFontW(-(rh * 4 / 10), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe UI");
+    HGDIOBJ of = SelectObject(dc, big);
+    SetTextColor(dc, RGB(235, 215, 140));
+    RECT tr{0, rh / 2, OP.tw, rh * 2};
+    DrawTextW(dc, L"VR Options", -1, &tr, DT_CENTER | DT_TOP | DT_SINGLELINE);
+    SelectObject(dc, fnt);
+    auto& o = vr_opts();
+    int pad = OP.tw / 30, split = OP.tw * 56 / 100;
+    for (int i = 0; i < (int)o.size(); i++) {
+        RECT r{pad / 2, OP.row_y0 + i * rh, OP.tw - pad / 2, OP.row_y0 + (i + 1) * rh};
+        if (i == OP.sel) {
+            HBRUSH hb = CreateSolidBrush(RGB(70, 78, 52));
+            FillRect(dc, &r, hb);
+            DeleteObject(hb);
+        }
+        SetTextColor(dc, i == OP.sel ? RGB(255, 240, 160) : RGB(210, 210, 210));
+        RECT lr{pad, r.top, split - pad / 2, r.bottom};
+        DrawTextW(dc, o[i].label, -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        int v = o[i].get();
+        std::wstring val = std::wstring(L"\u25c4  ") + o[i].vals[(std::max)(0, (std::min)((int)o[i].vals.size() - 1, v))] + L"  \u25ba";
+        RECT vr{split, r.top, OP.tw - pad, r.bottom};
+        DrawTextW(dc, val.c_str(), -1, &vr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    SelectObject(dc, sml);
+    SetTextColor(dc, RGB(160, 160, 160));
+    RECT hr{pad, OP.row_y0 + (int)o.size() * rh + rh / 4, OP.tw - pad, OP.th - rh / 4};
+    DrawTextW(dc, L"Stick up/down or pointer: select   \u00b7   A, trigger or stick left/right: change   \u00b7   B: close",
+              -1, &hr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    SelectObject(dc, of);
+    DeleteObject(big); DeleteObject(fnt); DeleteObject(sml);
+    GdiFlush();
+    D3DLOCKED_RECT lr;
+    if (SUCCEEDED(OP.tex->LockRect(0, &lr, nullptr, D3DLOCK_DISCARD))) {
+        for (int y = 0; y < OP.th; y++) {
+            const DWORD* src = (const DWORD*)bits + (size_t)y * OP.tw;
+            DWORD* dst = (DWORD*)((BYTE*)lr.pBits + (size_t)y * lr.Pitch);
+            for (int x = 0; x < OP.tw; x++) dst[x] = src[x] | 0xFF000000u;
+        }
+        OP.tex->UnlockRect(0);
+    }
+    SelectObject(dc, ob);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+}
+
+void opt_draw(IDirect3DDevice9* dev) {
+    if (!OP.open || !dev) return;
+    opt_layout();
+    opt_render(dev);
+    if (!OP.tex) return;
+    IDirect3DSurface9 *bb = nullptr, *rt = nullptr;
+    if (FAILED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb))) return;
+    dev->GetRenderTarget(0, &rt);
+    IDirect3DStateBlock9* sb = nullptr;
+    if (FAILED(dev->CreateStateBlock(D3DSBT_ALL, &sb))) { bb->Release(); if (rt) rt->Release(); return; }
+    dev->SetRenderTarget(0, bb);
+    D3DVIEWPORT9 vp{0, 0, (DWORD)M.bb_w, (DWORD)M.bb_h, 0, 1};
+    dev->SetViewport(&vp);
+    dev->SetVertexShader(nullptr);
+    dev->SetPixelShader(nullptr);
+    dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+    dev->SetTexture(0, OP.tex);
+    dev->SetTexture(1, nullptr);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+    dev->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
+    dev->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+    dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+    dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+    dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+    dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+    dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+    dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+    dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CLIPPLANEENABLE, 0);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+    struct V { float x, y, z, w, u, v; };
+    float x0 = OP.px - 0.5f, y0 = OP.py - 0.5f, x1 = x0 + OP.pw, y1 = y0 + OP.ph;
+    V v[4] = {{x0, y0, 0, 1, 0, 0}, {x1, y0, 0, 1, 1, 0}, {x0, y1, 0, 1, 0, 1}, {x1, y1, 0, 1, 1, 1}};
+    pcvr::raw_draw_up(dev, D3DPT_TRIANGLESTRIP, 2, v, sizeof(V));
+    sb->Apply();
+    sb->Release();
+    if (rt) { dev->SetRenderTarget(0, rt); rt->Release(); }
+    bb->Release();
+}
+
+void menu_update() {
+    const st::HandInfo& h = g_hand[1];
+    M.have_pt = false;
+    if (opt_update()) {   // pannello delle opzioni VR aperto: il gioco non riceve niente (si lascia quello tenuto)
+        if (M.trig) { eng::key(eng::K_MOUSE1, false); M.trig = false; }
+        if (M.esc) { eng::key(27, false); M.esc = false; }
+        if (M.enter) { eng::key(13, false); M.enter = false; }
+        return;
+    }
+    if (g_hand_ok[1] && eng::cursor && menu_ray(h, M.px, M.py)) {
+        M.have_pt = true;
+        eng::mouse((int)lroundf(M.px) - eng::cursor[0], (int)lroundf(M.py) - eng::cursor[1]);
+    }
+    bool trig = g_hand_ok[1] && h.trigger > 0.5f;
+    if (trig != M.trig) {
+        if (!trig || M.have_pt) eng::key(eng::K_MOUSE1, trig);
+        M.trig = trig;
+    }
+    bool esc = (g_hand_ok[1] && h.secondary) || (g_hand_ok[0] && h.menu);
+    if (esc != M.esc) { eng::key(27, esc); M.esc = esc; }
+    bool ent = g_hand_ok[1] && h.primary;
+    if (ent != M.enter) { eng::key(13, ent); M.enter = ent; }
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// Impugnatura per arma: il modello in prima persona si riconosce dal numero di vertici dei suoi draw (mani 720/722 e
+// maniche 216 escluse). Punto della mano destra nello spazio della vista del gioco (unita'), misurato nelle catture
+// (tests\arma2, tests\armi4), e inclinazione della canna da togliere (gradi, + = canna in su).
+// Bocca della canna (mx, my, mz): nello spazio del raggio del controller (unita', x destra, y su, z avanti), misurata
+// dai vertici del modello nelle catture (tests\laser7, arma2, sparo1): il laser e la mira partono da li' lungo la canna.
+// pm: bocca della canna nello spazio del MODELLO (unita'); la canna e' lungo +x del modello. Con questa il laser segue
+// la canna disegnata in ogni fotogramma (il gioco muove l'arma: oscillazione, animazioni; e l'asse +x non coincide con
+// l'asse del controller: Colt 4.5 gradi di lato e 2.3 in basso, tests\laser7 / canna1)
+// sc: cannocchiale nello spazio del MODELLO (unita'): x dell'oculare, x dell'obiettivo, y e z dell'asse, raggio del vetro
+// st: tacche di mira nello spazio del MODELLO (unita'): punto della tacca/diottra posteriore e punta del mirino anteriore.
+//     Con queste mira e laser vanno lungo la linea di mira (dove si mira con un occhio), non lungo la canna.
+#define GRIP_PISTOL_YAW 4.52f
+struct Grip { int sig; float x, y, z, pitch; const char* name; float mx = 0, my = 0, mz = 0; float pm[3] = {0, 0, 0}; float sc[5] = {0, 0, 0, 0, 0}; float st[6] = {0, 0, 0, 0, 0, 0}; };
+// Pistole come in mohupsxvr (richiesta dell'utente 16/12: "le pistole puntano un po' piu' in alto"; la' la mira gli
+// sembra perfetta): laser e canna esattamente lungo l'avanti del controller (posa "aim"). Prima (pitch 6, nessuna
+// rotazione di lato) la canna era 2,26 gradi piu' in giu' e 4,52 a sinistra (tests\mira_pist1): pitch 6 -> 3,74 e
+// rotazione di lato qui sotto (gradi attorno al "su" della mano, + = verso destra)
+// StG 44 come le pistole: era 0,89 gradi piu' in giu' e 1,45 a sinistra (tests\mira_stg5): pitch 0 -> -0,89
+float grip_yaw(const Grip* g) {
+    if (!g) return 0.0f;
+    if (g->sig == 629 || g->sig == 646) return GRIP_PISTOL_YAW;
+    if (g->sig == 1035) return 1.45f;
+    return 0.0f;
+}
+std::vector<Grip> g_grips = {
+    {834, 4.4f, -7.8f, 4.2f, 0, "M1 Garand", 1.6f, 2.4f, 41.5f, {42.3f, -0.9f, -3.2f}},
+    {1019, 5.7f, -11.0f, 12.3f, 0, "mitra (MP40)", -1.0f, 5.3f, 24.1f, {29.4f, -0.85f, -4.5f}},
+    // StG 44 (m6, 329 + 706 vertici): contatto della mano del gioco entro 2 unita' 4,65 -8,67 9,68 (tests\mira_stg1)
+    // piu' lo scarto medio (0,6 -0,4 -0,6); bocca dai vertici: x 30,1, canna y -1,18..-0,14 z -4,61..-3,59. Prima
+    // weapon_grip (del Garand): arma troppo indietro, e finche' la bocca non era imparata laser e colpo dalla mano
+    {1035, 5.3f, -9.1f, 9.1f, -0.89f, "StG 44", 0, 0, 0, {30.1f, -0.65f, -4.1f}},
+    {629, 5.4f, -9.9f, 15.5f, 3.74f, "Colt .45", -1.0f, 2.9f, 8.4f, {11.3f, -0.6f, -2.05f}},
+    // pistola col silenziatore (Hi-Standard, m2l2a): nella vista del gioco stessa origine e stesso asse del modello della
+    // Colt (tests\pist1 contro armi4), solo piu' lunga (fino a z 40 invece di 26): stessa impugnatura; bocca imparata
+    // dai vertici 25,5 -0,4 -2,2. Prima prendeva weapon_grip (dei fucili): ~11 unita' piu' indietro (prova dell'utente)
+    {646, 5.4f, -9.9f, 15.5f, 3.74f, "pistola col silenziatore", -1.0f, 2.9f, 22.6f, {25.5f, -0.4f, -2.2f}},
+    {549, 2.4f, -7.1f, 18.0f, 0, "granata"},
+    // granata col manico (Stielhandgranate, 238 vertici): contatto della mano del gioco (vertici entro 2 unita':
+    // 2,2 -6,3 17,7; tests\granata_lunga1) piu' lo scarto medio dei documenti (0,6 -0,4 -0,6). Prima weapon_grip:
+    // granata ~26 cm davanti alla mano (prova dell'utente 16/12). Nome "granata": niente laser, lancio col braccio
+    {238, 2.8f, -6.7f, 17.1f, 0, "granata"},
+    // documenti (m2l2a, 150 vertici): punto dove la mano del gioco tocca i fogli (vertici della mano entro 2 unita':
+    // 0,7 -3,6 21,0; tests\doc2) piu' lo scarto medio fra contatto e tabella di Colt e granata (0,65 -0,4 -0,6).
+    // Prima weapon_grip (4.4 -7.8 4.2): fogli ~38 cm davanti alla mano (prova dell'utente)
+    {150, 1.3f, -4.0f, 20.4f, 0, "documenti"},
+    // Springfield '03 col cannocchiale: modello 339 + 741 vertici (tests\snip5); tubo da x 2 a 16,9, asse y -0,9 z -5,3
+    // (sopra la canna: nel modello -z e' in su), raggio ~0,85. Impugnatura come le armi non in tabella.
+    {1080, 4.4f, -7.8f, 4.2f, 0, "Springfield (cecchino)", 0, 0, 0, {44.5f, -0.9f, -3.9f}, {2.0f, 16.9f, -0.9f, -5.3f, 0.85f}},
+    // Kar98 col cannocchiale (KAR98sniper, m4l3): 361 + 685 + 269 vertici (il cannocchiale e' il draw da 269 con una
+    // texture sua; tests\porte1, cattura 4470): tubo da x 0,4 (oculare) a 14,5, asse y -1,9 z -5,35, raggio ~0,89;
+    // bocca 45,4 -0,8 -4,55
+    {1315, 4.4f, -7.8f, 4.2f, 0, "Kar98 (cecchino)", 0, 0, 0, {45.4f, -0.8f, -4.55f}, {0.4f, 14.5f, -1.9f, -5.35f, 0.89f}},
+    // stesso fucile con meno dettaglio e le braccia da 644 vertici (m4l3 col pcvr.ini dell'utente: 794 + 215 + 644;
+    // tests\snip9: corpo e cannocchiale con le stesse misure nello spazio del modello)
+    {1653, 4.4f, -7.8f, 4.2f, 0, "Kar98 (cecchino)", 0, 0, 0, {45.4f, -0.8f, -4.55f}, {0.4f, 14.5f, -1.9f, -5.35f, 0.89f}},
+    {1009, 4.4f, -7.8f, 4.2f, 0, "Kar98 (cecchino)", 0, 0, 0, {45.4f, -0.8f, -4.55f}, {0.4f, 14.5f, -1.9f, -5.35f, 0.89f}},
+    // Thompson: un solo draw da 797 vertici (tests\estr5); diottra posteriore a x -6,7 (piastra y -1,61..0,05, foro
+    // y -1,05..-0,52 z -5,71..-4,86: centro -0,785 -5,285), lama del mirino a x 22,1..22,7 con la punta a z -5,15
+    {797, 4.4f, -7.8f, 4.2f, 0, "Thompson", 0, 0, 0, {23.0f, -0.8f, -4.0f}, {0, 0, 0, 0, 0}, {-6.7f, -0.785f, -5.285f, 22.4f, -0.81f, -5.15f}},
+};
+// WORLD (modello -> telecamera del gioco) e VIEW del draw principale dell'arma nell'ultimo fotogramma
+vm::Mat4 g_wpn_W, g_wpn_V;
+bool g_have_wpn_W = false;
+int g_wpn_W_frame = -1000;
+float g_grip_off[3] = {0, 1.0f, 2.5f};   // dalla mano all'origine del raggio del controller (unita')
+int g_weapon_sig = 0, g_weapon_sig_frame = 0;   // firma dell'ultimo fotogramma / di quello in corso
+// Sparando o in alcune animazioni il modello cambia numero di vertici (MP40: 1019, 979, 1017...): la texture
+// dell'arma no. Texture -> impugnatura, imparata quando la firma e' nella tabella (vale per questa partita).
+IDirect3DBaseTexture9* g_weapon_tex_frame = nullptr;
+std::vector<std::pair<IDirect3DBaseTexture9*, int>> g_tex_sig;
+const struct Grip* g_cur_grip = nullptr;
+
+// Geometria dell'arma disegnata (spazio del MODELLO, unita'), dai vertici dei draw dell'arma con la stessa WORLD del
+// primo (le parti dello stesso modello): estremi lungo la canna (+x) e la bocca (centro dei vertici entro 0,6 unita'
+// dall'estremo davanti). Per le armi non in tabella la bocca si impara da qui: il laser segue la canna disegnata
+// anche per loro (prima: raggio del controller, che con lo Springfield non era allineato alla canna).
+struct WpnGeo {
+    bool ok = false;
+    float xmin = 1e9f, xmax = -1e9f;
+    float tip[3] = {};          // bocca (centro della punta)
+    int n_tip = 0;
+    float ty = 0, tz = 0;       // somme per il centro della punta
+} g_geo_frame, g_geo;          // in corso / ultimo fotogramma completo
+
+void weapon_geometry(const DrawInfo& d) {
+    if (!pcvr::gl_last_positions || !d.dev) return;
+    D3DMATRIX w;
+    d.dev->GetTransform(D3DTS_WORLD, &w);
+    if (!same12(&w._11, &g_wpn_W.m[0][0])) return;   // altra parte (non del modello dell'arma)
+    const float (*xyz)[3] = nullptr;
+    int n = pcvr::gl_last_positions(&xyz);
+    if (n < 16 || !xyz) return;
+    WpnGeo& G = g_geo_frame;
+    float mx = -1e9f;
+    for (int i = 0; i < n; i++) {
+        if (!std::isfinite(xyz[i][0])) return;
+        mx = (std::max)(mx, xyz[i][0]);
+        G.xmin = (std::min)(G.xmin, xyz[i][0]);
+    }
+    if (mx > G.xmax + 0.6f) { G.xmax = mx; G.n_tip = 0; G.ty = G.tz = 0; }   // punta nuova piu' avanti
+    else if (mx < G.xmax - 0.6f) { G.ok = true; return; }
+    else G.xmax = (std::max)(G.xmax, mx);
+    for (int i = 0; i < n; i++)
+        if (xyz[i][0] > G.xmax - 0.6f) { G.ty += xyz[i][1]; G.tz += xyz[i][2]; G.n_tip++; }
+    G.ok = true;
+}
+
+// bocca imparata per arma (texture del modello): media sui fotogrammi con la canna a riposo
+struct AutoMuzzle { IDirect3DBaseTexture9* tex; float pm[3]; float len; int n; };
+std::vector<AutoMuzzle> g_auto_mz;
+const AutoMuzzle* g_cur_auto = nullptr;
+
+const Grip* grip_for(int sig) {
+    for (auto& g : g_grips) if (g.sig == sig) return &g;
+    return nullptr;
+}
+
+void load_grips() {
+    // [mohaa] grip_<firma> = x y z [inclinazione [bocca x y z]]  (aggiunge o cambia)
+    char buf[8192];
+    GetPrivateProfileSectionA("mohaa", buf, sizeof(buf), cfg().ini_path.c_str());
+    for (const char* p = buf; *p; p += strlen(p) + 1) {
+        int sig = 0;
+        Grip g{};
+        g.name = "da pcvr.ini";
+        if (sscanf(p, "grip_%d = %f %f %f %f %f %f %f", &sig, &g.x, &g.y, &g.z, &g.pitch, &g.mx, &g.my, &g.mz) >= 4 ||
+            sscanf(p, "grip_%d=%f %f %f %f %f %f %f", &sig, &g.x, &g.y, &g.z, &g.pitch, &g.mx, &g.my, &g.mz) >= 4) {
+            g.sig = sig;
+            bool found = false;
+            for (auto& o : g_grips) if (o.sig == sig) { o = g; found = true; }
+            if (!found) g_grips.push_back(g);
+        }
+    }
+    std::string o = ini("weapon_grip_offset", "");
+    if (!o.empty()) sscanf_s(o.c_str(), "%f %f %f", &g_grip_off[0], &g_grip_off[1], &g_grip_off[2]);
+}
+
+// raggio della canna nello spazio del corpo (metri): origine sull'asse della canna all'altezza della mano, direzione
+// della canna; start = distanza della bocca lungo il raggio
+// arma nello spazio della mano (unita'): come in on_eye, senza la posa del controller
+vm::Mat4 weapon_to_hand() {
+    const Grip* gr = g_cur_grip;
+    float gx = gr ? gr->x : C.grip[0], gy = gr ? gr->y : C.grip[1], gz = gr ? gr->z : C.grip[2];
+    float gp = gr ? gr->pitch : C.grip_pitch;
+    float s = C.weapon_scale;
+    vm::Mat4 flip = vm::Mat4::identity();
+    flip.m[2][2] = -1;
+    vm::Mat4 g = vm::Mat4::identity();
+    g.m[0][0] = g.m[1][1] = g.m[2][2] = s;
+    g.m[3][0] = -gx * s; g.m[3][1] = -gy * s; g.m[3][2] = -gz * s;
+    vm::Mat4 tilt = vm::rotation(vm::quat_axis(0, 1, 0, grip_yaw(gr) * RAD)) * vm::rotation(vm::quat_axis(1, 0, 0, gp * RAD));
+    tilt = tilt * vm::translation(vm::Vec3{-g_grip_off[0] * s, -g_grip_off[1] * s, -g_grip_off[2] * s});
+    return flip * g * tilt;
+}
+
+
+// Posa di riposo dell'arma disegnata (rispetto alla vista). Il gioco anima l'arma: allo sparo la Colt si alza fino a
+// ~18 gradi per ~12 fotogrammi, in ricarica gira. Il colpo pero' parte al fotogramma del server (20 al secondo) e
+// dopo l'inizio dell'animazione: con la mira sulla canna animata il colpo andava a caso attorno al bersaglio, a
+// seconda di quando cadeva (prova dell'utente). Laser e mira usano quindi la canna a riposo: si aggiorna solo con
+// grilletto lasciato da 0.6 s e canna entro 3 gradi dalla posa di riposo (oscillazione da fermo); oltre (rinculo,
+// ricarica) resta l'ultima posa di riposo, per al massimo 6 s (poi si accetta la nuova: cambio di posa vero).
+struct RestWeapon {
+    vm::Mat4 R;
+    bool ok = false;              // posa di riposo valida per l'arma in mano
+    const void* key = nullptr;    // arma (impugnatura della tabella, altrimenti texture del modello)
+    int frame = -1;
+    ULONGLONG trig_t = 0, off_t = 0;
+    bool frozen = false;
+    float max_dev = 0;
+    vm::Vec3 prev_ax{0, 0, 0};
+    vm::Vec3 anchor{0, 0, -1};    // asse della canna della posa accettata: "vicino al riposo" si misura da qui
+    int stable = 0;               // fotogrammi di fila con l'arma ferma (per accettare una posa nuova)
+    std::vector<std::pair<const void*, vm::Mat4>> known;   // posa di riposo per arma (cambiando arma e tornando)
+} RW;
+IDirect3DBaseTexture9* g_weapon_tex_last = nullptr;   // texture del modello dell'arma dell'ultimo fotogramma
+ULONGLONG g_shot_seen_t = 0;   // l'arma disegnata ha cominciato l'animazione dello sparo (il server ha sparato)
+
+float axis_angle(const vm::Vec3& a, const vm::Vec3& b) {
+    float la = v3len(a), lb = v3len(b);
+    float c = la > 1e-6f && lb > 1e-6f ? dot(a, b) / (la * lb) : 1;
+    return acosf((std::max)(-1.0f, (std::min)(1.0f, c))) * DEG;
+}
+
+// Posa di riposo dell'arma in mano. valid = false: nessuna ancora (arma appena estratta): la mira usa il controller.
+// Prima, cambiando arma, si prendeva il primo fotogramma dell'animazione di estrazione e lo si teneva fino a 6 s: la
+// mira puntava altrove, il gioco non la seguiva, la mira con la mano si sospendeva (braccio storto e tutto fermo per
+// qualche secondo, prova dell'utente con Colt e Springfield). Ora una posa nuova si accetta solo con l'arma ferma
+// (meno di 0,25 gradi a fotogramma per 8 fotogrammi) e la canna entro 25 gradi dall'avanti della vista.
+bool two_hands_held();
+vm::Mat4 rest_weapon(const vm::Mat4& cur, bool* valid = nullptr) {
+    if (!C.barrel_rest) { if (valid) *valid = true; return cur; }
+    if (RW.frame != g_frame_no) {
+        RW.frame = g_frame_no;
+        ULONGLONG now = GetTickCount64();
+        if (g_hand_ok[1] && g_hand[1].trigger > 0.3f) RW.trig_t = now;
+        const void* key = g_cur_grip ? (const void*)g_cur_grip : (const void*)g_weapon_tex_last;
+        vm::Vec3 a{cur.m[0][0], cur.m[0][1], cur.m[0][2]};
+        if (key != RW.key) {
+            if (RW.ok && RW.key) {
+                bool f = false;
+                for (auto& k : RW.known) if (k.first == RW.key) { k.second = RW.R; f = true; }
+                if (!f && RW.known.size() < 32) RW.known.push_back({RW.key, RW.R});
+            }
+            RW.key = key; RW.ok = false; RW.stable = 0; RW.off_t = 0;
+            for (auto& k : RW.known) if (k.first == key) { RW.R = k.second; RW.ok = true; }
+            if (RW.ok) RW.anchor = vm::Vec3{RW.R.m[0][0], RW.R.m[0][1], RW.R.m[0][2]};
+            {
+                static int nk = 0;
+                if (nk++ < 200 || getenv("PCVR_AIM_LOG"))
+                    logf("mohaa: arma: modello cambiato (%s, firma %d): posa di riposo %s", g_cur_grip ? g_cur_grip->name : "texture", g_weapon_sig, RW.ok ? "ricordata" : "da trovare");
+            }
+        }
+        float step = axis_angle(a, RW.prev_ax);
+        RW.prev_ax = a;
+        RW.stable = step < 0.25f ? RW.stable + 1 : 0;
+        // avanti della vista del gioco (OpenGL: -z) nello spazio in cui e' espresso l'asse della canna
+        float fwd = axis_angle(a, vm::Vec3{0, 0, -1});
+        bool firing = now - RW.trig_t < 600;
+        if (!RW.ok) {
+            if (RW.stable >= 8 && fwd < 25 && !firing) {
+                RW.R = cur; RW.ok = true; RW.off_t = 0; RW.anchor = a;
+                static int nf = 0;
+                if (nf++ < 200 || getenv("PCVR_AIM_LOG")) logf("mohaa: arma: posa di riposo trovata (canna %.1f gradi dall'avanti della vista)", fwd);
+            }
+        } else {
+            // distanza dalla posa ACCETTATA (non dall'ultima copiata): prima, confrontando con il fotogramma prima,
+            // l'inizio lento della ricarica dello Springfield trascinava la posa di riposo fino a 19 gradi di lato e
+            // laser, mira e mirino restavano storti per secondi dopo la ricarica (prove ric_sc4 / ric_sc5)
+            float dev = axis_angle(a, RW.anchor);
+            bool near_rest = dev < 3;
+            if (firing && dev > 1.0f && now - RW.trig_t < 600) g_shot_seen_t = now;
+            // dopo una ricarica (o lo sparo) l'arma rientra in posa muovendosi ancora: la si riprende solo ferma, altrimenti
+            // il laser seguiva per un po' l'arma che si assestava (prova dell'utente: posizione sbagliata dopo la ricarica)
+            if (near_rest && !firing && (!RW.off_t || RW.stable >= 8)) { RW.R = cur; RW.off_t = 0; }
+            else {
+                if (!RW.off_t) RW.off_t = now;
+                // fuori posa a lungo: cambio di posa vero (accettata solo ferma e in avanti, come all'estrazione)
+                if (!firing && now - RW.off_t > 6000 && RW.stable >= 8 && fwd < 25) {
+                    static int na = 0;
+                    if (na++ < 100) logf("mohaa: arma: posa di riposo nuova dopo 6 s fuori posa (%.1f gradi dalla vecchia, %.1f dall'avanti della vista, firma %d)", dev, fwd, g_weapon_sig);
+                    RW.R = cur; RW.off_t = 0; RW.anchor = a;
+                }
+            }
+            bool fr = RW.off_t != 0 || firing;
+            if (fr) RW.max_dev = (std::max)(RW.max_dev, dev);
+            {   // diagnosi (arma storta dopo la ricarica, utente 16/12): fuori posa senza grilletto da piu' di 2 s
+                static ULONGLONG last_said = 0;
+                static int ns = 0;
+                if (RW.off_t && !firing && now - RW.off_t > 2000 && now - last_said > 1000 && ns < 300) {
+                    last_said = now; ns++;
+                    logf("mohaa: arma: fuori posa da %.1f s: %.1f gradi dalla posa di riposo, %.1f dall'avanti della vista, ferma da %d fotogrammi, firma %d, due mani %d",
+                         (now - RW.off_t) / 1000.0f, dev, fwd, RW.stable, g_weapon_sig, (int)two_hands_held());
+                }
+            }
+            if (fr != RW.frozen && getenv("PCVR_AIM_LOG")) {
+                if (fr) logf("mohaa: (prova) canna a riposo bloccata (%s)", firing ? "grilletto" : "canna fuori posa");
+                else logf("mohaa: (prova) canna a riposo libera: l'arma disegnata si e' scostata fino a %.1f gradi", RW.max_dev);
+            }
+            if (!fr) RW.max_dev = 0;
+            RW.frozen = fr;
+        }
+    }
+    if (valid) *valid = RW.ok;
+    return RW.ok ? RW.R : cur;
+}
+
+// Altezza del laser per arma (laser_up_<firma> in pcvr.ini, cm, + = piu' su): il raggio si sposta parallelo, lungo
+// il "su" dell'arma, senza girare; la mira lo segue. Con laser_adjust = 1 la levetta destra su/giu' lo regola e il
+// valore si scrive in pcvr.ini appena la levetta torna al centro.
+struct LaserUp { int sig = -1; float cm = 0; bool dirty = false; } LU;
+float laser_up_cm() {
+    if (!g_cur_grip) return 0;
+    if (LU.sig != g_cur_grip->sig) {
+        if (LU.dirty) LU.dirty = false;
+        LU.sig = g_cur_grip->sig;
+        char k[32];
+        sprintf(k, "laser_up_%d", LU.sig);
+        LU.cm = ini_f("mohaa", k, 0);
+        if (LU.cm != 0) logf("mohaa: laser di %s alzato di %+.2f cm (pcvr.ini %s)", g_cur_grip->name, LU.cm, k);
+    }
+    return LU.cm;
+}
+void laser_adjust_update(float stick_y, float dt) {
+    if (!g_cur_grip) return;
+    laser_up_cm();
+    if (fabsf(stick_y) > 0.2f) {
+        LU.cm += stick_y * fabsf(stick_y) * 3.0f * dt;   // al massimo 3 cm/s, piano con la levetta poco spinta
+        LU.cm = (std::max)(-15.0f, (std::min)(15.0f, LU.cm));
+        LU.dirty = true;
+    } else if (LU.dirty) {
+        LU.dirty = false;
+        char k[32], v[32];
+        sprintf(k, "laser_up_%d", LU.sig);
+        sprintf(v, "%.2f", LU.cm);
+        WritePrivateProfileStringA("mohaa", k, v, cfg().ini_path.c_str());
+        logf("mohaa: regolazione: laser di %s a %+.2f cm, scritto in pcvr.ini (%s = %s)", g_cur_grip->name, LU.cm, k, v);
+    }
+}
+
+void barrel_ray(vm::Vec3& o, vm::Vec3& d, float* start) {
+    if (mg_ray(o, d)) { if (start) *start = 0.35f; return; }   // sulla mitragliatrice: lungo la sua canna
+    if (tank_on()) {   // carro: il raggio del controller destro (nessuna arma in mano)
+        const st::HandInfo& th = g_hand[1];
+        vm::Quat tq{th.q[0], th.q[1], th.q[2], th.q[3]};
+        o = vm::Vec3{th.p[0], th.p[1], th.p[2]};
+        d = vm::qrot(tq, {0, 0, 1});
+        if (start) *start = 0.05f;
+        return;
+    }
+    const st::HandInfo& h = g_hand[1];
+    float lup = laser_up_cm() / 100.0f;
+    vm::Quat q{h.q[0], h.q[1], h.q[2], h.q[3]};
+    float k = C.weapon_scale / cfg().vr_units_per_meter;
+    const Grip* g = g_cur_grip;
+    bool table_pm = g && (g->pm[0] != 0 || g->pm[1] != 0 || g->pm[2] != 0);
+    const float* pm_src = table_pm ? g->pm : C.auto_muzzle && g_cur_auto ? g_cur_auto->pm : nullptr;
+    if (pm_src && g_have_wpn_W && g_frame_no - g_wpn_W_frame <= 2) {
+        // canna disegnata: bocca e asse +x del modello portati nello spazio della mano, poi del corpo
+        bool rest_ok = true;
+        vm::Mat4 M = rest_weapon(g_wpn_W * g_wpn_V, &rest_ok) * weapon_to_hand();
+        if (!rest_ok) goto controller_ray;   // arma appena estratta: posa di riposo non ancora trovata
+        const float* p = pm_src;
+        vm::Vec3 pm{p[0] * M.m[0][0] + p[1] * M.m[1][0] + p[2] * M.m[2][0] + M.m[3][0],
+                    p[0] * M.m[0][1] + p[1] * M.m[1][1] + p[2] * M.m[2][1] + M.m[3][1],
+                    p[0] * M.m[0][2] + p[1] * M.m[1][2] + p[2] * M.m[2][2] + M.m[3][2]};
+        vm::Vec3 ax{M.m[0][0], M.m[0][1], M.m[0][2]};
+        if (g && (g->st[0] || g->st[3])) {
+            // linea di mira: dalla diottra alla punta del mirino; il laser parte dal mirino
+            const float* r = g->st;
+            const float* f = g->st + 3;
+            vm::Vec3 pr{r[0] * M.m[0][0] + r[1] * M.m[1][0] + r[2] * M.m[2][0] + M.m[3][0],
+                        r[0] * M.m[0][1] + r[1] * M.m[1][1] + r[2] * M.m[2][1] + M.m[3][1],
+                        r[0] * M.m[0][2] + r[1] * M.m[1][2] + r[2] * M.m[2][2] + M.m[3][2]};
+            pm = vm::Vec3{f[0] * M.m[0][0] + f[1] * M.m[1][0] + f[2] * M.m[2][0] + M.m[3][0],
+                          f[0] * M.m[0][1] + f[1] * M.m[1][1] + f[2] * M.m[2][1] + M.m[3][1],
+                          f[0] * M.m[0][2] + f[1] * M.m[1][2] + f[2] * M.m[2][2] + M.m[3][2]};
+            ax = v3sub(pm, pr);
+            if (getenv("PCVR_SIGHT_LOG") && start && g_frame_no % 60 == 0) {
+                float upm = cfg().vr_units_per_meter;
+                vm::Vec3 a = vm::qrot(q, v3scale(pr, 1 / upm));
+                logf("mohaa: (prova) diottra %.3f %.3f %.3f (mano %.3f %.3f %.3f)", h.p[0] + a.x, h.p[1] + a.y, h.p[2] + a.z, h.p[0], h.p[1], h.p[2]);
+            }
+        }
+        float l = v3len(ax);
+        if (l > 1e-6f) {
+            float upm = cfg().vr_units_per_meter;
+            vm::Vec3 m = vm::qrot(q, v3scale(pm, 1 / upm));
+            o = vm::Vec3{h.p[0] + m.x, h.p[1] + m.y, h.p[2] + m.z};
+            d = vm::qrot(q, v3scale(ax, 1 / l));
+            if (lup != 0) {   // "su" dell'arma (nel modello -z), perpendicolare al raggio
+                vm::Vec3 u = vm::qrot(q, vm::Vec3{-M.m[2][0], -M.m[2][1], -M.m[2][2]});
+                u = v3sub(u, v3scale(d, dot(u, d)));
+                float ul = v3len(u);
+                if (ul > 1e-6f) o = v3add(o, v3scale(u, lup / ul));
+            }
+            if (start) *start = 0.02f;
+            if (getenv("PCVR_BARREL_LOG") && start) {   // prova: canna del laser rispetto al controller, a ogni fotogramma
+                vm::Vec3 cf = vm::qrot(q, {0, 0, 1});
+                vm::Vec3 cu = vm::qrot(q, {0, 1, 0}), cr = vm::qrot(q, {1, 0, 0});
+                logf("mohaa: (prova) canna %.2f gradi dal controller (su %+.2f, lato %+.2f), riposo %s%s, grilletto %.2f", axis_angle(d, cf),
+                     asinf((std::max)(-1.0f, (std::min)(1.0f, dot(d, cu)))) * DEG, asinf((std::max)(-1.0f, (std::min)(1.0f, dot(d, cr)))) * DEG,
+                     RW.ok ? "ok" : "no", RW.frozen ? " bloccata" : "", h.trigger);
+            }
+            return;
+        }
+    }
+controller_ray:
+    vm::Vec3 m = vm::qrot(q, {g ? g->mx * k : 0, g ? g->my * k : 0, 0});
+    o = vm::Vec3{h.p[0] + m.x, h.p[1] + m.y, h.p[2] + m.z};
+    d = vm::qrot(q, {0, 0, 1});
+    if (lup != 0) o = v3add(o, v3scale(vm::qrot(q, {0, 1, 0}), lup));
+    if (start) *start = g && g->mz > 0 ? g->mz * k : 0.2f;
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// Armi lunghe a due mani (come psxvr): fucili e mitra (modello lungo almeno 30 unita', ~60 cm; pistole e granate no).
+// La mano sinistra che stringe l'impugnatura (oltre 40%) vicino alla canna COME E' DISEGNATA (da 7 a 80 cm davanti
+// alla destra, entro 15 cm dalla linea della canna) prende l'arma: la direzione va dalla destra alla sinistra (come
+// era al momento della presa: nessun salto), il rollio resta della destra. Con two_hands = 1 e una mano sola la canna
+// scende di 50 gradi in 0,6 s. Lasciando l'impugnatura, o con le mani a meno di 5 / piu' di 95 cm, torna a una mano.
+vm::Vec3 v3norm(vm::Vec3 a) { float l = v3len(a); return l > 1e-9f ? v3scale(a, 1 / l) : vm::Vec3{0, 0, 1}; }
+
+// Taratura del rollio (l'utente: tenendo la mano come se il fucile fosse verticale, il fucile era inclinato). Si
+// tiene la mano destra come se l'arma fosse diritta e si preme il tasto: l'angolo fra il "su" della mano e la
+// verticale, attorno alla canna, diventa grip_roll (scritto in pcvr.ini) e da li' si aggiunge alla mano destra.
+void roll_calibrate() {
+    if (!g_hand_ok[1]) return;
+    const st::HandInfo& h = g_hand[1];
+    vm::Quat q{h.q[0], h.q[1], h.q[2], h.q[3]};
+    // assi dell'arma disegnata (canna e "su" del modello) se c'e', altrimenti quelli della mano: con due mani la
+    // canna va verso la sinistra e non e' l'asse in avanti della mano
+    vm::Vec3 bl{0, 0, 1}, ul{0, 1, 0};
+    if (g_have_wpn_W && g_frame_no - g_wpn_W_frame <= 2) {
+        vm::Mat4 M = rest_weapon(g_wpn_W * g_wpn_V) * weapon_to_hand();
+        bl = v3norm(vm::Vec3{M.m[0][0], M.m[0][1], M.m[0][2]});
+        ul = v3norm(vm::Vec3{-M.m[2][0], -M.m[2][1], -M.m[2][2]});
+    }
+    vm::Vec3 d = v3norm(vm::qrot(q, bl));
+    if (fabsf(d.y) > 0.85f) { logf("mohaa: taratura del rollio: canna troppo in su o in giu', tienila in orizzontale"); return; }
+    vm::Vec3 u = vm::qrot(q, ul);
+    u = v3norm(v3sub(u, v3scale(d, dot(u, d))));
+    vm::Vec3 t = v3norm(v3sub(vm::Vec3{0, 1, 0}, v3scale(d, d.y)));
+    float ang = atan2f(dot(v3cross(u, t), d), dot(u, t)) * DEG;
+    C.grip_roll = wrap180(C.grip_roll + ang);
+    char v[32];
+    sprintf(v, "%.1f", C.grip_roll);
+    WritePrivateProfileStringA("mohaa", "grip_roll", v, cfg().ini_path.c_str());
+    logf("mohaa: taratura del rollio: mano girata di %+.1f gradi rispetto all'arma diritta -> grip_roll = %s (scritto in pcvr.ini)",
+         -ang, v);
+}
+
+
+struct TwoHands {
+    bool held = false;
+    vm::Vec3 v0;                  // direzione destra -> sinistra nello spazio della mano destra (alla presa)
+    float drop = 0;               // 0..1 (50 gradi)
+    float sup = 0;                // 0..1: passaggio morbido alla presa
+    float q_disp[4] = {0, 0, 0, 1};   // orientamento dato all'arma nell'ultimo fotogramma
+    float q_real[4] = {0, 0, 0, 1};   // orientamento vero della mano destra (con grip_roll), prima delle due mani
+    ULONGLONG last = 0;
+    bool long_wpn = false;
+} TW;
+
+bool two_hands_held() { return TW.held; }
+bool shot_seen_since(ULONGLONG t) { return g_shot_seen_t >= t; }
+bool scope_weapon() { return C.scope && C.aim_hand && g_cur_grip && g_cur_grip->sc[4] > 0; }
+
+// ------------------------------------------------------------------------------------------------------------
+// Granata lanciata col braccio (come psxvr, src\vr\vr_main.cpp grenade_from_path). Si tiene il grilletto (il gioco
+// "carica" il lancio), si fa il gesto e si lascia: la velocita' e' quella del momento piu' veloce della mano negli
+// ultimi 0,25 s (retta su 60 ms), per 1,5 (il braccio con un controller va piu' piano di un lancio vero), al massimo
+// 15 m/s, con la sua direzione. Il gioco crea la granata in ProjectileAttack (gamex86 0x31176770): la si fa partire
+// dalla mano e le si da' quella velocita'. Gravita' delle granate nel gioco misurata (tests\gr1: la velocita' in su
+// scende di 20,5 unita'/s a ogni fotogramma del server da 50 ms): ~406 unita'/s^2, la vera 9,81 m/s^2 = 490 unita'/s^2:
+// la velocita' si moltiplica per sqrt(406/490), cosi' la traiettoria (e il punto dove cade) e' quella di una granata
+// vera, solo un po' piu' lenta. Sotto 1,2 m/s (grilletto lasciato senza lanciare)
+// resta il lancio del gioco, verso dove punta la mano. [mohaa] grenade_throw = 0 lo toglie.
+struct GrenadePath {
+    float t[96], p[96 * 3];
+    int n = 0;
+    float prev_trig = 0;
+    // ultimo lancio calcolato (spazio del corpo, metri e m/s)
+    bool have = false;
+    ULONGLONG when = 0;
+    float pos[3] = {}, vel[3] = {}, speed = 0, elev = 0, sim_m = 0;
+    // granata nel mondo dopo il lancio (prova: PCVR_GRENADE_LOG)
+    void* proj = nullptr;
+    ULONGLONG proj_t = 0;
+    float proj_o[3] = {};
+} GP;
+
+bool grenade_in_hand() { return g_cur_grip && strcmp(g_cur_grip->name, "granata") == 0; }
+
+static bool gp_fit(const float* ts, const float* ps, int i0, int i1, float v[3]) {
+    int k = i1 - i0 + 1;
+    if (k < 3) return false;
+    float tm = 0, pm[3] = {0, 0, 0};
+    for (int i = i0; i <= i1; i++) { tm += ts[i] / k; for (int c = 0; c < 3; c++) pm[c] += ps[i * 3 + c] / k; }
+    float stt = 0, stp[3] = {0, 0, 0};
+    for (int i = i0; i <= i1; i++) {
+        float dt = ts[i] - tm;
+        stt += dt * dt;
+        for (int c = 0; c < 3; c++) stp[c] += dt * (ps[i * 3 + c] - pm[c]);
+    }
+    if (stt <= 1e-9f) return false;
+    for (int c = 0; c < 3; c++) v[c] = stp[c] / stt;
+    return true;
+}
+
+void grenade_release() {
+    const float* ts = GP.t; const float* ps = GP.p; int n = GP.n;
+    GP.have = false;
+    if (n < 3) return;
+    float t_end = ts[n - 1], best[3] = {0, 0, 0}, best_sp = -1;
+    for (int i1 = n - 1; i1 >= 2 && t_end - ts[i1] <= 0.25f; i1--) {
+        int i0 = i1;
+        while (i0 > 0 && ts[i1] - ts[i0 - 1] <= 0.06f) i0--;
+        if (i1 - i0 < 2) i0 = (std::max)(0, i1 - 2);
+        float v[3];
+        if (!gp_fit(ts, ps, i0, i1, v)) continue;
+        float sp = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        if (sp > best_sp) { best_sp = sp; memcpy(best, v, sizeof best); }
+    }
+    if (best_sp <= 0) return;
+    const float GAIN = C.grenade_gain;
+    float sp = best_sp, speed = (std::min)(15.0f, sp * GAIN);
+    float hv = sqrtf(best[0] * best[0] + best[2] * best[2]);
+    GP.speed = speed;
+    GP.elev = atan2f(best[1], (std::max)(1e-4f, hv));
+    for (int c = 0; c < 3; c++) { GP.pos[c] = ps[(n - 1) * 3 + c]; GP.vel[c] = best[c] / sp * speed; }
+    float G = 9.81f, H = 1.4f, vs = speed * sinf(GP.elev), vh = speed * cosf(GP.elev);
+    GP.sim_m = vh / G * (vs + sqrtf(vs * vs + 2 * G * H));
+    bool ok = speed >= 0.8f && hv >= 0.05f;
+    logf("mohaa: granata: mano a %.1f m/s (x%.1f = %.1f), alzo %.0f gradi, una granata vera cadrebbe a %.1f m%s", sp, GAIN, speed,
+         GP.elev * DEG, GP.sim_m, ok ? "" : " - troppo piano: lancio del gioco");
+    if (!ok) return;
+    GP.have = true;
+    GP.when = GetTickCount64();
+}
+
+void grenade_track() {
+    float tr = g_hand_ok[1] ? g_hand[1].trigger : 0;
+    float prev = GP.prev_trig;
+    GP.prev_trig = tr;
+    if (!C.grenade_throw || !g_hand_ok[1]) { GP.n = 0; return; }
+    const st::HandInfo& h = g_hand[1];
+    float now = (float)((double)(GetTickCount64() % 100000000ULL) / 1000.0);
+    if (GP.n == 96) {
+        memmove(GP.t, GP.t + 1, sizeof(float) * 95);
+        memmove(GP.p, GP.p + 3, sizeof(float) * 95 * 3);
+        GP.n = 95;
+    }
+    GP.t[GP.n] = now;
+    memcpy(GP.p + GP.n * 3, h.p, sizeof(float) * 3);
+    GP.n++;
+    // solo gli ultimi 0,5 s
+    int drop = 0;
+    while (drop < GP.n - 3 && now - GP.t[drop] > 0.5f) drop++;
+    if (drop) {
+        memmove(GP.t, GP.t + drop, sizeof(float) * (GP.n - drop));
+        memmove(GP.p, GP.p + drop * 3, sizeof(float) * (GP.n - drop) * 3);
+        GP.n -= drop;
+    }
+    if (prev >= 0.5f && tr < 0.5f && grenade_in_hand()) grenade_release();
+}
+
+// spazio del corpo (metri) -> mondo del gioco (unita'): punto (w = 1) o vettore (w = 0)
+vm::Vec3 body_to_world(const float* v, bool point) {
+    float upm = cfg().vr_units_per_meter;
+    float y = A.body_yaw * RAD;
+    vm::Vec3 fb{cosf(y), sinf(y), 0}, rb{sinf(y), -cosf(y), 0};
+    float x = v[0] * upm, yy = v[1] * upm, z = v[2] * upm;
+    vm::Vec3 r{0, 0, 0};
+    if (point) {
+        vm::Mat4 bf = body_full(g_view);   // la telecamera del gioco e' a +o nello spazio del corpo
+        x -= bf.m[3][0]; yy -= bf.m[3][1]; z -= bf.m[3][2];
+        r = cam_pos(g_view);
+    }
+    return vm::Vec3{r.x + x * rb.x + z * fb.x, r.y + x * rb.y + z * fb.y, r.z + yy};
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// Mitragliatrici fisse (come in mohu): vicino a una TurretGun libera compaiono due cubi gialli in fil di ferro sulle
+// maniglie; stringendo le due impugnature con le mani nei cubi si sale ("usa"), lasciandole entrambe si scende.
+// Da saliti la canna la girano le mani. Il gioco fa girare la telecamera attorno al perno insieme all'arma (misurato,
+// tests\mg2: 41,8 unita' dietro il perno a 94 e a 65 gradi), quindi arma e maniglie restano ferme rispetto alla
+// telecamera: la direzione e' quella delle mani viste dalla telecamera (rispetto a quando si e' presa l'arma), cosi'
+// le mani restano sulle maniglie. Con il perno come centro invece la canna scapperebbe (la telecamera ci gira attorno).
+// gamex86.dll: globals di GetGameAPI a +0x215718 (gentities +0x90, dimensione +0x94 = 0x364, quante +0x98), Entity* a
+// gentity+0x308 (il giocatore e' la 0); TurretGun: tabella virtuale +0x1A93C8, origine +0x14, angoli +0x20, limiti in
+// alto/in basso +0x6AC/+0x6B0, imbardata centrale +0x6B4, massimo scarto +0x6B8, chi la usa +0x3F0 (proprietario
+// dell'arma; +0x70C e +0x6E8 sono altre entita' create alla salita, tests\mg9 / mg10).
+bool g_vehicle = false;   // (dichiarata anche sopra) su un'arma di un veicolo (camion della prima missione): la vista la comanda il gioco
+struct MGState {
+    const BYTE* obj = nullptr;    // TurretGun vicina libera, o quella su cui siamo
+    bool veh = false;             // e' la mitragliatrice di un mezzo (VehicleTurretGun: jeep di m1l3a)
+    float veh_yaw = 0;            // imbardata del mezzo (entita' in +0x7AC della VehicleTurretGun, angoli +0x20)
+    vm::Vec3 veh_org{};           // origine del mezzo (+0x14)
+    float veh_ang[3] = {};        // angoli del mezzo (+0x20: beccheggio, imbardata, rollio)
+    float wr_p = 0, wr_y = 0;     // ultimi valori scritti in +0x68C/+0x690
+    bool have_veh_yaw = false;
+    vm::Vec3 corr_w{};            // spostamento del modello della .30 nel mondo (unita')
+    float ring = 0;               // .30 della jeep: angolo del perno attorno a te (corpo, gradi, + destra) = visore
+    vm::Vec3 anchor0{};           // .30 della jeep: perno nel corpo con ring = 0 (metri)
+    float ring_piv = 0;           // ring usato per MG.piv in questo fotogramma (mg_find)
+    float hc_x = 0, hc_z = 0;     // .30 della jeep: centro dell'anello = testa in orizzontale (corpo, metri, filtrato)
+    float hc_px = 0, hc_pz = 0;   // quello usato per MG.piv in questo fotogramma
+    vm::Vec3 muzzle_w{}, muzzle_dir{1, 0, 0};   // bocca e asse della canna disegnata (mondo)
+    int muzzle_frame = -100;
+    bool nearby = false;          // cubi visibili
+    bool mounted = false;
+    vm::Vec3 piv{}, f{}, r{}, u{};   // perno (mondo) e assi dell'arma (mondo)
+    float yaw = 0, pitch = 0, yaw_c = 0, yaw_max = 180, p_up = -45, p_dn = 45;
+    vm::Vec3 zone[2]{}, bx[3]{};  // centri dei cubi (corpo, metri: 0 sinistra, 1 destra) e assi del cubo (corpo)
+    bool in_zone[2] = {};
+    bool both_prev = false;       // mani nei cubi con le impugnature strette (fotogramma prima)
+    int phase = 0, frames = 0;    // 1 guarda l'arma, 2 "usa" premuto, 3 attesa della salita, 4/5 discesa
+    bool grabbed = false;         // da saliti le mani hanno tenuto l'arma (solo allora lasciandola si scende)
+    ULONGLONG open_since = 0;     // mani aperte da (discesa)
+    int cal_mask = -1;            // mani che tengono l'arma all'ultima taratura
+    vm::Vec3 loc{};               // mani nello spazio dell'arma (direzione dal perno), alla taratura
+    float sm_th = 0, sm_al = 0;   // direzione filtrata (corpo, gradi)
+    vm::Vec3 piv_anchor{};        // perno nello spazio del corpo (metri), fermo da saliti
+    float tgt_yaw = 0, tgt_pitch = 0;
+    bool have_tgt = false;
+    float look_yaw = 0, look_pitch = 0;
+    bool look = false;
+    const BYTE* player = nullptr;
+    vm::Vec3 off{};               // spostamento del corpo da saliti (unita', spazio del corpo)
+    int mount_frames = 0;
+    vm::Vec3 grab_mid{};          // mani (corpo, metri) quando si e' presa l'arma
+    vm::Vec3 grab_piv{};          // perno (corpo, metri) quando si e' presa l'arma
+    float grab_yaw = 0, grab_pitch = 0;   // angoli dell'arma quando la si e' presa
+    // prima della salita (qualunque modo: maniglie o impugnatura destra = "usa" del gioco): perno nel corpo e angoli
+    // dell'arma degli ultimi fotogrammi da scesi; alla salita si usa quello di 10 fotogrammi prima
+    struct Pre { const BYTE* obj; int frame; vm::Vec3 piv; float yaw, pitch; } pre[16] = {};
+    int pre_n = 0;
+    bool have_pre = false;
+    // limiti dell'arma allargati (in memoria) per non farla scattare alla salita: si stringono man mano che le mani la
+    // riportano nei limiti del gioco, e si rimettono scendendo
+    const BYTE* lim_obj = nullptr;
+    float lim_up = 0, lim_dn = 0, lim_ymax = 0;   // originali
+    float want_yaw = 0, want_pitch = 0;           // direzione voluta dalle mani (prima dei limiti)
+    bool anchor_live = false;
+    // modello dell'arma come lo disegna il mondo (da scesi, origine sul perno) e correzione del modello in prima persona
+    const void* wbox_obj = nullptr;
+    float wbox_lo[3] = {}, wbox_hi[3] = {};
+    int wbox_verts = 0;
+    bool corr_ok = false, corr_bad = false;
+    vm::Vec3 corr{0, 0, 0};
+    float line_off = 0;                           // direzione della linea fra le mani rispetto all'arma (alla presa)
+    bool have_line = false;
+    vm::Vec3 x0{0, 0, 0};                         // punto del modello in prima persona che corrisponde al perno
+    int use_try = 0;
+    vm::Vec3 zone_w[2];                           // maniglie nel mondo                              // tentativi di "usa" con viste diverse                     // perno fermo nel corpo: spostamento calcolato a ogni vista
+    bool have_grab = false;
+} MG;
+
+// spostamento del corpo da saliti, calcolato con la vista del fotogramma che si disegna: alla salita la telecamera del
+// gioco scende e gira attorno al perno in pochi fotogrammi, e con lo spostamento del fotogramma prima il mondo
+// saltava per 80 ms (tests\mgr6)
+void mg_body_offset(vm::Mat4& b, const vm::Mat4& view) {
+    if (MG.anchor_live) {
+        float upm = cfg().vr_units_per_meter;
+        float y = A.body_yaw * RAD;
+        vm::Vec3 fb{cosf(y), sinf(y), 0}, rb{sinf(y), -cosf(y), 0};
+        vm::Vec3 d = v3sub(MG.piv, cam_pos(view));
+        b.m[3][0] = MG.piv_anchor.x * upm - dot(d, rb);
+        b.m[3][1] = MG.piv_anchor.y * upm - d.z;
+        b.m[3][2] = MG.piv_anchor.z * upm - dot(d, fb);
+        return;
+    }
+    b.m[3][0] = MG.off.x; b.m[3][1] = MG.off.y; b.m[3][2] = MG.off.z;
+}
+
+bool mg_mounted() { return C.mg_hands && MG.mounted; }
+
+bool model_bbox(float lo[3], float hi[3]) {   // estensione del modello del draw in corso, nelle sue coordinate
+    if (!pcvr::gl_last_positions) return false;
+    const float (*xyz)[3] = nullptr;
+    int n = pcvr::gl_last_positions(&xyz);
+    if (n < 16 || !xyz) return false;
+    for (int k = 0; k < 3; k++) { lo[k] = 1e9f; hi[k] = -1e9f; }
+    for (int i = 0; i < n; i++)
+        for (int k = 0; k < 3; k++) {
+            if (!std::isfinite(xyz[i][k])) return false;
+            lo[k] = (std::min)(lo[k], xyz[i][k]); hi[k] = (std::max)(hi[k], xyz[i][k]);
+        }
+    return true;
+}
+
+// mitragliatrice fissa: da scesi il mondo disegna l'arma con l'origine sul perno; da saliti il gioco la disegna come
+// arma in prima persona (altro modello, origine sulla telecamera del gioco) e la stessa arma finiva ~11 unita' piu'
+// indietro lungo la canna e 1 piu' in basso (tests\mgx10: 758 vertici x -57.5..9.4 dal perno, 588 vertici
+// -68.5..-1.5): con la testa che non sta dove il gioco mette la telecamera si vedeva staccata dal treppiede. Si
+// impara l'estensione del modello del mondo (draw con origine sul perno e asse x lungo la canna) e da saliti si sposta
+// il modello in prima persona perche' coincida.
+void mg_learn_world_model(const DrawInfo& d) {
+    if (!C.mg_hands || !MG.obj || !MG.nearby || MG.mounted || !g_have_view || d.verts < 100 || !d.dev) return;
+    if (MG.wbox_obj != MG.obj) { MG.wbox_obj = MG.obj; MG.wbox_verts = 0; }
+    if (d.verts <= MG.wbox_verts) return;
+    D3DMATRIX w;
+    d.dev->GetTransform(D3DTS_WORLD, &w);
+    vm::Mat4 M = vm::Mat4::from(&w._11) * vm::Mat4::from(&g_draw_view._11) * rigid_inverse(g_view);
+    vm::Vec3 o{M.m[3][0] - MG.piv.x, M.m[3][1] - MG.piv.y, M.m[3][2] - MG.piv.z};
+    vm::Vec3 ax{M.m[0][0], M.m[0][1], M.m[0][2]};
+    float l = v3len(ax);
+    if (v3len(o) > 3 || l < 0.5f || dot(ax, MG.f) / l < 0.98f) return;
+    float lo[3], hi[3];
+    if (!model_bbox(lo, hi)) return;
+    for (int k = 0; k < 3; k++) { MG.wbox_lo[k] = lo[k]; MG.wbox_hi[k] = hi[k]; }
+    MG.wbox_verts = d.verts;
+    logf("mohaa: mitragliatrice: modello del mondo (%d vertici): x %.1f..%.1f, y %.1f..%.1f, z %.1f..%.1f dal perno",
+         d.verts, lo[0], hi[0], lo[1], hi[1], lo[2], hi[2]);
+}
+
+void mg_fix_view_model(const DrawInfo& d) {
+    if (mg_mounted() && MG.veh && d.dev && g_have_view && d.verts >= 100 && getenv("PCVR_VT_LOG")) {
+        // (prova) dove il gioco disegna la .30 della jeep, nello spazio del corpo (metri) e rispetto alla telecamera
+        static int n = 0;
+        float lo[3], hi[3];
+        if (n++ % 90 == 0 && model_bbox(lo, hi)) {
+            D3DMATRIX w, v;
+            d.dev->GetTransform(D3DTS_WORLD, &w);
+            d.dev->GetTransform(D3DTS_VIEW, &v);
+            vm::Mat4 M = vm::Mat4::from(&w._11) * vm::Mat4::from(&v._11) * rigid_inverse(g_view);
+            vm::Vec3 bl{1e9f, 1e9f, 1e9f}, bh{-1e9f, -1e9f, -1e9f};
+            for (int k = 0; k < 8; k++) {
+                vm::Vec3 p{(k & 1) ? hi[0] : lo[0], (k & 2) ? hi[1] : lo[1], (k & 4) ? hi[2] : lo[2]};
+                vm::Vec3 wp{p.x * M.m[0][0] + p.y * M.m[1][0] + p.z * M.m[2][0] + M.m[3][0],
+                            p.x * M.m[0][1] + p.y * M.m[1][1] + p.z * M.m[2][1] + M.m[3][1],
+                            p.x * M.m[0][2] + p.y * M.m[1][2] + p.z * M.m[2][2] + M.m[3][2]};
+                vm::Vec3 b = world_to_body(wp);
+                bl = vm::Vec3{(std::min)(bl.x, b.x), (std::min)(bl.y, b.y), (std::min)(bl.z, b.z)};
+                bh = vm::Vec3{(std::max)(bh.x, b.x), (std::max)(bh.y, b.y), (std::max)(bh.z, b.z)};
+            }
+            vm::Vec3 cb = world_to_body(cam_pos(g_view));
+            vm::Vec3 ob = world_to_body(vm::Vec3{M.m[3][0], M.m[3][1], M.m[3][2]});
+            logf("mohaa: (vt) modello %d vertici, x %.1f..%.1f y %.1f..%.1f z %.1f..%.1f; nel corpo x %.2f..%.2f y %.2f..%.2f "
+                 "z %.2f..%.2f, origine %.2f %.2f %.2f, telecamera %.2f %.2f %.2f, perno %.2f %.2f %.2f",
+                 d.verts, lo[0], hi[0], lo[1], hi[1], lo[2], hi[2], bl.x, bh.x, bl.y, bh.y, bl.z, bh.z, ob.x, ob.y, ob.z,
+                 cb.x, cb.y, cb.z, world_to_body(MG.piv).x, world_to_body(MG.piv).y, world_to_body(MG.piv).z);
+        }
+    }
+    if (!mg_mounted() || !d.dev || !g_have_view) return;
+    if (!MG.veh && (MG.corr_bad || !MG.wbox_verts || MG.wbox_obj != MG.obj)) return;
+    D3DMATRIX w, v;
+    d.dev->GetTransform(D3DTS_WORLD, &w);
+    // trasformazione gia' corretta da noi (draw successivo con la stessa matrice): non la si corregge due volte
+    static D3DMATRIX last_set;
+    static int last_frame = -1;
+    if (last_frame == g_frame_no && memcmp(&w, &last_set, sizeof(w)) == 0) return;
+    // a ogni fotogramma (appena saliti la telecamera del gioco scende e gira attorno al perno: misurata una volta
+    // sola la correzione era sbagliata di 8-10 unita', tests\mgx12)
+    float lo[3], hi[3];
+    if (MG.veh && d.verts >= 100 && model_bbox(lo, hi) && hi[0] - lo[0] > 40) {
+        // .30 della jeep: il gioco la disegna con l'origine nella telecamera e il retro (le maniglie) 38 cm dietro gli
+        // occhi (tests\vt5). Si sposta il modello (nelle sue coordinate) perche' il retro cada fra i cubi delle maniglie,
+        // che stanno dietro il perno virtuale (mg_find): gira con le mani attorno al perno come la MG42
+        d.dev->GetTransform(D3DTS_VIEW, &v);
+        vm::Mat4 M = vm::Mat4::from(&w._11) * vm::Mat4::from(&v._11) * rigid_inverse(g_view);
+        vm::Vec3 gm{lo[0] + 4.0f, (lo[1] + hi[1]) * 0.5f, (lo[2] + hi[2]) * 0.5f};   // maniglie: in fondo al modello
+        vm::Vec3 gw{gm.x * M.m[0][0] + gm.y * M.m[1][0] + gm.z * M.m[2][0] + M.m[3][0],
+                    gm.x * M.m[0][1] + gm.y * M.m[1][1] + gm.z * M.m[2][1] + M.m[3][1],
+                    gm.x * M.m[0][2] + gm.y * M.m[1][2] + gm.z * M.m[2][2] + M.m[3][2]};
+        vm::Vec3 dw = v3sub(v3scale(v3add(MG.zone_w[0], MG.zone_w[1]), 0.5f), gw);
+        // spostamento nel MONDO, uguale per tutti i draw dell'arma: nelle coordinate del modello la fiammata (altro
+        // modello, altro sistema) finiva fuori posto ("i colpi partono da dietro di me", prova dell'utente 12/12)
+        MG.corr_w = dw;
+        // bocca della canna (imparata dal modello della .30, firma 712: 45.0 -0.2 -8.9) per il laser
+        vm::Vec3 pm{45.0f, -0.2f, -8.9f};
+        MG.muzzle_w = v3add(dw, vm::Vec3{pm.x * M.m[0][0] + pm.y * M.m[1][0] + pm.z * M.m[2][0] + M.m[3][0],
+                                         pm.x * M.m[0][1] + pm.y * M.m[1][1] + pm.z * M.m[2][1] + M.m[3][1],
+                                         pm.x * M.m[0][2] + pm.y * M.m[1][2] + pm.z * M.m[2][2] + M.m[3][2]});
+        vm::Vec3 ax{M.m[0][0], M.m[0][1], M.m[0][2]};
+        float al = v3len(ax);
+        if (al > 1e-6f) MG.muzzle_dir = v3scale(ax, 1.0f / al);
+        MG.muzzle_frame = g_frame_no;
+        if (!MG.corr_ok)
+            logf("mohaa: mitragliatrice del mezzo: modello (%d vertici) spostato di %.1f %.1f %.1f unita' (mondo) sulle maniglie",
+                 d.verts, dw.x, dw.y, dw.z);
+        MG.corr_ok = true;
+    } else if (!MG.veh && d.verts >= 100 && model_bbox(lo, hi)) {
+        d.dev->GetTransform(D3DTS_VIEW, &v);
+        vm::Mat4 M = vm::Mat4::from(&w._11) * vm::Mat4::from(&v._11) * rigid_inverse(g_view);
+        vm::Vec3 dp{MG.piv.x - M.m[3][0], MG.piv.y - M.m[3][1], MG.piv.z - M.m[3][2]};
+        float pl[3];   // perno nelle coordinate del modello
+        for (int k = 0; k < 3; k++) {
+            vm::Vec3 r{M.m[k][0], M.m[k][1], M.m[k][2]};
+            pl[k] = dot(dp, r) / (std::max)(1e-6f, dot(r, r));
+        }
+        float c[3];
+        bool same = true;
+        for (int k = 0; k < 3; k++) {
+            float sw = MG.wbox_hi[k] - MG.wbox_lo[k], sm = hi[k] - lo[k];
+            if (fabsf(sw - sm) > (std::max)(2.0f, 0.05f * sw)) same = false;
+            c[k] = (MG.wbox_lo[k] + MG.wbox_hi[k]) * 0.5f - ((lo[k] + hi[k]) * 0.5f - pl[k]);
+        }
+        if (!same || v3len(vm::Vec3{c[0], c[1], c[2]}) > 40) {
+            // appena saliti si disegna ancora l'arma in mano (il Garand, tests\mgx11): si riprova per un po'
+            if (MG.mount_frames < 120 || MG.corr_ok) return;
+            logf("mohaa: mitragliatrice: modello in prima persona (%d vertici, x %.1f..%.1f) diverso da quello del mondo: "
+                 "lo lascio dov'e'", d.verts, lo[0], hi[0]);
+            MG.corr_bad = true;
+            return;
+        }
+        MG.corr = vm::Vec3{c[0], c[1], c[2]};
+        for (int k = 0; k < 3; k++) (&MG.x0.x)[k] = (lo[k] + hi[k]) * 0.5f - (MG.wbox_lo[k] + MG.wbox_hi[k]) * 0.5f;
+        static int n_clog = 0;
+        if (!MG.corr_ok || (getenv("PCVR_MG_LOG") && ++n_clog % 60 == 0))
+            logf("mohaa: mitragliatrice: il gioco disegna l'arma spostata di %.1f %.1f %.1f unita' (modello in prima persona, "
+             "%d vertici): la rimetto sul perno", -c[0], -c[1], -c[2], d.verts);
+        MG.corr_ok = true;
+    }
+    if (!MG.corr_ok) return;
+    vm::Mat4 W = vm::translation(MG.corr) * vm::Mat4::from(&w._11);
+    if (MG.veh) {
+        // traslazione nel mondo: W' = W * V * inv(vista) * T(dw) * vista * inv(V)
+        d.dev->GetTransform(D3DTS_VIEW, &v);
+        vm::Mat4 V = vm::Mat4::from(&v._11);
+        W = vm::Mat4::from(&w._11) * (V * rigid_inverse(g_view) * vm::translation(MG.corr_w) * g_view * rigid_inverse(V));
+    }
+    // il gioco gira l'arma 20 volte al secondo e con il ritardo della vista: girando a 40 gradi/s restava indietro di
+    // 5-8 gradi e le maniglie si staccavano dalle mani (tests\mgy7). Si disegna dove la vogliono le mani: rotazione
+    // attorno al perno dagli angoli dell'arma del gioco alla mira (che e' gia' dentro i limiti); il gioco ci arriva
+    // ~70 ms dopo
+    // (.30 della jeep: niente rotazione verso la mira; il modello resta lungo la vista del gioco, dove vanno i colpi)
+    if (MG.have_tgt && MG.mount_frames > 0 && !MG.veh) {
+        auto basis = [](float pitch, float yaw, vm::Vec3 ax[3]) {
+            float sp = sinf(pitch * RAD), cp = cosf(pitch * RAD), sy = sinf(yaw * RAD), cy = cosf(yaw * RAD);
+            ax[0] = vm::Vec3{cp * cy, cp * sy, -sp};
+            ax[1] = vm::Vec3{sy, -cy, 0};
+            ax[2] = vm::Vec3{sp * cy, sp * sy, cp};
+        };
+        vm::Vec3 a[3], b[3];
+        basis(MG.pitch, MG.yaw, a);
+        basis(MG.tgt_pitch, MG.tgt_yaw, b);
+        vm::Mat4 R = vm::Mat4::identity();
+        for (int i = 0; i < 3; i++)
+            for (int j = 0; j < 3; j++)
+                R.m[i][j] = (&a[0].x)[i] * (&b[0].x)[j] + (&a[1].x)[i] * (&b[1].x)[j] + (&a[2].x)[i] * (&b[2].x)[j];
+        vm::Vec3 pr{MG.piv.x * R.m[0][0] + MG.piv.y * R.m[1][0] + MG.piv.z * R.m[2][0],
+                    MG.piv.x * R.m[0][1] + MG.piv.y * R.m[1][1] + MG.piv.z * R.m[2][1],
+                    MG.piv.x * R.m[0][2] + MG.piv.y * R.m[1][2] + MG.piv.z * R.m[2][2]};
+        R.m[3][0] = MG.piv.x - pr.x; R.m[3][1] = MG.piv.y - pr.y; R.m[3][2] = MG.piv.z - pr.z;
+        d.dev->GetTransform(D3DTS_VIEW, &v);
+        vm::Mat4 V = vm::Mat4::from(&v._11);
+        W = W * (V * rigid_inverse(g_view) * R * g_view * rigid_inverse(V));
+    }
+    d.dev->SetTransform(D3DTS_WORLD, (const D3DMATRIX*)W.m);
+    memcpy(&last_set, W.m, sizeof(last_set));
+    last_frame = g_frame_no;
+    // (prova) maniglie come sono disegnate davvero, rispetto alle mani
+    static int n_dl = 0;
+    if (getenv("PCVR_MG_LOG") && d.verts >= 100 && n_dl++ % 10 == 0) {
+        d.dev->GetTransform(D3DTS_VIEW, &v);
+        vm::Mat4 M = W * vm::Mat4::from(&v._11) * rigid_inverse(g_view);
+        auto xf = [&](const vm::Vec3& p) {
+            return vm::Vec3{p.x * M.m[0][0] + p.y * M.m[1][0] + p.z * M.m[2][0] + M.m[3][0],
+                            p.x * M.m[0][1] + p.y * M.m[1][1] + p.z * M.m[2][1] + M.m[3][1],
+                            p.x * M.m[0][2] + p.y * M.m[1][2] + p.z * M.m[2][2] + M.m[3][2]};
+        };
+        float upm = cfg().vr_units_per_meter;
+        const float* z = C.mg_zone;
+        float dd[2];
+        for (int i = 0; i < 2; i++) {
+            float sgn = i == 0 ? -1.0f : 1.0f;   // asse y del modello = sinistra
+            vm::Vec3 hl{MG.x0.x - z[0] * upm, MG.x0.y - sgn * z[1] * upm, MG.x0.z + z[2] * upm};
+            vm::Vec3 hb = world_to_body(xf(hl));
+            dd[i] = v3len(v3sub(hb, vm::Vec3{g_hand[i].p[0], g_hand[i].p[1], g_hand[i].p[2]})) * 100;
+        }
+        logf("mohaa: (mg) maniglie come disegnate dalle mani: sinistra %.1f cm, destra %.1f cm", dd[0], dd[1]);
+    }
+}
+
+// .30 della jeep: i traccianti sono disegni del mondo (segmenti di 300-600 unita' che volano avanti di 70-140 unita' a
+// fotogramma, vt15 draw 398) che partono dall'arma vera del gioco, sotto la telecamera; l'arma la disegniamo spostata
+// davanti all'utente (maniglie nelle mani): "i colpi partono da dietro di me". Un segmento (pochi vertici, allineato con
+// la canna, mentre si spara) si sposta di quanto e' spostata la bocca rispetto alla telecamera (di lato e in alto:
+// media imparata dai segmenti che partono vicino, ~2 e -5 unita'). Al primo fotogramma la coda di un tracciante e' in
+// un punto qualsiasi fra 35 unita' dietro la telecamera e 100 avanti (tests\vt17): spostata, restava fra la canna e
+// la faccia ("ogni tanto qualche tracciante parte ancora da dietro", prova dell'utente 12/12). Quello che starebbe
+// dietro la bocca disegnata si schiaccia sulla bocca (scala lungo la canna, la testa del segmento resta dov'e'); un
+// segmento tutto dietro la bocca non si vede.
+ULONGLONG g_fire_ms = 0;   // ultima volta con un grilletto premuto
+void mg_fix_tracer(const DrawInfo& d) {
+    if (!mg_mounted() || !MG.veh || !d.dev || !g_have_view || !pcvr::gl_last_positions) return;
+    if (d.verts < 4 || d.verts > 96 || g_frame_no - MG.muzzle_frame > 2 || GetTickCount64() - g_fire_ms > 3000) return;
+    const float (*xyz)[3] = nullptr;
+    int n = pcvr::gl_last_positions(&xyz);
+    if (n < 4 || n > 96 || !xyz) return;
+    D3DMATRIX w, v;
+    d.dev->GetTransform(D3DTS_WORLD, &w);
+    d.dev->GetTransform(D3DTS_VIEW, &v);
+    vm::Mat4 Vd = vm::Mat4::from(&v._11);
+    vm::Mat4 M = vm::Mat4::from(&w._11) * Vd * rigid_inverse(g_view);
+    vm::Vec3 c = cam_pos(g_view);
+    vm::Vec3 F = MG.f, R = MG.r, U = MG.u;
+    vm::Vec3 near_p{}, far_p{};
+    float dn = 1e9f, df = -1;
+    static std::vector<vm::Vec3> P;
+    P.resize(n);
+    for (int i = 0; i < n; i++) {
+        const float* q = xyz[i];
+        if (!std::isfinite(q[0]) || !std::isfinite(q[1]) || !std::isfinite(q[2])) return;
+        vm::Vec3 pw{q[0] * M.m[0][0] + q[1] * M.m[1][0] + q[2] * M.m[2][0] + M.m[3][0],
+                    q[0] * M.m[0][1] + q[1] * M.m[1][1] + q[2] * M.m[2][1] + M.m[3][1],
+                    q[0] * M.m[0][2] + q[1] * M.m[1][2] + q[2] * M.m[2][2] + M.m[3][2]};
+        P[i] = pw;
+        float dd = v3len(v3sub(pw, c));
+        if (dd < dn) { dn = dd; near_p = pw; }
+        if (dd > df) { df = dd; far_p = pw; }
+    }
+    float ext = v3len(v3sub(far_p, near_p));
+    if (ext < 150) return;
+    // allineato con la canna: tutti i vertici vicini alla retta dal piu' vicino lungo la direzione dell'arma
+    if (dot(v3sub(far_p, near_p), F) < 0.9f * ext) return;
+    for (int i = 0; i < n; i++) {
+        vm::Vec3 r = v3sub(P[i], near_p);
+        vm::Vec3 perp = v3sub(r, v3scale(F, dot(r, F)));
+        if (v3len(perp) > 20 + 0.05f * dot(r, F)) return;
+    }
+    // di lato e in alto: da dove partono (vicino alla telecamera), media
+    static float sr = 0, su = 0;
+    static int ns = 0;
+    vm::Vec3 sd = v3sub(near_p, c);
+    if (dn < 150 && fabsf(dot(sd, R)) < 30 && fabsf(dot(sd, U)) < 30) {
+        if (ns < 50) ns++;
+        sr += (dot(sd, R) - sr) / ns; su += (dot(sd, U) - su) / ns;
+        if (ns == 1) logf("mohaa: mitragliatrice del mezzo: i traccianti partono %.1f a destra e %.1f in alto rispetto alla "
+                          "telecamera: li sposto sulla bocca disegnata", sr, su);
+    }
+    vm::Vec3 S = v3add(c, v3add(v3scale(R, sr), v3scale(U, su)));
+    vm::Vec3 T = v3sub(MG.muzzle_w, S);
+    // lungo la canna dalla bocca disegnata, dopo lo spostamento
+    vm::Vec3 m = MG.muzzle_w;
+    float tmin = 1e9f, tmax = -1e9f;
+    for (int i = 0; i < n; i++) {
+        float t = dot(v3sub(v3add(P[i], T), m), F);
+        tmin = (std::min)(tmin, t); tmax = (std::max)(tmax, t);
+    }
+    // trasformazione nel mondo del gioco (vettori riga): p -> p + T, poi lungo F t -> (t - tmin) * s con s = tmax/(tmax-tmin)
+    vm::Mat4 X = vm::Mat4::identity();
+    const char* what = "spostato";
+    if (tmax <= 2) {
+        for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) X.m[i][j] = 0;
+        X.m[3][0] = m.x; X.m[3][1] = m.y; X.m[3][2] = m.z;
+        what = "tutto dietro la bocca: nascosto";
+    } else {
+        float s = 1, k = 0;
+        if (tmin < 0) { s = tmax / (tmax - tmin); k = -(s - 1) * dot(m, F) - s * tmin; what = "spostato e accorciato"; }
+        const float f[3] = {F.x, F.y, F.z}, t3[3] = {T.x, T.y, T.z};
+        for (int i = 0; i < 3; i++)
+            for (int j = 0; j < 3; j++) X.m[i][j] = (i == j ? 1.0f : 0.0f) + (s - 1) * f[i] * f[j];
+        for (int j = 0; j < 3; j++) {
+            float tl = 0;
+            for (int i = 0; i < 3; i++) tl += t3[i] * X.m[i][j];
+            X.m[3][j] = tl + k * f[j];
+        }
+    }
+    vm::Mat4 Wn = vm::Mat4::from(&w._11) * (Vd * rigid_inverse(g_view) * X * g_view * rigid_inverse(Vd));
+    d.dev->SetTransform(D3DTS_WORLD, (const D3DMATRIX*)Wn.m);
+    static int nl = 0;
+    if (getenv("PCVR_VT_LOG") && nl++ % 10 == 0)
+        logf("mohaa: (vt) tracciante %d vertici, lungo %.0f, coda a %.0f avanti alla telecamera: %s (dalla bocca %.0f..%.0f)",
+             n, ext, dot(sd, F), what, tmin, tmax);
+}
+
+bool mg_near_any() { return C.mg_hands && (MG.nearby || MG.mounted || MG.phase); }
+// .30 della jeep girata con la levetta sinistra (opzione): la levetta non muove il soldato
+bool mg_veh_stick() { return C.mg_jeep_stick && mg_mounted() && MG.veh; }
+
+vm::Vec3 world_to_body(const vm::Vec3& w) {   // mondo del gioco (unita') -> spazio del corpo (metri)
+    float upm = cfg().vr_units_per_meter;
+    float y = A.body_yaw * RAD;
+    vm::Vec3 fb{cosf(y), sinf(y), 0}, rb{sinf(y), -cosf(y), 0};
+    vm::Vec3 d = v3sub(w, cam_pos(g_view));
+    vm::Mat4 bf = body_full(g_view);
+    return vm::Vec3{(dot(d, rb) + bf.m[3][0]) / upm, (d.z + bf.m[3][1]) / upm, (dot(d, fb) + bf.m[3][2]) / upm};
+}
+vm::Vec3 world_dir_to_body(const vm::Vec3& v) {
+    float y = A.body_yaw * RAD;
+    vm::Vec3 fb{cosf(y), sinf(y), 0}, rb{sinf(y), -cosf(y), 0};
+    return vm::Vec3{dot(v, rb), v.z, dot(v, fb)};
+}
+
+void mg_find() {
+    MG.obj = nullptr;
+    MG.mounted = false;
+    MG.veh = false;
+    HMODULE gm = GetModuleHandleA("gamex86.dll");
+    if (!gm || !g_have_view) return;
+    uintptr_t vt = (uintptr_t)gm + 0x1A93C8;
+    uintptr_t vvt = (uintptr_t)gm + 0x1A27E8;   // VehicleTurretGun
+    const BYTE* gl = (const BYTE*)gm + 0x215718;
+    vm::Vec3 c = cam_pos(g_view);
+    __try {
+        const BYTE* ge = *(const BYTE* const*)(gl + 0x90);
+        int sz = *(const int*)(gl + 0x94), n = *(const int*)(gl + 0x98);
+        if (!ge || sz != 0x364 || n <= 1 || n > 4096) return;
+        MG.player = *(const BYTE* const*)(ge + 0x308);
+        const BYTE* best = nullptr;
+        float bd = 1e9f;
+        for (int i = 1; i < n; i++) {
+            const BYTE* e = *(const BYTE* const*)(ge + (size_t)i * sz + 0x308);
+            if (!e) continue;
+            uintptr_t evt = *(const uintptr_t*)e;
+            const BYTE* owner = (evt == vt || evt == vvt) ? *(const BYTE* const*)(e + 0x3F0) : nullptr;   // proprietario (Weapon)
+            // mitragliatrice di un mezzo (VehicleTurretGun, sottoclasse con gli stessi campi): solo quella su cui il
+            // gioco ci ha messo (jeep di m1l3a, prova vt1: +0x68C direzione nel mondo, ferma con la jeep che curva)
+            if (evt == vvt) {
+                if (MG.player && owner == MG.player) { best = e; MG.mounted = true; MG.veh = true; break; }
+                continue;
+            }
+            if (getenv("PCVR_MG_LOG") && (evt == vt || evt == vvt)) {
+                static int nl = 0;
+                if (nl < 60 && g_frame_no % 300 == 0) {
+                    nl++;
+                    if (i < 300 && nl % 8 == 1) {
+                        vm::Mat4 mm; vf_read(mm); vm::Vec3 a = cam_pos(mm), pv = cam_pos(g_prev_view);
+                        logf("mohaa: (mg) telecamera usata %.0f %.0f %.0f (dalla memoria %d, draw del mondo con la memoria %d, con la piu' frequente %d); memoria ora %.0f %.0f %.0f; fotogramma prima %.0f %.0f %.0f; ultima telecamera %.0f %.0f %.0f",
+                             c.x, c.y, c.z, g_view_vf, g_vf_n, g_mode_n, a.x, a.y, a.z, pv.x, pv.y, pv.z, g_last_cam.x, g_last_cam.y, g_last_cam.z);
+                    }
+                    const float* o = (const float*)(e + 0x14);
+                    logf("mohaa: (mg) arma %d %s a %.0f %.0f %.0f, %.0f unita' dalla telecamera, proprietario %p", i,
+                         evt == vt ? "TurretGun" : "VehicleTurretGun", o[0], o[1], o[2],
+                         sqrtf((o[0]-c.x)*(o[0]-c.x) + (o[1]-c.y)*(o[1]-c.y) + (o[2]-c.z)*(o[2]-c.z)), owner);
+                }
+            }
+            if (evt != vt) continue;
+            if (owner && getenv("PCVR_MG_LOG")) {
+                static const BYTE* said = nullptr;
+                if (said != owner) {
+                    said = owner;
+                    const BYTE* p6 = *(const BYTE* const*)(e + 0x6E8);
+                    const BYTE* p7 = *(const BYTE* const*)(e + 0x70C);
+                    logf("mohaa: (mg) TurretGun %p usata da %p: +70C %p (tabella %p, entnum %d), +6E8 %p (tabella %p, entnum %d); giocatore %p (tabella %p)",
+                         e, owner, p7, p7 ? (void*)*(const uintptr_t*)p7 : nullptr, p7 ? *(const int*)(p7 + 0x44) : -1, p6,
+                         p6 ? (void*)*(const uintptr_t*)p6 : nullptr, p6 ? *(const int*)(p6 + 0x44) : -1, MG.player,
+                         MG.player ? (void*)*(const uintptr_t*)MG.player : nullptr);
+                    for (int j = 0; j < 0x71c; j += 4)
+                        if (*(const BYTE* const*)(e + j) == MG.player) logf("mohaa: (mg)   giocatore a +%X", j);
+                    {
+                        // il proprietario e' fra le entita'? dove e' rispetto all'arma?
+                        int on = -1;
+                        for (int m = 1; m < n; m++)
+                            if (*(const BYTE* const*)(ge + (size_t)m * sz + 0x308) == owner) { on = m; break; }
+                        const float* oo = (const float*)(owner + 0x14); const float* eo = (const float*)(e + 0x14);
+                        char b[400]; int k = 0;
+                        for (int j = 0x40; j < 0x100; j += 4) k += sprintf(b + k, " %X=%g", j, *(const float*)(owner + j));
+                        logf("mohaa: (mg)   proprietario: entita' %d (gentity %d), tabella %p, a %.0f unita' dall'arma;%s", on,
+                             *(const int*)(owner + 0x44), (void*)*(const uintptr_t*)owner,
+                             sqrtf((oo[0]-eo[0])*(oo[0]-eo[0]) + (oo[1]-eo[1])*(oo[1]-eo[1]) + (oo[2]-eo[2])*(oo[2]-eo[2])), b);
+                    }
+                }
+            }
+            if (owner && owner == MG.player) { best = e; MG.mounted = true; break; }
+            if (owner) continue;   // la usa un altro (un nemico)
+            const float* o = (const float*)(e + 0x14);
+            float dx = o[0] - c.x, dy = o[1] - c.y, dz = o[2] - c.z;
+            float d = sqrtf(dx * dx + dy * dy + dz * dz);
+            if (d < bd) { bd = d; best = e; }
+        }
+        if (!best || (!MG.mounted && bd > 2.5f * cfg().vr_units_per_meter)) return;
+        const float* o = (const float*)(best + 0x14);
+        const float* an = (const float*)(best + 0x20);
+        MG.piv = vm::Vec3{o[0], o[1], o[2]};
+        MG.pitch = wrap180(an[0]); MG.yaw = wrap180(an[1]);   // (il beccheggio arriva anche come 345)
+        MG.p_up = *(const float*)(best + 0x6AC); MG.p_dn = *(const float*)(best + 0x6B0);
+        MG.yaw_c = *(const float*)(best + 0x6B4); MG.yaw_max = *(const float*)(best + 0x6B8);
+        MG.obj = best;
+        if (MG.veh) {
+            // .30 della jeep: l'origine dell'arma e' 1,46 m sotto la telecamera (perno quasi sotto le mani: pochi cm
+            // = decine di gradi, "diventa incontrollabile") e arriva dal gioco a scatti (20 volte al secondo, 3-12
+            // unita': la jeep "tremava tutta", tests\vt4). Perno virtuale fermo davanti al corpo, dalla telecamera
+            // (fluida). Il perno e' la telecamera stessa: il gioco disegna la .30 con l'origine li' e la gira attorno
+            // a lei. Prima il perno era 80 cm davanti e il modello veniva spostato fin li': fiammata e traccianti (del
+            // gioco, dall'arma vera) partivano "da dietro di me" (prova dell'utente 12/12, tests\vt11). Ora si sposta
+            // il corpo (MG.piv_anchor, mg_update): la testa sta dietro la telecamera, le maniglie davanti alle mani.
+            // (vt12: cosi' si vedeva il proprio personaggio di spalle attaccato all'arma: scartato. Si resta col perno
+            // virtuale 80 cm oltre le maniglie e il modello spostato nel MONDO, con tutti i draw dell'arma)
+            MG.ring_piv = MG.ring;
+            float upm = cfg().vr_units_per_meter, y = (A.body_yaw - MG.ring) * RAD;
+            float fz = (0.40f + C.mg_zone[0]) * upm, uz = (-0.30f - C.mg_zone[2]) * upm;
+            // centro dell'anello: la testa (in orizzontale) nello spazio del corpo, cioe' della jeep
+            MG.hc_px = MG.hc_x; MG.hc_pz = MG.hc_z;
+            float by = A.body_yaw * RAD;
+            float hx = (MG.hc_x * sinf(by) + MG.hc_z * cosf(by)) * upm, hy = (-MG.hc_x * cosf(by) + MG.hc_z * sinf(by)) * upm;
+            MG.piv = vm::Vec3{c.x + cosf(y) * fz + hx, c.y + sinf(y) * fz + hy, c.z + uz};
+            // direzione dell'arma = vista del gioco (fluida, e' da li' che partono i colpi): gli angoli +0x20 arrivano a
+            // scatti e con l'inclinazione della jeep, e il laser lungo di loro "andava per i fatti suoi"
+            ViewAxes va = axes_of(g_view);
+            MG.yaw = wrap180(va.yaw); MG.pitch = va.pitch;
+            // il mezzo (vt8: +0x7AC -> la jeep, entita' 64; i suoi angoli seguono le curve)
+            MG.have_veh_yaw = false;
+            const BYTE* vh = *(const BYTE* const*)(best + 0x7AC);
+            for (int m = 1; vh && m < n; m++)
+                if (*(const BYTE* const*)(ge + (size_t)m * sz + 0x308) == vh) {
+                    MG.veh_yaw = ((const float*)(vh + 0x20))[1];
+                    { const float* o = (const float*)(vh + 0x14); MG.veh_org = vm::Vec3{o[0], o[1], o[2]}; }
+                    { const float* an = (const float*)(vh + 0x20); MG.veh_ang[0] = an[0]; MG.veh_ang[1] = an[1]; MG.veh_ang[2] = an[2]; }
+                    MG.have_veh_yaw = std::isfinite(MG.veh_yaw);
+                    break;
+                }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { MG.obj = nullptr; MG.mounted = false; }
+    float sp = sinf(MG.pitch * RAD), cp = cosf(MG.pitch * RAD), sy = sinf(MG.yaw * RAD), cy = cosf(MG.yaw * RAD);
+    MG.f = vm::Vec3{cp * cy, cp * sy, -sp};
+    MG.r = vm::Vec3{sy, -cy, 0};
+    MG.u = vm::Vec3{sp * cy, sp * sy, cp};
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// Carro armato (m5l2a/m5l2b, King Tiger: global/vehicles_thinkers.scr::players_tank, "attachdriverslot 0 $player").
+// Il giocatore guida il mezzo (VehicleTank, il giocatore lo punta in +0x4A0); la torretta e' una VehicleTurretGun
+// senza proprietario (+0x3F0 nullo), col giocatore in +0x794 e il mezzo in +0x7AC (tests\tank2). Come la MG42 tiene la
+// direzione voluta in +0x68C (beccheggio, imbardata) e l'ultima vista in +0x698, ma RISPETTO AL MEZZO (torretta 79,3
+// con voluta -10,7 e scafo a 90), limiti -30..15 e +-180. La vista del gioco e' la telecamera della torretta, che gira
+// piano: la mod la inseguiva con cl.viewangles (beccheggio portato a 67 gradi, cannone tutto giu', mira sospesa e corpo
+// rigirato di continuo, tests\tank1). Ora (tank_hand = 1): voluta = dove punta il controller destro, scritta nella
+// torretta; cl.viewangles non si tocca; il corpo resta nello spazio dello scafo e gira con lui; la testa e' libera.
+struct TankS {
+    bool on = false;
+    BYTE* veh = nullptr;
+    BYTE* tur = nullptr;
+    float hull_yaw = 0;
+    float p_up = -30, p_dn = 15, y_max = 180;
+    bool fresh = false;          // appena saliti: corpo dritto come lo scafo al primo fotogramma con il corpo pronto
+    float vy = 0;                // imbardata dello scafo filtrata
+    float of = 0, ol = 0;        // telecamera - perno della torretta in orizzontale, negli assi della vista (avanti, sinistra)
+    int r_n = 0;
+    int fresh_n = 0;             // fotogrammi nel carro dall'ultimo "appena saliti"
+} TK;
+bool tank_on() { return TK.on; }
+// al prossimo fotogramma nel carro: corpo dritto come lo scafo e ricentro (come alla salita)
+void tank_reset() { if (TK.on) TK.fresh = true; }
+void tank_pos_log() {   // prova: perno della torretta e telecamera del gioco
+    float t[3] = {};
+    __try { memcpy(t, TK.tur + 0x14, sizeof t); } __except (EXCEPTION_EXECUTE_HANDLER) { return; }
+    vm::Vec3 c = cam_pos(g_view);
+    ViewAxes va = axes_of(g_view);
+    logf("mohaa: (prova) carro: perno della torretta %.1f %.1f %.1f, telecamera %.1f %.1f %.1f (vista %.1f %.1f), scafo %.1f",
+         t[0], t[1], t[2], c.x, c.y, c.z, va.yaw, va.pitch, TK.hull_yaw);
+}
+// spostamento della telecamera (mondo) rispetto al perno della torretta: gli occhi stanno al centro della torretta
+// qualunque sia la direzione della torretta e della testa
+bool tank_eye_off(float view_yaw, vm::Vec3& o) {
+    if (!TK.on || TK.r_n < 10 || TK.fresh) return false;
+    float a = view_yaw * RAD;
+    o = vm::Vec3{TK.of * cosf(a) - TK.ol * sinf(a), TK.of * sinf(a) + TK.ol * cosf(a), C.tank_eye_drop};
+    return true;
+}
+
+// prova (PCVR_TANK_FIRE_LOG): col grilletto destro premuto si fotografa la torretta; poi ogni 20 fotogrammi per 400
+// fotogrammi si scrivono i valori cambiati (cercando lo stato della ricarica del cannone)
+void tank_fire_probe() {
+    static const bool on = (getenv)("PCVR_TANK_FIRE_LOG") != nullptr && (getenv)("PCVR_TANK_FIRE_LOG")[0] == '1';
+    static BYTE snap[0x900];
+    static int left = -1;
+    static bool prev = false;
+    if (!on || !TK.on || !TK.tur) return;
+    bool tr = g_hand_ok[1] && g_hand[1].trigger > 0.5f;
+    __try {
+        if (tr && !prev && left < 0) { memcpy(snap, TK.tur, sizeof snap); left = 400; logf("mohaa: (sparo) foto della torretta"); }
+        prev = tr;
+        if (left >= 0) {
+            if (left % 20 == 0) {
+                char b[1800]; int k = 0;
+                for (int o = 0; o < (int)sizeof snap && k < 1700; o += 4) {
+                    int a = *(const int*)(snap + o), c = *(const int*)(TK.tur + o);
+                    if (a == c) continue;
+                    float fa = *(const float*)(snap + o), fc = *(const float*)(TK.tur + o);
+                    if (o >= 0x14 && o < 0x2C) continue;   // origine e angoli
+                    if (fabsf(fc) < 1e6f && fabsf(fc) > 1e-4f) k += sprintf(b + k, " +%X:%.3f>%.3f", o, fa, fc);
+                    else k += sprintf(b + k, " +%X:%d>%d", o, a, c);
+                }
+                logf("mohaa: (sparo) %d:%s", 400 - left, b);
+            }
+            left--;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { left = -1; }
+}
+
+void tank_fire_watch() {   // prova (PCVR_TANK_FIRE_LOG=2): valori della ricarica ogni 10 fotogrammi
+    static const char* v = (getenv)("PCVR_TANK_FIRE_LOG");
+    static int n = 0;
+    if (!v || v[0] != '2' || !TK.on || !TK.tur || n++ % 10) return;
+    __try {
+        if (n == 1) {
+            char b[1500]; int k = 0;
+            for (int o = 0; o < 0x900 && k < 1400; o += 4) {
+                float f = *(const float*)(TK.tur + o);
+                if (f > 4.5f && f < 5.5f) k += sprintf(b + k, " +%X=%.3f", o, f);
+            }
+            logf("mohaa: (ricarica) valori fra 4,5 e 5,5 nella torretta:%s", b);
+        }
+        const BYTE* e = TK.tur;
+        logf("mohaa: (ricarica) grilletto %.1f stato +41C %d, colpi +630 %d, sparo +428 %.2f, +4C0 %.2f, ora +7CC %.2f, +6D4 %d, +2AC %.3f",
+             g_hand[1].trigger, *(const int*)(e + 0x41C), *(const int*)(e + 0x630), *(const float*)(e + 0x428), *(const float*)(e + 0x4C0),
+             *(const float*)(e + 0x7CC), *(const int*)(e + 0x6D4), *(const float*)(e + 0x2AC));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+// cannone di nuovo pronto: vibrazione del controller destro (richiesta dell'utente 15/12/2026). Nella torretta
+// (VehicleTurretGun, tests\cannone1..3): +428 ora dell'ultimo colpo, +7CC ora del gioco (ultimo pensiero), +4CC ritardo
+// fra due colpi (5,0: col grilletto tenuto i colpi partono a 141,50 146,55 151,60)
+void tank_ready_buzz() {
+    static BYTE* tur = nullptr;
+    static float last = 0;
+    static bool waiting = false;
+    if (!TK.on || !TK.tur) { tur = nullptr; waiting = false; return; }
+    float lf, now, d;
+    __try {
+        lf = *(const float*)(TK.tur + 0x428);
+        now = *(const float*)(TK.tur + 0x7CC);
+        d = *(const float*)(TK.tur + 0x4CC);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return; }
+    if (!(d > 0.2f && d < 30)) d = 5.0f;
+    if (tur != TK.tur) { tur = TK.tur; last = lf; waiting = false; return; }   // appena saliti: niente
+    if (lf != last) {
+        last = lf;
+        waiting = std::isfinite(lf) && fabsf(now - lf) < 2;
+        if (waiting && getenv("PCVR_TANK_LOG")) logf("mohaa: (carro) colpo a %.2f, pronto a %.2f", lf, lf + d);
+    }
+    if (waiting && now >= lf + d - 0.001f) {
+        waiting = false;
+        if (C.tank_ready_buzz > 0) st::haptic(1, C.tank_ready_buzz, 0.15f);
+        if (getenv("PCVR_TANK_LOG")) logf("mohaa: (carro) cannone pronto a %.2f: vibrazione", now);
+    }
+}
+
+// direzioni nei primi 5 s dopo il ricentro nel carro (segnalazione dell'utente: "mi mette rivolto dalla parte sbagliata";
+// nel log tutto risultava allineato): testa e mano destra rispetto al corpo, corpo, torretta, scafo, vista del gioco
+void tank_dir_log(bool start) {
+    static int n = -1;
+    if (start) n = 0;
+    if (n < 0 || n > 450) return;
+    if (n++ % 90) return;
+    float hq[4], hp[3], head = -999, hand = -999, tur = -999;
+    if (st::head_pose(hq, hp)) { vm::Vec3 d = vm::qrot(vm::Quat{hq[0], hq[1], hq[2], hq[3]}, {0, 0, 1}); head = atan2f(d.x, d.z) * DEG; }
+    if (g_hand_ok[1]) { const float* q = g_hand[1].q; vm::Vec3 d = vm::qrot(vm::Quat{q[0], q[1], q[2], q[3]}, {0, 0, 1}); hand = atan2f(d.x, d.z) * DEG; }
+    if (TK.tur) __try { tur = *(const float*)(TK.tur + 0x24); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    logf("mohaa: carro armato, direzioni: testa %.0f e mano destra %.0f gradi dal corpo (+ = destra), corpo %.1f, torretta %.1f, scafo %.1f, vista del gioco %.1f",
+         head, hand, A.body_yaw, wrap180(tur), TK.hull_yaw, g_have_view ? axes_of(g_view).yaw : -999.0f);
+}
+
+void tank_find() {
+    tank_fire_probe();
+    tank_fire_watch();
+    tank_ready_buzz();
+    bool was = TK.on;
+    TK.on = false;
+    HMODULE gm = GetModuleHandleA("gamex86.dll");
+    if (C.tank_hand && gm) {
+        uintptr_t vvt = (uintptr_t)gm + 0x1A27E8;   // VehicleTurretGun
+        const BYTE* gl = (const BYTE*)gm + 0x215718;
+        __try {
+            const BYTE* ge = *(const BYTE* const*)(gl + 0x90);
+            int sz = *(const int*)(gl + 0x94), n = *(const int*)(gl + 0x98);
+            const BYTE* pl = ge && sz == 0x364 && n > 1 && n <= 4096 ? *(const BYTE* const*)(ge + 0x308) : nullptr;
+            // prima la torretta di prima (un controllo), poi tutte le entita'
+            auto is_ours = [&](const BYTE* e) {
+                return e && *(const uintptr_t*)e == vvt && *(const BYTE* const*)(e + 0x794) == pl &&
+                       !*(const BYTE* const*)(e + 0x3F0) && *(const BYTE* const*)(e + 0x7AC);
+            };
+            BYTE* found = nullptr;
+            if (pl && TK.tur) {
+                for (int i = 1; i < n; i++)
+                    if (*(BYTE* const*)(ge + (size_t)i * sz + 0x308) == TK.tur) { if (is_ours(TK.tur)) found = TK.tur; break; }
+            }
+            for (int i = 1; pl && !found && i < n; i++) {
+                BYTE* e = *(BYTE* const*)(ge + (size_t)i * sz + 0x308);
+                if (is_ours(e)) found = e;
+            }
+            if (found) {
+                BYTE* veh = *(BYTE* const*)(found + 0x7AC);
+                float hy = ((const float*)(veh + 0x20))[1];
+                if (std::isfinite(hy)) {
+                    TK.tur = found; TK.veh = veh; TK.hull_yaw = wrap180(hy);
+                    TK.p_up = *(const float*)(found + 0x6AC); TK.p_dn = *(const float*)(found + 0x6B0);
+                    TK.y_max = *(const float*)(found + 0x6B8);
+                    if (!(TK.p_up < TK.p_dn) || !std::isfinite(TK.p_up)) { TK.p_up = -30; TK.p_dn = 15; }
+                    if (!std::isfinite(TK.y_max) || TK.y_max <= 0) TK.y_max = 180;
+                    TK.on = true;
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) { TK.on = false; TK.tur = nullptr; }
+    }
+    if (TK.on != was) {
+        logf("mohaa: %s", TK.on ? "carro armato: torretta col controller destro, levetta sinistra guida, corpo nello scafo"
+                                : "fuori dal carro armato");
+        if (TK.on) logf("mohaa: carro armato: scafo %.1f gradi, cannone %.0f..%.0f, torretta +-%.0f", TK.hull_yaw, TK.p_up, TK.p_dn, TK.y_max);
+        TK.fresh = TK.on;
+        TK.of = TK.ol = 0; TK.r_n = 0;
+    }
+    // stesso carro ma entita' nuova (ripartenza dopo la morte o salvataggio ricaricato senza scendere): di nuovo dritti
+    // come la torretta e ricentro, anche se il corpo non si e' reinizializzato
+    {
+        static const void* last_tur = nullptr;
+        if (TK.on && was && last_tur && (const void*)TK.tur != last_tur && !TK.fresh) {
+            logf("mohaa: carro armato: torretta nuova (carro ricreato dal gioco: ripartenza o caricamento), corpo di nuovo dritto");
+            TK.fresh = true;
+            TK.fresh_n = 0;
+        }
+        last_tur = TK.on ? (const void*)TK.tur : nullptr;
+    }
+    // telecamera - perno della torretta, in orizzontale, negli assi della vista (avanti, sinistra): a ogni fotogramma,
+    // smorzato. Non e' solo "79 unita' avanti": col carro in pendenza (salvataggio quick dell'utente, scafo inclinato
+    // 5 e 10 gradi) era 87 unita' a 10 gradi dalla vista (tests\tank13: la testa finiva a 27 unita' dal perno)
+    if (TK.on && g_have_view) {
+        __try {
+            const float* t = (const float*)(TK.tur + 0x14);
+            vm::Vec3 c = cam_pos(g_view);
+            float a = axes_of(g_view).yaw * RAD, dx = c.x - t[0], dy = c.y - t[1];
+            float f = dx * cosf(a) + dy * sinf(a), l = -dx * sinf(a) + dy * cosf(a);
+            if (dx * dx + dy * dy < 300 * 300) {
+                float k = TK.r_n < 10 ? 1.0f / (float)(TK.r_n + 1) : 0.05f;
+                TK.of += (f - TK.of) * k; TK.ol += (l - TK.ol) * k;
+                if (++TK.r_n == 30) logf("mohaa: carro armato: telecamera %.1f unita' avanti e %.1f a sinistra del perno della torretta (occhi sul perno)", TK.of, TK.ol);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    if (!TK.on) return;
+    // appena saliti (o caricato / ripartiti da saliti): corpo dritto come la vista del gioco (la torretta) e ricentro.
+    // Non come lo scafo: nel salvataggio dell'utente (15/12/2026, tests\morte_carro3) scafo -100 e torretta 95 lungo la
+    // strada; dritti come lo scafo si guardava dalla parte opposta e la torretta girava di 180 gradi dietro alla mano
+    // La direzione e' quella della torretta del gioco (angoli dell'entita', +0x24), non la vista: nella partita
+    // dell'utente delle 19:26 il primo fotogramma dopo il caricamento aveva ancora la vista a -100 (lo scafo) e la
+    // torretta del salvataggio era a 95. Si aspettano 10 fotogrammi nel carro prima di decidere.
+    if (TK.fresh && A.init && ++TK.fresh_n >= 10) {
+        TK.fresh = false;
+        TK.fresh_n = 0;
+        float vy = g_have_view ? axes_of(g_view).yaw : A.body_yaw;
+        float ty = vy;
+        __try { ty = *(const float*)(TK.tur + 0x24); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        if (std::isfinite(ty)) vy = ty;
+        logf("mohaa: carro armato: corpo dritto come la torretta (%.1f gradi, vista del gioco %.1f, scafo %.1f; era %.1f), ricentro", wrap180(vy),
+             g_have_view ? axes_of(g_view).yaw : -999.0f, TK.hull_yaw, A.body_yaw);
+        A.body_yaw = wrap180(vy);
+        TK.vy = TK.hull_yaw;
+        tank_dir_log(true);
+        st::recenter();
+        return;
+    }
+    if (TK.fresh) return;
+    tank_dir_log(false);
+    // lo scafo che sterza gira anche te (filtrato: l'imbardata del mezzo arriva a scatti, come sulla jeep)
+    float d = wrap180(TK.hull_yaw - TK.vy);
+    if (fabsf(d) > 45) { TK.vy = TK.hull_yaw; d = 0; }   // salto: non e' una curva
+    float step = 0.2f * d;
+    TK.vy = wrap180(TK.vy + step);
+    if (A.init) A.body_yaw = wrap180(A.body_yaw + step);
+    if (getenv("PCVR_TANK_LOG") && g_frame_no % 45 == 0)
+        logf("mohaa: (carro) scafo %.1f (filtrato %.1f), corpo %.1f, mira %.1f %.1f, vista %.1f %.1f, distanza della mira %.1f m", TK.hull_yaw, TK.vy,
+             A.body_yaw, A.tgt_yaw, A.tgt_pitch, g_have_view ? axes_of(g_view).yaw : -999.0f, g_have_view ? axes_of(g_view).pitch : -999.0f, aim_distance());
+}
+
+// direzione voluta della torretta (rispetto allo scafo) dalla mira del controller destro; ultima vista = quella che il
+// gioco ricevera' (cl.viewangles a 16 bit), cosi' la sua variazione e' zero (come mg_write_aim)
+void tank_write_aim() {
+    if (!TK.on || TK.fresh || !A.have_tgt || !eng::viewangles) return;   // appena saliti: la torretta resta com'e'
+    auto q = [](float a) { return (float)(short)((int)(a * 65536.0f / 360.0f) & 65535) * (360.0f / 65536.0f); };
+    // (richiesta dell'utente 15/12/2026) torretta e cannone con la mano destra, il visore non comanda niente
+    float rel = wrap180(A.tgt_yaw - TK.hull_yaw);
+    if (TK.y_max < 180) rel = (std::max)(-TK.y_max, (std::min)(TK.y_max, rel));
+    float p = (std::max)(TK.p_up, (std::min)(TK.p_dn, A.tgt_pitch));
+    __try {
+        BYTE* e = TK.tur;
+        *(float*)(e + 0x68C) = p;
+        *(float*)(e + 0x690) = rel;
+        *(float*)(e + 0x698) = q(eng::viewangles[0]);
+        *(float*)(e + 0x69C) = q(eng::viewangles[1]);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { TK.on = false; TK.tur = nullptr; }
+}
+
+void mg_write_limits(float up, float dn, float ymax) {
+    if (!MG.lim_obj) return;
+    __try {
+        BYTE* e = (BYTE*)MG.lim_obj;
+        *(float*)(e + 0x6AC) = up; *(float*)(e + 0x6B0) = dn; *(float*)(e + 0x6B8) = ymax;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { MG.lim_obj = nullptr; }
+}
+void mg_restore_limits() {
+    if (!MG.lim_obj) return;
+    mg_write_limits(MG.lim_up, MG.lim_dn, MG.lim_ymax);
+    logf("mohaa: mitragliatrice: limiti del gioco rimessi (%.0f..%.0f, +-%.0f)", MG.lim_up, MG.lim_dn, MG.lim_ymax);
+    MG.lim_obj = nullptr;
+}
+
+// mira scritta direttamente nella mitragliatrice. Il gioco (TurretGun, gamex86) tiene la direzione voluta in +0x68C
+// (beccheggio, imbardata) e l'ultima vista ricevuta in +0x698; a ogni comando fa voluta += vista nuova - ultima vista
+// e la limita. La mira passava quindi dalle VARIAZIONI della vista: ai limiti se ne perdeva una parte e la mod la
+// inseguiva col ritardo della vista: arma che partiva storta per un secondo e oscillava di 1-2 gradi (sessione
+// dell'utente 11/12, tests\mgy3; campi trovati in mgy6). Ora: voluta = mira delle mani, ultima vista = la vista che il
+// gioco ricevera' (cl.viewangles come nel comando: 16 bit), cosi' la variazione e' zero.
+bool mg_aim_direct() { return mg_mounted() && MG.have_tgt && MG.obj && eng::viewangles; }
+void mg_write_aim() {
+    if (!mg_aim_direct()) return;
+    auto q = [](float a) { return (float)(short)((int)(a * 65536.0f / 360.0f) & 65535) * (360.0f / 65536.0f); };
+    static const void* said = nullptr;
+    __try {
+        BYTE* e = (BYTE*)MG.obj;
+        // .30 della jeep: la direzione vera dell'arma (= vista del gioco, da cui partono i colpi) non e' quella
+        // scritta: il gioco ci somma l'inclinazione della jeep (nel log dell'utente fino a 11,7 gradi in verticale ai
+        // colpi). Si corregge in anello: quello che si scrive si sposta piano finche' la vista arriva dove vogliono le
+        // mani (guadagno 0,05 per fotogramma: la vista arriva con 5-8 fotogrammi di ritardo)
+        static float cp = 0, cy = 0;
+        if (MG.veh && g_have_view) {
+            ViewAxes va = axes_of(g_view);
+            float ep = MG.tgt_pitch - va.pitch, ey = wrap180(MG.tgt_yaw - va.yaw);
+            // solo con l'arma quasi ferma: girandola in fretta (anello col visore) il gioco la segue a scatti 20 volte
+            // al secondo, fino a 13 gradi indietro; la correzione accumulava quel ritardo e finito il giro l'arma andava
+            // 7 gradi oltre per mezzo secondo (tests\vt24): "a un certo punto era posizionata male"
+            // (una volta per fotogramma: questa funzione e' chiamata piu' volte, e alla seconda la mira risultava ferma)
+            static float py = 0, pp = 0;
+            // In verticale invece si corregge anche girandosi: l'inclinazione della jeep cambia segno quando l'arma
+            // guarda indietro, e con la correzione ferma la vista andava 16 gradi sotto la mira (prova lunga vt31)
+            static int lastf = -1, still_y = 0, still_p = 0;
+            bool once = g_frame_no != lastf;
+            if (once) {
+                lastf = g_frame_no;
+                float ry = fabsf(wrap180(MG.tgt_yaw - py)), rp = fabsf(MG.tgt_pitch - pp);
+                py = MG.tgt_yaw; pp = MG.tgt_pitch;
+                still_y = ry < 0.3f && rp < 0.3f ? still_y + 1 : 0;
+                still_p = rp < 0.3f ? still_p + 1 : 0;
+            }
+            if (once && fabsf(ep) < 45 && fabsf(ey) < 45) {
+                if (still_p >= 5) cp = (std::max)(-30.0f, (std::min)(30.0f, cp + 0.05f * ep));
+                if (still_y >= 5) cy = (std::max)(-30.0f, (std::min)(30.0f, cy + 0.05f * ey));
+            }
+            static int n = 0;
+            const char* vl = getenv("PCVR_VT_LOG");
+            if (vl && (n++ % 45 == 0 || (vl[0] == '3' && n < 3000)))
+                logf("mohaa: (vt) mira %.1f %.1f, vista %.1f %.1f, correzione %.1f %.1f", MG.tgt_yaw, MG.tgt_pitch, va.yaw,
+                     va.pitch, cy, cp);
+        } else { cp = cy = 0; }
+        *(float*)(e + 0x68C) = MG.tgt_pitch + cp;
+        *(float*)(e + 0x690) = wrap180(MG.tgt_yaw + cy);
+        MG.wr_p = MG.tgt_pitch + cp; MG.wr_y = wrap180(MG.tgt_yaw + cy);
+        *(float*)(e + 0x698) = q(eng::viewangles[0]);
+        *(float*)(e + 0x69C) = q(eng::viewangles[1]);
+        if (said != MG.obj) { said = MG.obj; logf("mohaa: mitragliatrice: mira scritta direttamente nell'arma (%.1f %.1f)", MG.tgt_yaw, MG.tgt_pitch); }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+bool g_mg_use_down = false;
+void mg_use(bool down) {
+    eng::cmd(down ? "+use 350" : "-use 350");
+    K.cmds++;
+    g_mg_use_down = down;
+    if (getenv("PCVR_MG_LOG")) logf("mohaa: (mg) %s", down ? "+use" : "-use");
+}
+
+void mg_zones() {
+    float upm = cfg().vr_units_per_meter;
+    MG.in_zone[0] = MG.in_zone[1] = false;
+    if (MG.obj) {
+        // maniglie: dietro il perno lungo la canna, ai due lati, all'altezza voluta (si muovono con l'arma)
+        const float* z = C.mg_zone;
+        // cubi sul modello, anche con l'arma inclinata (l'utente: la si prende com'e' e la si porta in piano a mano)
+        vm::Vec3 F = MG.f, R = MG.r, U = MG.u;
+        for (int i = 0; i < 2; i++) {
+            float s = i == 0 ? -1.0f : 1.0f;
+            vm::Vec3 w{MG.piv.x + (-F.x * z[0] + R.x * s * z[1] + U.x * z[2]) * upm,
+                       MG.piv.y + (-F.y * z[0] + R.y * s * z[1] + U.y * z[2]) * upm,
+                       MG.piv.z + (-F.z * z[0] + R.z * s * z[1] + U.z * z[2]) * upm};
+            MG.zone[i] = world_to_body(w);
+            MG.zone_w[i] = w;
+            if (g_hand_ok[i]) {
+                vm::Vec3 d = v3sub(vm::Vec3{g_hand[i].p[0], g_hand[i].p[1], g_hand[i].p[2]}, MG.zone[i]);
+                MG.in_zone[i] = v3len(d) < (std::max)(0.10f, z[3]);   // la zona che accetta e' un po' piu' grande del cubo
+            }
+        }
+        MG.bx[0] = world_dir_to_body(R);
+        MG.bx[1] = world_dir_to_body(U);
+        MG.bx[2] = world_dir_to_body(F);
+    }
+}
+
+// imbardata (angolo th nello spazio del corpo, come nella mira) dalla linea fra le due mani: le maniglie stanno ai due
+// lati dell'arma, la linea e' l'asse destro r = (cos th, 0, -sin th)
+bool mg_line_th(float& th) {
+    vm::Vec3 d{g_hand[1].p[0] - g_hand[0].p[0], 0, g_hand[1].p[2] - g_hand[0].p[2]};
+    if (sqrtf(d.x * d.x + d.z * d.z) < 0.06f) return false;
+    th = wrap180(atan2f(-d.z, d.x) * DEG + MG.line_off);
+    return true;
+}
+void mg_cal_line(float th_now) {
+    float t;
+    MG.line_off = 0;
+    MG.have_line = mg_line_th(t);
+    if (MG.have_line) MG.line_off = wrap180(th_now - t);
+}
+
+void mg_update() {
+    MG.look = false;
+    // "usa" premuto dalla salita/discesa e mai lasciato: la discesa arriva 2 fotogrammi dopo +use e azzerava la fase 4
+    // prima del -use; "usa" restava premuto per sempre e nessuna porta si apriva piu' (prova dell'utente: porta rossa
+    // dopo la mitragliatrice, tests\mgu2). Si lascia appena non si e' in una fase che lo tiene.
+    if (g_mg_use_down && MG.phase != 2 && MG.phase != 4) mg_use(false);
+    bool was_mounted = MG.mounted;
+    if (!C.mg_hands || !g_have_view) { MG.nearby = false; MG.phase = 0; MG.mounted = false; return; }
+    mg_find();
+    float upm = cfg().vr_units_per_meter;
+    {
+        // arma su un veicolo (prima missione: il giocatore e' "salito" su una TurretGun del camion durante il viaggio,
+        // imbardata +-180): il perno si muove, non e' una mitragliatrice fissa. La si ignora: niente cubi, niente corpo
+        // agganciato al perno (con il camion in moto tutto tremava, tests\fur1)
+        // (durante il viaggio la vista la comanda il gioco: mira con la mano spenta, il corpo segue la sua imbardata;
+        // scrivendo cl.viewangles lo scarto vista-cl cambia con le curve del camion e la vista oscillava di 2 gradi)
+        static const BYTE* last_obj = nullptr;
+        static vm::Vec3 last_piv{};
+        static std::vector<const BYTE*> veh;
+        if (A.frames_2d > 30) veh.clear();   // caricamento: le entita' cambiano
+        bool known = MG.obj && !MG.veh && std::find(veh.begin(), veh.end(), MG.obj) != veh.end();
+        if (MG.obj && !MG.veh && !known && MG.obj == last_obj && v3len(v3sub(MG.piv, last_piv)) > 0.5f) {
+            logf("mohaa: mitragliatrice su un veicolo in movimento: ignorata (la vista la comanda il gioco)");
+            veh.push_back(MG.obj);
+            known = true;
+        }
+        last_obj = MG.obj; last_piv = MG.piv;
+        bool v = known && MG.mounted;
+        if (v != g_vehicle) logf("mohaa: %s", v ? "sul veicolo: mira con la mano sospesa" : "sceso dal veicolo: mira con la mano");
+        g_vehicle = v;
+        if (known) { MG.obj = nullptr; MG.mounted = false; }
+    }
+    if (g_mg_grace > 0) g_mg_grace--;
+    if (MG.lim_obj && (!MG.mounted || MG.obj != MG.lim_obj)) mg_restore_limits();
+    if (MG.mounted != was_mounted) {
+        g_mg_grace = 45;
+        logf("mohaa: mitragliatrice: %s (perno %.0f %.0f %.0f, imbardata %.1f, centro %.0f +-%.0f, beccheggio %.0f..%.0f)",
+             MG.mounted ? "saliti" : "scesi", MG.piv.x, MG.piv.y, MG.piv.z, MG.yaw, MG.yaw_c, MG.yaw_max, MG.p_up, MG.p_dn);
+        MG.grabbed = false; MG.cal_mask = -1; MG.have_tgt = false; MG.open_since = 0;
+        if (!MG.mounted) MG.have_grab = false;
+        MG.have_pre = false;
+        if (MG.mounted && !MG.have_grab && MG.pre_n) {
+            // salita senza le maniglie (impugnatura destra = "usa"): si resta dove si era lo stesso
+            for (int k = 0; k < 16 && k < MG.pre_n; k++) {
+                const MGState::Pre& e = MG.pre[(MG.pre_n - 1 - k) % 16];
+                if (e.obj != MG.obj || g_frame_no - e.frame > 40) break;
+                MG.grab_piv = e.piv; MG.grab_yaw = e.yaw; MG.grab_pitch = e.pitch; MG.have_pre = true;
+                if (g_frame_no - e.frame >= 10) break;
+            }
+            if (MG.have_pre)
+                logf("mohaa: mitragliatrice: salita con \"usa\": resto dove ero (arma a %.1f %.1f gradi, perno a %.2f %.2f %.2f m)",
+                     MG.grab_yaw, MG.grab_pitch, MG.grab_piv.x, MG.grab_piv.y, MG.grab_piv.z);
+        }
+        if (MG.phase == 3 && MG.mounted) MG.phase = 0;
+        if (MG.phase >= 4 && !MG.mounted) MG.phase = 0;
+        // .30 della jeep: ci mette il gioco (script del livello, anche quando riparte dopo la morte). Da morti i passi
+        // veri e la compensazione della discesa spostano il riferimento del visore (sessione dell'utente 12/12: 1,32 m
+        // e 6,18 m), e risaliti il corpo restava li': "quando il livello riparte non mi mette nella posizione
+        // corretta" (tests\copia_jeep_morte_20261212). Ricentro: tu davanti alle maniglie, guardando dove guarda l'arma
+        if (MG.mounted && MG.veh) g_veh_reset = true;
+    }
+    MG.nearby = MG.obj && !MG.mounted && A.active;
+    {
+        // discesa: il gioco rimette il soldato in un suo punto (finestra della prima missione: 0,4 m di lato rispetto a
+        // dove si era). Si resta dove si era: il riferimento del visore si sposta di quanto e' saltato il corpo (come
+        // i passi veri); poi, se la testa e' lontana dal soldato, i passi veri lo portano li'.
+        // (il salto puo' durare piu' fotogrammi: per 90 fotogrammi si riporta la testa nel punto del mondo in cui era
+        // all'ultimo fotogramma da saliti; passi veri fermi intanto)
+        static vm::Vec3 head0{};
+        static float tot = 0;
+        static bool have0 = false;
+        int& dism = g_mg_dism;
+        float hq[4], hp[3];
+        bool hok = g_have_view && st::head_pose(hq, hp);
+        if (MG.mounted) { if (hok) { head0 = body_to_world(hp, true); have0 = true; } dism = 0; tot = 0; }
+        // (non se la "discesa" e' la mitragliatrice riconosciuta come su un veicolo in movimento: camion di m1l1 caricando
+        // un salvataggio, il gioco non si e' mosso ma il riferimento veniva spostato di 2,76 m e si finiva fuori dal
+        // camion, prova dell'utente 12/12, tests\fur10)
+        else if (was_mounted && have0 && !g_vehicle) dism = 90;   // 30 lasciavano 2-3 cm: la vista si assesta dopo (tests\mgz5)
+        // camminando con la levetta lo spostamento e' tuo, non del gioco: compensarlo teneva la testa ferma mentre il
+        // personaggio andava avanti, e finita la compensazione i passi veri lo riportavano indietro fin dove era la
+        // testa (prova dell'utente: scendendo le scale dopo la mitragliatrice "andava in orizzontale" per qualche
+        // secondo; tests\mgd1: 3,84 m compensati, poi 1,7 m indietro). Il salto del gioco e' nei primi fotogrammi.
+        if (!MG.mounted && dism > 0 && dism <= 80 && g_hand_ok[0] &&
+            (fabsf(g_hand[0].stick_x) > 0.2f || fabsf(g_hand[0].stick_y) > 0.2f)) {
+            logf("mohaa: mitragliatrice: cammini: compensazione della discesa finita (%.2f m)", tot);
+            dism = 0; have0 = false;
+        }
+        if (!MG.mounted && dism > 0 && hok) {
+            vm::Vec3 h = body_to_world(hp, true);
+            vm::Vec3 d = world_dir_to_body(v3sub(h, head0));
+            float upm_ = cfg().vr_units_per_meter;
+            float dx = d.x / upm_, dz = d.z / upm_, ml = sqrtf(dx * dx + dz * dz);
+            if (ml > 0.002f && ml < 3.0f) { st::shift_reference(dx, dz); tot += ml; }
+            if (--dism == 0) {
+                have0 = false;
+                if (tot > 0.01f) logf("mohaa: mitragliatrice: scendendo il gioco mi ha spostato di %.2f m: resto dove ero", tot);
+            }
+        }
+    }
+    if (MG.obj && !MG.mounted && g_have_view) {
+        MGState::Pre& e = MG.pre[MG.pre_n % 16];
+        e.obj = MG.obj; e.frame = g_frame_no; e.piv = world_to_body(MG.piv); e.yaw = MG.yaw; e.pitch = MG.pitch;
+        MG.pre_n++;
+    }
+    if (!A.active) return;
+    bool sq[2] = {g_hand_ok[0] && g_hand[0].squeeze > 0.5f, g_hand_ok[1] && g_hand[1].squeeze > 0.5f};
+    if (MG.mounted) {
+        // da saliti il gioco porta la telecamera dietro l'arma e la fa girare attorno al perno con l'arma: il corpo si
+        // sposta (MG.off) perche' il perno resti fermo davanti a te, come una mitragliatrice vera (e il mondo con lui).
+        // Nei primi fotogrammi (il gioco porta l'arma in orizzontale) il perno si mette dove le maniglie restano nelle
+        // mani che le hanno prese
+        ++MG.mount_frames;
+        {
+            // .30 della jeep fissa nello spazio della jeep (l'utente: "la mitragliatrice non e' fissa nello spazio
+            // locale della jeep"): quando la jeep curva girano con lei il corpo e la direzione dell'arma. L'imbardata
+            // del mezzo arriva a scatti (20 volte al secondo): filtrata
+            static float vy = 0;
+            static bool have = false;
+            // salita o livello ricaricato da saliti (dopo la morte il gioco ti rimette sulla jeep con la vista dove
+            // guardava il morto, e il filtro qui sotto ripartiva dall'imbardata di prima: "al riavvio mi ha messo in un
+            // posto sbagliato nello spazio locale della jeep", tests\copia_jeep_morte2_20261212): corpo e arma dritti
+            // come la jeep, mani da riprendere, ricentro
+            if (g_veh_reset && MG.veh && MG.have_veh_yaw && A.init) {
+                g_veh_reset = false;
+                logf("mohaa: mitragliatrice del mezzo: corpo e arma dritti come la jeep (%.1f gradi; corpo era %.1f), ricentro",
+                     MG.veh_yaw, A.body_yaw);
+                A.body_yaw = wrap180(MG.veh_yaw);
+                MG.yaw = A.body_yaw; MG.pitch = 0;
+                MG.have_tgt = false; MG.grabbed = false; MG.have_grab = false; MG.have_pre = false;
+                MG.mount_frames = 1;
+                MG.ring = 0;
+                have = false;
+                st::recenter();
+            }
+            if (MG.veh && MG.have_veh_yaw) {
+                if (!have) { vy = MG.veh_yaw; have = true; }
+                float d = wrap180(MG.veh_yaw - vy);
+                if (fabsf(d) > 45) { vy = MG.veh_yaw; d = 0; }   // salto: non e' una curva
+                float step = 0.2f * d;
+                vy = wrap180(vy + step);
+                if (A.init) A.body_yaw = wrap180(A.body_yaw + step);
+                MG.tgt_yaw = wrap180(MG.tgt_yaw + step);
+                MG.want_yaw = wrap180(MG.want_yaw + step);
+                static int n = 0;
+                if (getenv("PCVR_VT_LOG") && n++ % 45 == 0)
+                    logf("mohaa: (vt) jeep %.1f (filtrata %.1f), corpo %.1f, arma voluta %.1f", MG.veh_yaw, vy, A.body_yaw, MG.tgt_yaw);
+            } else have = false;
+        }
+        if (MG.veh) {
+            // .30 della jeep su un anello attorno a te (l'utente: "che possa ruotare attorno all'up del player sempre
+            // comportandosi come se fosse su un perno, la rotazione e' controllata dal visore"): il perno gira attorno
+            // al tuo asse verticale (origine del corpo) seguendo l'imbardata del visore, e con lui la direzione
+            // dell'arma; le mani la girano attorno al perno come prima. Il mondo resta fermo
+            float hq[4], hp[3];
+            if (MG.mount_frames <= 1) MG.ring = 0;
+            if (st::head_pose(hq, hp)) {
+                // centro dell'anello sulla testa: spostandoti nella jeep (anche di un passo) l'arma gira attorno a dove
+                // sei ora, non attorno al punto di partenza (l'utente, 12/12)
+                if (MG.mount_frames <= 1) { MG.hc_x = hp[0]; MG.hc_z = hp[2]; }
+                // (provato a fermarlo sparando e a seguire solo oltre 8 cm: tolto su richiesta dell'utente, 12/12)
+                MG.hc_x += 0.3f * (hp[0] - MG.hc_x); MG.hc_z += 0.3f * (hp[2] - MG.hc_z);
+                vm::Vec3 hf = vm::qrot(vm::Quat{hq[0], hq[1], hq[2], hq[3]}, {0, 0, 1});
+                // opzione "levetta sinistra" (l'utente 12/12: "comandare la rotazione con lo stick sinistro invece che
+                // col visore"): il visore non muove l'anello; la levetta gira te e l'arma insieme nella jeep (come la
+                // rotazione continua: l'arma resta davanti, non serve girarsi davvero); a destra = verso destra
+                static LARGE_INTEGER tprev{};
+                LARGE_INTEGER tnow, tfr;
+                QueryPerformanceCounter(&tnow); QueryPerformanceFrequency(&tfr);
+                float rdt = tprev.QuadPart ? (float)(tnow.QuadPart - tprev.QuadPart) / tfr.QuadPart : 0.0f;
+                tprev = tnow;
+                if (rdt > 0.1f) rdt = 0.1f;
+                float sstep = 0;
+                if (C.mg_jeep_stick && g_hand_ok[0] && MG.mount_frames > 1) sstep = dz(g_hand[0].stick_x) * C.mg_jeep_speed * rdt;
+                if (C.mg_jeep_stick || hf.x * hf.x + hf.z * hf.z > 0.1f) {   // visore: non guardando dritto in alto o in basso
+                    float a = hf.x * hf.x + hf.z * hf.z > 1e-4f ? atan2f(hf.x, hf.z) * DEG : MG.ring;
+                    // (provato a fermarlo sparando, richiesta dell'utente 12/12: "bloccare la rotazione mentre si spara
+                    // non va bene", tolto)
+                    bool firing = (g_hand_ok[0] && g_hand[0].trigger > 0.5f) || (g_hand_ok[1] && g_hand[1].trigger > 0.5f);
+                    float step = C.mg_jeep_stick ? 0.0f : 0.2f * wrap180(a - MG.ring);   // visore: filtro leggero
+                    if (sstep != 0 && A.init) {
+                        A.body_yaw = wrap180(A.body_yaw - sstep);
+                        MG.tgt_yaw = wrap180(MG.tgt_yaw - sstep);
+                        MG.want_yaw = wrap180(MG.want_yaw - sstep);
+                        K.turning = fabsf(dz(g_hand[0].stick_x));
+                    }
+                    MG.ring = wrap180(MG.ring + step);
+                    MG.tgt_yaw = wrap180(MG.tgt_yaw - step);
+                    MG.want_yaw = wrap180(MG.want_yaw - step);
+                    MG.sm_th = wrap180(MG.sm_th + step);
+                    // controllo sempre acceso: arma fuori posto per piu' di mezzo secondo -> tutto nel log (una volta
+                    // ogni 3 s), per capire i casi visti dall'utente ("a un certo punto era posizionata male")
+                    {
+                        static int bad = 0;
+                        static ULONGLONG last = 0;
+                        ViewAxes va = axes_of(g_view);
+                        float e_aim = fabsf(wrap180(MG.tgt_yaw - va.yaw)) + fabsf(MG.tgt_pitch - va.pitch);
+                        float e_ring = C.mg_jeep_stick ? 0 : fabsf(wrap180(a - MG.ring));
+                        float pd = sqrtf((MG.piv_anchor.x - MG.hc_x) * (MG.piv_anchor.x - MG.hc_x) +
+                                         (MG.piv_anchor.z - MG.hc_z) * (MG.piv_anchor.z - MG.hc_z));
+                        float eh = 0;
+                        if (MG.grabbed)
+                            for (int i = 0; i < 2; i++)
+                                if (g_hand_ok[i] && g_hand[i].squeeze > 0.5f)
+                                    eh = (std::max)(eh, v3len(v3sub(vm::Vec3{g_hand[i].p[0], g_hand[i].p[1], g_hand[i].p[2]}, MG.zone[i])));
+                        bool b = e_aim > 15 || e_ring > 20 || fabsf(pd - 1.2f) > 0.3f || eh > 0.25f;
+                        bad = b ? bad + 1 : 0;
+                        {   // PCVR_VT_LOG=5: stato ogni 15 fotogrammi (prova lunga)
+                            const char* vl = getenv("PCVR_VT_LOG");
+                            static int m5 = 0;
+                            if (vl && vl[0] == '5' && m5++ % 15 == 0)
+                                logf("mohaa: (vt5) visore %.1f anello %.1f | arma-anello %.1f | mira-vista %.1f | perno-centro %.2f | "
+                                     "centro %.2f %.2f testa %.2f %.2f | mani-maniglie %.2f presa %d sparo %d | corpo-jeep %.1f | "
+                                     "mira %.1f %.1f vista %.1f %.1f | saliti %d | jeep %.2f %.2f %.2f scritto %.2f %.2f",
+                                     a, MG.ring, wrap180(A.body_yaw - MG.ring - MG.tgt_yaw), e_aim, pd, MG.hc_x, MG.hc_z, hp[0],
+                                     hp[2], eh, MG.grabbed ? 1 : 0, firing ? 1 : 0, wrap180(A.body_yaw - MG.veh_yaw), MG.tgt_yaw,
+                                     MG.tgt_pitch, va.yaw, va.pitch, MG.mount_frames, MG.veh_ang[0], MG.veh_ang[1], MG.veh_ang[2],
+                                     MG.wr_y, MG.wr_p);
+                        }
+                        if (bad > 45 && GetTickCount64() - last > 3000) {
+                            last = GetTickCount64();
+                            logf("mohaa: mitragliatrice del mezzo FUORI POSTO: mira-vista %.1f gradi, visore %.1f anello %.1f, "
+                                 "perno-centro %.2f m (centro %.2f %.2f, testa %.2f %.2f %.2f), mani-maniglie %.2f m, presa %d, "
+                                 "corpo %.1f jeep %.1f mira %.1f %.1f vista %.1f %.1f, saliti da %d fotogrammi",
+                                 e_aim, a, MG.ring, pd, MG.hc_x, MG.hc_z, hp[0], hp[1], hp[2], eh, MG.grabbed ? 1 : 0,
+                                 A.body_yaw, MG.veh_yaw, MG.tgt_yaw, MG.tgt_pitch, va.yaw, va.pitch, MG.mount_frames);
+                        }
+                    }
+                    {   // PCVR_VT_LOG=4: posizioni nello spazio della jeep ogni 10 fotogrammi
+                        const char* vl = getenv("PCVR_VT_LOG");
+                        static int m = 0;
+                        if (vl && vl[0] == '4' && m++ % 10 == 0) {
+                            float jy = MG.veh_yaw * RAD, cj = cosf(jy), sj = sinf(jy);
+                            auto loc = [&](vm::Vec3 w) {   // mondo -> jeep (avanti, sinistra, su), unita'
+                                vm::Vec3 d = v3sub(w, MG.veh_org);
+                                return vm::Vec3{d.x * cj + d.y * sj, -d.x * sj + d.y * cj, d.z};
+                            };
+                            vm::Vec3 cl = loc(cam_pos(g_view)), pl = loc(MG.piv), ml = loc(MG.muzzle_w);
+                            vm::Vec3 hw = body_to_world(hp, true), hl = loc(hw);
+                            logf("mohaa: (vt) jeep: telecamera %.1f %.1f %.1f, perno %.1f %.1f %.1f, testa %.1f %.1f %.1f, bocca %.1f %.1f %.1f, "
+                                 "off %.1f %.1f %.1f, corpo-jeep %.1f, sparo %d",
+                                 cl.x, cl.y, cl.z, pl.x, pl.y, pl.z, hl.x, hl.y, hl.z, ml.x, ml.y, ml.z, MG.off.x, MG.off.y, MG.off.z,
+                                 wrap180(A.body_yaw - MG.veh_yaw), firing ? 1 : 0);
+                        }
+                    }
+                    static int n = 0;
+                    if (getenv("PCVR_VT_LOG") && n++ % 45 == 0)
+                        logf("mohaa: (vt) anello: visore %.1f, perno %.1f gradi attorno a te; centro %.2f %.2f, perno nel corpo %.2f %.2f %.2f",
+                             a, MG.ring, MG.hc_x, MG.hc_z, MG.piv_anchor.x, MG.piv_anchor.y, MG.piv_anchor.z);
+                }
+            }
+        }
+        MG.anchor_live = false;
+        MG.off = vm::Vec3{0, 0, 0};
+        vm::Vec3 raw = world_to_body(MG.piv);
+        if (MG.veh) {
+            // perno nel corpo: fermo (preso nei primi fotogrammi) e girato dell'anello attorno all'asse verticale
+            float cr = cosf(MG.ring_piv * RAD), sr = sinf(MG.ring_piv * RAD);   // quello di MG.piv (raw)
+            // (relativo al centro dell'anello = testa di quel fotogramma)
+            float rx = raw.x - MG.hc_px, rz = raw.z - MG.hc_pz;
+            if (MG.mount_frames <= 20)
+                MG.anchor0 = vm::Vec3{rx * cr - rz * sr, raw.y, rx * sr + rz * cr};
+            const vm::Vec3& a0 = MG.anchor0;
+            MG.piv_anchor = vm::Vec3{MG.hc_px + a0.x * cr + a0.z * sr, a0.y, MG.hc_pz - a0.x * sr + a0.z * cr};
+            if (MG.mount_frames > 20) { MG.off = v3scale(v3sub(MG.piv_anchor, raw), upm); MG.anchor_live = true; }
+        } else
+        // presa con le mani: si resta esattamente dove si era (l'utente): il perno resta nel punto del corpo in cui era
+        // quando si sono strette le maniglie, qualunque posto dia il gioco alla telecamera. Prima le maniglie venivano
+        // portate nelle mani: con l'arma inclinata il mondo si spostava (sollevati da terra, prova delle 22:34)
+        if (MG.have_grab || MG.have_pre) {
+            MG.piv_anchor = MG.grab_piv;
+            MG.off = v3scale(v3sub(MG.piv_anchor, raw), upm);
+            MG.anchor_live = true;
+        } else if (MG.mount_frames <= 20) {
+            MG.piv_anchor = raw;
+        } else { MG.off = v3scale(v3sub(MG.piv_anchor, raw), upm); MG.anchor_live = true; }
+    } else { MG.mount_frames = 0; MG.off = vm::Vec3{0, 0, 0}; MG.anchor_live = false; MG.corr_ok = MG.corr_bad = false; }
+    mg_zones();
+    static bool was_near = false;
+    static int n_zlog = 0;
+    if (MG.nearby != was_near || (MG.nearby && getenv("PCVR_MG_LOG") && ++n_zlog % 60 == 0))
+        logf("mohaa: mitragliatrice %s: cubi a sinistra %.2f %.2f %.2f, a destra %.2f %.2f %.2f (mani %d %d)",
+             MG.nearby ? "vicina" : "lontana", MG.zone[0].x, MG.zone[0].y, MG.zone[0].z, MG.zone[1].x, MG.zone[1].y,
+             MG.zone[1].z, MG.in_zone[0], MG.in_zone[1]);
+    was_near = MG.nearby;
+    // salita: le due mani nei cubi con le impugnature strette (dal momento in cui ci sono tutte e due)
+    bool both = MG.nearby && sq[0] && sq[1] && MG.in_zone[0] && MG.in_zone[1];
+    if (both && !MG.both_prev && MG.phase == 0) {
+        MG.phase = 1; MG.frames = 0; MG.use_try = 0;
+        MG.grab_mid = v3scale(v3add(vm::Vec3{g_hand[0].p[0], g_hand[0].p[1], g_hand[0].p[2]},
+                                    vm::Vec3{g_hand[1].p[0], g_hand[1].p[1], g_hand[1].p[2]}), 0.5f);
+        MG.have_grab = true;
+        MG.grab_piv = world_to_body(MG.piv);
+        MG.grab_yaw = MG.yaw; MG.grab_pitch = MG.pitch;
+        logf("mohaa: mitragliatrice: mani sulle maniglie, salgo (arma a %.1f %.1f gradi, perno a %.2f %.2f %.2f m)", MG.yaw,
+             MG.pitch, MG.grab_piv.x, MG.grab_piv.y, MG.grab_piv.z);
+    }
+    MG.both_prev = both || (MG.both_prev && (sq[0] || sq[1]));   // per riprovare si lasciano le impugnature
+    if (MG.phase == 1 || MG.phase == 2) {
+        // "usa" va dove guarda il gioco: per qualche fotogramma la vista sull'arma
+        vm::Vec3 c = cam_pos(g_view);
+        // "usa" del gioco cerca le cose attorno al punto dove arriva una linea di 64 unita' dalla vista: guardando il
+        // perno da vicino (al muro) quel punto finiva oltre l'arma e il gioco non la trovava (tests\mgx2). Guardando
+        // sotto il perno la linea si ferma sul davanzale vicino all'arma (mgx3 al muro, mgx4 a 1 m); se non basta si
+        // riprova piu' in basso e poi sopra
+        // tentativi: sotto il perno, fra le maniglie (dove sono le mani), piu' in basso, sopra, lungo la canna. Di lato
+        // con l'arma girata (130 gradi, giocatore a 212) il gioco rifiutava tutti e tre i primi (tests\mgw4)
+        vm::Vec3 t{MG.piv.x, MG.piv.y, MG.piv.z - 10};
+        switch (MG.use_try % 5) {
+            case 1: t = v3scale(v3add(MG.zone_w[0], MG.zone_w[1]), 0.5f); break;
+            case 2: t.z = MG.piv.z - 30; break;
+            case 3: t.z = MG.piv.z + 8; break;
+            case 4: t = v3add(MG.piv, v3scale(MG.f, 20)); break;
+        }
+        vm::Vec3 d = v3sub(t, c);
+        MG.look_yaw = atan2f(d.y, d.x) * DEG;
+        MG.look_pitch = -atan2f(d.z, sqrtf(d.x * d.x + d.y * d.y)) * DEG;
+        MG.look = true;
+    }
+    MG.frames++;
+    if (MG.phase == 1 && MG.frames >= 4) { mg_use(true); MG.phase = 2; MG.frames = 0; }
+    else if (MG.phase == 2 && MG.frames >= 3) { mg_use(false); MG.phase = 3; MG.frames = 0; }
+    else if (MG.phase == 3 && MG.mounted) MG.phase = 0;
+    else if (MG.phase == 5 && !MG.mounted) MG.phase = 0;
+    else if (MG.phase == 3 && MG.frames >= (MG.use_try < 4 ? 15 : 45)) {   // il gioco accetta in ~5 fotogrammi
+        if (both && ++MG.use_try < 5) {
+            logf("mohaa: mitragliatrice: il gioco non ha accettato \"usa\", riprovo guardando altrove (%d)", MG.use_try);
+            MG.phase = 1; MG.frames = 0;
+        } else {
+            logf("mohaa: mitragliatrice: salita non riuscita (il gioco non ha accettato \"usa\")");
+            MG.phase = 0;
+        }
+    } else if (MG.phase == 4 && MG.frames >= 3) { mg_use(false); MG.phase = 5; MG.frames = 0; }
+    else if (MG.phase == 5 && MG.frames >= 45) MG.phase = 0;
+    if (!MG.mounted) return;
+
+    // da saliti: mani che tengono l'arma (impugnature strette)
+    int mask = (sq[0] ? 1 : 0) | (sq[1] ? 2 : 0);
+    if (mask == 3) MG.grabbed = true;
+    ULONGLONG now = GetTickCount64();
+    if (mask == 0 && MG.grabbed) {
+        if (!MG.open_since) MG.open_since = now;
+        if (now - MG.open_since >= 250 && MG.phase == 0) {
+            logf("mohaa: mitragliatrice: mani aperte, scendo");
+            mg_use(true); MG.phase = 4; MG.frames = 0; MG.grabbed = false;
+        }
+    } else MG.open_since = 0;
+    // la mira parte dall'arma al momento della salita e resta ferma finche' non la girano le mani: copiarla dall'arma a
+    // ogni fotogramma andava in deriva fino ai limiti (alla salita il gioco cambia lo scarto vista - cl.viewangles)
+    if (!MG.have_tgt) {
+        // presa con le mani: l'arma resta inclinata com'era (poi la muovono le mani); senza: in orizzontale
+        bool kept = MG.have_grab || MG.have_pre;
+        float off = wrap180((kept ? MG.grab_yaw : MG.yaw) - MG.yaw_c);
+        if (MG.yaw_max < 180) off = (std::max)(-MG.yaw_max, (std::min)(MG.yaw_max, off));
+        MG.tgt_yaw = wrap180(MG.yaw_c + off);
+        MG.tgt_pitch = (std::max)(MG.p_up, (std::min)(MG.p_dn, kept ? MG.grab_pitch : 0.0f));
+        if (kept && MG.obj) {
+            // l'arma era fuori dai limiti del gioco (a riposo la canna della finestra e' a -69 gradi, il gioco la tiene
+            // fra -45 e +45): alla salita scattava di 24 gradi e le maniglie finivano 35 cm lontano dalle mani (mgr1).
+            // Si allargano i limiti di questa arma quanto basta per lasciarla dov'e'
+            float gp = MG.grab_pitch, gy = wrap180(MG.grab_yaw - MG.yaw_c);
+            float up = (std::min)(MG.p_up, gp - 1), dn = (std::max)(MG.p_dn, gp + 1);
+            float ym = MG.yaw_max < 180 ? (std::max)(MG.yaw_max, fabsf(gy) + 1) : MG.yaw_max;
+            if (up != MG.p_up || dn != MG.p_dn || ym != MG.yaw_max) {
+                MG.lim_obj = MG.obj; MG.lim_up = MG.p_up; MG.lim_dn = MG.p_dn; MG.lim_ymax = MG.yaw_max;
+                mg_write_limits(up, dn, ym);
+                logf("mohaa: mitragliatrice: arma fuori dai limiti del gioco (%.1f %.1f): limiti allargati a %.0f..%.0f, +-%.0f",
+                     MG.grab_yaw, gp, up, dn, ym);
+                MG.p_up = up; MG.p_dn = dn; MG.yaw_max = ym;
+                MG.tgt_yaw = MG.grab_yaw; MG.tgt_pitch = gp;
+            }
+            MG.want_yaw = MG.grab_yaw; MG.want_pitch = gp;
+        }
+        MG.have_tgt = true;
+    }
+    if (MG.lim_obj == MG.obj && MG.lim_obj && MG.mount_frames > 30) {
+        // limiti allargati: si stringono verso quelli del gioco man mano che le mani riportano l'arma dentro (dalla
+        // direzione voluta dalle mani, non dagli angoli dell'arma, che oscillano di un grado attorno: con quelli il
+        // limite saliva a scatti e l'arma si alzava da sola, tests\mgr3)
+        float gy = fabsf(wrap180(MG.want_yaw - MG.yaw_c));
+        float up = (std::min)(MG.lim_up, (std::max)(MG.p_up, MG.want_pitch - 2));
+        float dn = (std::max)(MG.lim_dn, (std::min)(MG.p_dn, MG.want_pitch + 2));
+        float ym = MG.lim_ymax < 180 ? (std::max)(MG.lim_ymax, (std::min)(MG.yaw_max, gy + 2)) : MG.lim_ymax;
+        if (up != MG.p_up || dn != MG.p_dn || ym != MG.yaw_max) {
+            mg_write_limits(up, dn, ym);
+            MG.p_up = up; MG.p_dn = dn; MG.yaw_max = ym;
+        }
+        if (up == MG.lim_up && dn == MG.lim_dn && ym == MG.lim_ymax) {
+            logf("mohaa: mitragliatrice: arma di nuovo nei limiti del gioco");
+            MG.lim_obj = nullptr;
+        }
+    }
+    if (MG.have_grab && MG.cal_mask == -1 && mask == 3) {
+        // le mani hanno preso le maniglie con l'arma in quella posa: da subito la muovono loro (prima si aspettavano 20
+        // fotogrammi e la taratura si faceva sull'arma gia' scattata)
+        float th0 = wrap180(A.body_yaw - MG.tgt_yaw), al0 = -MG.tgt_pitch;
+        vm::Vec3 v0 = v3sub(MG.grab_mid, MG.piv_anchor);
+        float l0 = v3len(v0);
+        if (l0 > 0.05f) {
+            v0 = v3scale(v0, 1.0f / l0);
+            float st = sinf(th0 * RAD), ct = cosf(th0 * RAD), sa = sinf(al0 * RAD), ca = cosf(al0 * RAD);
+            vm::Vec3 fh{st, 0, ct};
+            vm::Vec3 f{fh.x * ca, sa, fh.z * ca}, r{ct, 0, -st}, u{-fh.x * sa, ca, -fh.z * sa};
+            MG.loc = vm::Vec3{dot(v0, f), dot(v0, r), dot(v0, u)};
+            MG.sm_th = th0; MG.sm_al = al0;
+            MG.cal_mask = 3;
+            mg_cal_line(th0);
+        }
+    }
+    if (mask == 0 || (MG.mount_frames <= 20 && MG.cal_mask != 3)) { MG.cal_mask = mask == 0 ? 0 : -1; return; }
+    vm::Vec3 g{0, 0, 0};
+    int nh = 0;
+    for (int i = 0; i < 2; i++)
+        if (mask & (1 << i)) { g = v3add(g, vm::Vec3{g_hand[i].p[0], g_hand[i].p[1], g_hand[i].p[2]}); nh++; }
+    g = v3scale(g, 1.0f / nh);
+    // l'arma gira attorno al perno: le mani (rispetto al perno) sono un punto fisso dell'arma, ricavato alla presa.
+    // Rotazione rigida esatta: l'imbardata dalla componente laterale, poi il beccheggio nel piano verticale della canna
+    vm::Vec3 v = v3sub(g, MG.piv_anchor);
+    float vl = v3len(v);
+    if (vl < 0.05f) return;
+    v = v3scale(v, 1.0f / vl);
+    auto axes = [](float th, float al, vm::Vec3& f, vm::Vec3& r, vm::Vec3& u) {   // gradi, corpo: + destra, + su
+        float st = sinf(th * RAD), ct = cosf(th * RAD), sa = sinf(al * RAD), ca = cosf(al * RAD);
+        vm::Vec3 fh{st, 0, ct};
+        f = vm::Vec3{fh.x * ca, sa, fh.z * ca};
+        r = vm::Vec3{ct, 0, -st};
+        u = vm::Vec3{-fh.x * sa, ca, -fh.z * sa};
+    };
+    if (mask != MG.cal_mask) {   // taratura: l'arma resta dov'e', da qui si muove con le mani
+        MG.cal_mask = mask;
+        vm::Vec3 f, r, u;
+        axes(wrap180(A.body_yaw - MG.tgt_yaw), -MG.tgt_pitch, f, r, u);
+        MG.loc = vm::Vec3{dot(v, f), dot(v, r), dot(v, u)};
+        MG.sm_th = wrap180(A.body_yaw - MG.tgt_yaw); MG.sm_al = -MG.tgt_pitch;
+        if (mask == 3) mg_cal_line(MG.sm_th); else MG.have_line = false;
+        return;
+    }
+    // imbardata dalla posizione delle mani attorno al perno; con l'arma quasi verticale (questa sta a -69 gradi) le mani
+    // finiscono sotto il perno e da li' l'imbardata non si ricava: il calcolo si fermava e l'arma saltava di 40 gradi
+    // appena le mani ne uscivano (tests\mgz1). La linea fra le due mani (maniglie ai due lati) da' l'imbardata sempre:
+    // la si usa tanto piu' quanto piu' le mani sono vicine alla verticale del perno
+    float rho = sqrtf(v.x * v.x + v.z * v.z) * vl;   // metri
+    float th = MG.sm_th;
+    bool have_pos = rho > 0.03f;
+    if (have_pos) {
+        float sn = (std::max)(-1.0f, (std::min)(1.0f, MG.loc.y * vl / rho));
+        // due soluzioni (le mani stanno dietro il perno): quella vicina alla direzione di prima
+        float phi = atan2f(v.x, v.z) * DEG, as = asinf(sn) * DEG;
+        float th1 = wrap180(phi - as), th2 = wrap180(phi - (180.0f - as));
+        th = fabsf(wrap180(th1 - MG.sm_th)) <= fabsf(wrap180(th2 - MG.sm_th)) ? th1 : th2;
+    }
+    float thl;
+    if (mask == 3 && MG.have_line && mg_line_th(thl)) {
+        float wpos = have_pos ? (std::max)(0.0f, (std::min)(1.0f, (rho - 0.10f) / 0.15f)) : 0.0f;
+        th = wrap180(thl + wpos * wrap180(th - thl));
+    } else if (!have_pos) return;
+    float a = v.x * sinf(th * RAD) + v.z * cosf(th * RAD);
+    float al = wrap180((atan2f(v.y, a) - atan2f(MG.loc.z, MG.loc.x)) * DEG);
+    // filtro leggero contro il tremolio delle mani
+    th = MG.sm_th + 0.5f * wrap180(th - MG.sm_th);
+    al = MG.sm_al + 0.5f * (al - MG.sm_al);
+    MG.sm_th = th; MG.sm_al = al;
+    float ty = wrap180(A.body_yaw - th), tp = -al;
+    MG.want_yaw = ty; MG.want_pitch = tp;
+    // limiti dell'arma (oltre la vista del gioco non seguirebbe e la mira si sospenderebbe)
+    float off = wrap180(ty - MG.yaw_c);
+    if (MG.yaw_max < 180) off = (std::max)(-MG.yaw_max, (std::min)(MG.yaw_max, off));
+    MG.tgt_yaw = wrap180(MG.yaw_c + off);
+    MG.tgt_pitch = (std::max)(MG.p_up, (std::min)(MG.p_dn, tp));
+    static int n_log = 0;
+    if (getenv("PCVR_MG_LOG") && (n_log % 10) == 0) {
+        float dl = v3len(v3sub(vm::Vec3{g_hand[0].p[0], g_hand[0].p[1], g_hand[0].p[2]}, MG.zone[0]));
+        float dr = v3len(v3sub(vm::Vec3{g_hand[1].p[0], g_hand[1].p[1], g_hand[1].p[2]}, MG.zone[1]));
+        logf("mohaa: (mg) maniglie disegnate dalle mani: sinistra %.1f cm, destra %.1f cm", dl * 100, dr * 100);
+    }
+    if (getenv("PCVR_MG_LOG") && (n_log++ % (getenv("PCVR_MG_LOG")[0] == '2' ? 1 : 10)) == 0)
+        logf("mohaa: (mg) mani %d a %.2f %.2f %.2f dal perno -> mira %.1f %.1f, arma %.1f %.1f, corpo spostato %.2f %.2f %.2f m",
+             mask, v.x * vl, v.y * vl, v.z * vl, MG.tgt_yaw, MG.tgt_pitch, MG.yaw, MG.pitch, MG.off.x / upm, MG.off.y / upm, MG.off.z / upm);
+}
+
+bool mg_aim(float& yaw, float& pitch) {
+    if (!C.mg_hands) return false;
+    if (MG.look) { yaw = MG.look_yaw; pitch = MG.look_pitch; return true; }
+    if (!MG.mounted || !MG.have_tgt) return false;
+    yaw = MG.tgt_yaw; pitch = MG.tgt_pitch;
+    return true;
+}
+
+// laser della mitragliatrice: dal perno (un po' avanti e in su) lungo gli angoli dell'arma
+bool mg_ray(vm::Vec3& o, vm::Vec3& d) {
+    if (!mg_mounted() || !g_have_view) return false;
+    if (MG.veh && g_frame_no - MG.muzzle_frame <= 2) {   // .30 della jeep: dalla bocca della canna disegnata
+        o = world_to_body(MG.muzzle_w);
+        d = world_dir_to_body(MG.muzzle_dir);
+        static int n = 0;
+        if (getenv("PCVR_VT_LOG") && n++ % 200 == 0) {
+            vm::Vec3 zm = world_to_body(v3scale(v3add(MG.zone_w[0], MG.zone_w[1]), 0.5f));
+            logf("mohaa: (vt) laser da %.2f %.2f %.2f dir %.2f %.2f %.2f; maniglie %.2f %.2f %.2f; perno %.2f %.2f %.2f",
+                 o.x, o.y, o.z, d.x, d.y, d.z, zm.x, zm.y, zm.z, world_to_body(MG.piv).x, world_to_body(MG.piv).y,
+                 world_to_body(MG.piv).z);
+        }
+        return true;
+    }
+    float upm = cfg().vr_units_per_meter;
+    vm::Vec3 w{MG.piv.x + (MG.f.x * C.mg_laser[0] + MG.u.x * C.mg_laser[1]) * upm,
+               MG.piv.y + (MG.f.y * C.mg_laser[0] + MG.u.y * C.mg_laser[1]) * upm,
+               MG.piv.z + (MG.f.z * C.mg_laser[0] + MG.u.z * C.mg_laser[1]) * upm};
+    o = world_to_body(w);
+    d = world_dir_to_body(MG.f);
+    return true;
+}
+
+// le impugnature sulle maniglie (o sull'arma) non mandano "usa" e non aprono il livello alternativo; da saliti niente
+// cambio d'arma con la levetta destra
+void mg_controls(bool* in) {
+    if (!C.mg_hands) return;
+    if (MG.mounted) {
+        in[L_GRIP] = in[R_GRIP] = false;
+        in[R_UP] = in[R_DOWN] = in[R_LEFT] = in[R_RIGHT] = false;
+        return;
+    }
+    if (MG.nearby) {
+        if (MG.in_zone[1] || MG.phase) in[R_GRIP] = false;
+        if (MG.in_zone[0] || MG.phase) in[L_GRIP] = false;
+    }
+}
+
+void draw_mg_zones(IDirect3DDevice9* dev, const float view[16], const float proj[16]) {
+    // (sulla .30 della jeep anche da saliti: l'utente li vuole vedere, 12/12)
+    if (!C.mg_hands || !(MG.nearby || (mg_mounted() && MG.veh)) || !A.active) return;
+    float upm = cfg().vr_units_per_meter;
+    struct V { float x, y, z; DWORD col; };
+    V v[2 * 12 * 2 + 16 * 6];
+    int n = 0;
+    float h = C.mg_zone[3] * 0.5f;
+    if (getenv("PCVR_MG_RULER")) {   // prova: un segno ogni 10 cm dietro il perno lungo l'arma (rosso a 0,5 e 1 m)
+        vm::Vec3 pv = world_to_body(MG.piv);
+        for (int k = 0; k <= 12; k++) {
+            vm::Vec3 c = v3sub(pv, v3scale(MG.bx[2], k * 0.1f));
+            DWORD col = k % 5 == 0 ? 0xFFFF2020 : 0xFF20FFFF;
+            float a = k % 5 == 0 ? 0.04f : 0.02f;
+            for (int ax = 0; ax < 3; ax++) {
+                vm::Vec3 e = v3scale(MG.bx[ax], a);
+                vm::Vec3 p0 = v3sub(c, e), p1 = v3add(c, e);
+                v[n++] = V{p0.x * upm, p0.y * upm, p0.z * upm, col};
+                v[n++] = V{p1.x * upm, p1.y * upm, p1.z * upm, col};
+            }
+        }
+    }
+    for (int i = 0; i < 2; i++) {
+        DWORD col = MG.in_zone[i] ? 0xFF00FF30 : 0xE0FFD000;   // giallo; verde vivo con la mano dentro
+        vm::Vec3 c = MG.zone[i];
+        auto P = [&](int sx, int sy, int sz) {
+            vm::Vec3 p = v3add(c, v3add(v3scale(MG.bx[0], sx * h), v3add(v3scale(MG.bx[1], sy * h), v3scale(MG.bx[2], sz * h))));
+            return V{p.x * upm, p.y * upm, p.z * upm, col};
+        };
+        for (int a = 0; a < 3; a++)          // 12 spigoli: 4 per asse
+            for (int s1 = -1; s1 <= 1; s1 += 2)
+                for (int s2 = -1; s2 <= 1; s2 += 2) {
+                    int p0[3], p1[3];
+                    p0[a] = -1; p1[a] = 1;
+                    p0[(a + 1) % 3] = p1[(a + 1) % 3] = s1;
+                    p0[(a + 2) % 3] = p1[(a + 2) % 3] = s2;
+                    v[n++] = P(p0[0], p0[1], p0[2]);
+                    v[n++] = P(p1[0], p1[1], p1[2]);
+                }
+    }
+    IDirect3DStateBlock9* sb = nullptr;
+    if (FAILED(dev->CreateStateBlock(D3DSBT_ALL, &sb))) return;
+    D3DMATRIX I = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    dev->SetTransform(D3DTS_WORLD, &I);
+    dev->SetTransform(D3DTS_VIEW, (const D3DMATRIX*)view);
+    dev->SetTransform(D3DTS_PROJECTION, (const D3DMATRIX*)proj);
+    dev->SetVertexShader(nullptr);
+    dev->SetPixelShader(nullptr);
+    dev->SetFVF(D3DFVF_XYZ | D3DFVF_DIFFUSE);
+    dev->SetTexture(0, nullptr);
+    dev->SetTexture(1, nullptr);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+    dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    dev->SetRenderState(D3DRS_ZENABLE, FALSE);   // sempre visibili (anche dentro l'arma)
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+    dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+    dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+    dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CLIPPING, TRUE);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+    pcvr::raw_draw_up(dev, D3DPT_LINELIST, n / 2, v, sizeof(V));
+    sb->Apply();
+    sb->Release();
+}
+
+struct PV { float x, y, z; };
+using ProjAttackFn = void*(__cdecl*)(PV, PV, void*, void*, float, float, void*);
+ProjAttackFn g_pa_orig = nullptr;
+
+void* __cdecl proj_attack_hook(PV start, PV dir, void* owner, void* model, float frac, float real_speed, void* weap) {
+    bool mine = false;
+    ULONGLONG now = GetTickCount64();
+    __try {
+        const char* name = model ? *(const char* const*)model : nullptr;
+        int ent = owner ? *(const int*)((const BYTE*)owner + 0x44) : -1;
+        mine = C.grenade_throw && GP.have && now - GP.when < 1500 && g_have_view && ent == 0 && name &&
+               (strstr(name, "renade") || strstr(name, "granate"));
+    } __except (EXCEPTION_EXECUTE_HANDLER) { mine = false; }
+    PV st0 = start;
+    if (mine) {
+        vm::Vec3 w = body_to_world(GP.pos, true);
+        start = PV{w.x, w.y, w.z};
+    }
+    void* proj = g_pa_orig(start, dir, owner, model, frac, real_speed, weap);
+    if (!mine || !proj) return proj;
+    GP.have = false;
+    const float K = sqrtf(406.0f / (9.81f * cfg().vr_units_per_meter));
+    vm::Vec3 v = body_to_world(GP.vel, false);
+    float* pv = (float*)((BYTE*)proj + 0x8c);
+    float gv[3];
+    __try {
+        memcpy(gv, pv, sizeof gv);
+        pv[0] = v.x * K; pv[1] = v.y * K; pv[2] = v.z * K;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return proj; }
+    logf("mohaa: granata: parte dalla mano (%.0f %.0f %.0f, il gioco: %.0f %.0f %.0f) a %.0f unita'/s (il gioco: %.0f)",
+         start.x, start.y, start.z, st0.x, st0.y, st0.z, sqrtf(pv[0] * pv[0] + pv[1] * pv[1] + pv[2] * pv[2]),
+         sqrtf(gv[0] * gv[0] + gv[1] * gv[1] + gv[2] * gv[2]));
+    GP.proj = proj; GP.proj_t = now;
+    memcpy(GP.proj_o, &start, sizeof GP.proj_o);
+    return proj;
+}
+
+// aggancio all'inizio di ProjectileAttack: "push -1; push imm32" (7 byte) copiati in un trampolino. Controllato a ogni
+// fotogramma come no_spread (gamex86.dll si ricarica a ogni caricamento)
+BYTE* g_pa_tramp = nullptr;   // 7 byte originali + salto indietro
+int grenade_hook() {
+    BYTE*& tramp = g_pa_tramp;
+    static int bad_logged = 0;
+    HMODULE g = GetModuleHandleA("gamex86.dll");
+    if (!g) return 0;
+    BYTE* a = (BYTE*)g + 0x176770;
+    __try {
+        if (a[0] == 0xE9 && a + 5 + *(int32_t*)(a + 1) == (BYTE*)&proj_attack_hook) return g_pa_orig ? 0 : (bad_logged++ ? 0 : -1);   // gia' fatto
+        if (!(a[0] == 0x6A && a[1] == 0xFF && a[2] == 0x68 && a[7] == 0x64 && a[8] == 0xA1)) return bad_logged++ ? 0 : -1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return bad_logged++ ? 0 : -1; }
+    if (!tramp) tramp = (BYTE*)VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!tramp) return -1;
+    memcpy(tramp, a, 7);
+    tramp[7] = 0xE9;
+    *(int32_t*)(tramp + 8) = (int32_t)((a + 7) - (tramp + 12));
+    FlushInstructionCache(GetCurrentProcess(), tramp, 12);
+    g_pa_orig = (ProjAttackFn)tramp;
+    DWORD old;
+    if (!VirtualProtect(a, 7, PAGE_EXECUTE_READWRITE, &old)) return -1;
+    a[0] = 0xE9;
+    *(int32_t*)(a + 1) = (int32_t)((BYTE*)&proj_attack_hook - (a + 5));
+    a[5] = 0x90; a[6] = 0x90;
+    VirtualProtect(a, 7, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), a, 7);
+    return 1;
+}
+
+// Colpo dalla mano (shot_from_hand). Weapon::GetMuzzlePosition (0x31168920) fa partire il colpo dalla bocca dell'arma
+// del modello in terza persona verso Player::GunTarget (traccia dagli occhi del soldato, Player+0x708, lungo la vista).
+// Con i passi veri la testa puo' essere dove il soldato non arriva (il suo ingombro lo tiene a ~30 cm dai muri;
+// bloccato contro la spalletta di una porta: prova dell'utente 12/12/2026, salvataggio quick): il laser andava lungo
+// il corridoio, il colpo dal soldato colpiva la spalletta. Ora per l'arma in mano del giocatore (entita' 0) il colpo
+// parte dalla bocca dell'arma VR lungo la canna (il laser). Per non sparare da dietro un muro: traccia del gioco
+// (G_Trace, 0x310E0A50) dagli occhi del soldato alla testa VR e dalla testa alla bocca; se tocca qualcosa il colpo parte
+// da li' (un'unita' prima). Si sostituisce la chiamata in Weapon::Shoot (0x31169734): solo il giocatore, non i nemici.
+struct TraceT { int allsolid, startsolid; float fraction; float endpos[3]; float pl[5]; int sflags, shader, contents, ent, loc; void* gent; };
+using GTraceFn = TraceT*(__cdecl*)(TraceT*, const float*, const float*, const float*, const float*, void*, int, int, const char*, int);
+using GmpFn = void(__thiscall*)(void*, float*, float*, float*, float*, float*);
+GmpFn g_gmp_orig = nullptr;
+GTraceFn g_gtrace = nullptr;
+const float* g_vec_zero = nullptr;
+struct ShotFromHand { int n = 0; int clipped = 0; } SH;
+
+bool sh_trace(void* pass, const vm::Vec3& a, vm::Vec3& b) {   // false = parte nel solido; b accorciato se tocca
+    TraceT t{};
+    float s[3] = {a.x, a.y, a.z}, e[3] = {b.x, b.y, b.z};
+    g_gtrace(&t, s, g_vec_zero, g_vec_zero, e, pass, 0x46001b9b, 0, "pcvr colpo dalla mano", 0);
+    if (t.allsolid || t.startsolid) return false;
+    if (t.fraction < 1) {
+        vm::Vec3 d = v3sub(b, a);
+        float L = v3len(d);
+        float f = L > 0 ? (std::max)(0.0f, t.fraction - 1.0f / L) : 0;
+        b = v3add(a, v3scale(d, f));
+        SH.clipped++;
+    }
+    return true;
+}
+
+void __fastcall gmp_hook(void* w, void*, float* pos, float* fwd, float* right, float* up, float* barrel) {
+    g_gmp_orig(w, pos, fwd, right, up, barrel);
+    if (!C.shot_from_hand || !pos || !g_gtrace) return;
+    const char* why = nullptr;
+    __try {
+        const BYTE* owner = *(const BYTE* const*)((const BYTE*)w + 0x3f0);
+        if (!owner || *(const int*)(owner + 0x44) != 0) return;   // non e' il giocatore
+        float hq[4], hp[3];
+        if (!A.active || !g_have_view || !g_hand_ok[1]) why = "mira con la mano non attiva";
+        else if (!C.aim_hand) why = "mira con la levetta";
+        else if (A.head_aim) why = "nessuna arma in mano";
+        else if (TU.active) why = "usa toccando";
+        else if (mg_mounted() || g_vehicle || g_veh_turret || g_mg_dism || tank_on()) why = "mitragliatrice o mezzo";
+        else if (grenade_in_hand()) why = "granata";
+        else if (!st::head_pose(hq, hp)) why = "testa non tracciata";
+        if (why) {
+            if (SH.n++ < 300) logf("mohaa: colpo dalla mano: no (%s), colpo del gioco", why);
+            return;
+        }
+        vm::Vec3 bo, bd;
+        bool melee = melee_ray(bo, bd);
+        if (!melee) barrel_ray(bo, bd, nullptr);
+        float bof[3] = {bo.x, bo.y, bo.z}, bdf[3] = {bd.x, bd.y, bd.z};
+        vm::Vec3 head = body_to_world(hp, true), mz = body_to_world(bof, true), dir = body_to_world(bdf, false);
+        float dl = v3len(dir);
+        if (dl < 0.5f) return;
+        dir = v3scale(dir, 1 / dl);
+        const float* ey = (const float*)(owner + 0x708);
+        vm::Vec3 eye{ey[0], ey[1], ey[2]};
+        if (v3len(v3sub(eye, cam_pos(g_view))) > 60) return;   // occhi del server lontani dalla telecamera: non si tocca
+        vm::Vec3 game_pos{pos[0], pos[1], pos[2]}, game_fwd{fwd ? fwd[0] : 0, fwd ? fwd[1] : 0, fwd ? fwd[2] : 0};
+        vm::Vec3 st = head;
+        int cl0 = SH.clipped;
+        if (!sh_trace((void*)owner, eye, st)) { why = "occhi del soldato nel solido"; }
+        vm::Vec3 m = mz;
+        if (!why) {
+            if (v3len(v3sub(st, head)) < 0.01f) { if (!sh_trace((void*)owner, st, m)) why = "testa nel solido"; }
+            else m = st;
+        }
+        if (why) {
+            if (SH.n++ < 300) logf("mohaa: colpo dalla mano: no (%s), colpo del gioco", why);
+            return;
+        }
+        pos[0] = m.x; pos[1] = m.y; pos[2] = m.z;
+        if (fwd) { fwd[0] = dir.x; fwd[1] = dir.y; fwd[2] = dir.z; }
+        float hz = sqrtf(dir.x * dir.x + dir.y * dir.y);
+        if (hz > 1e-4f) {   // come AngleVectors con rollio 0
+            if (right) { right[0] = dir.y / hz; right[1] = -dir.x / hz; right[2] = 0; }
+            if (up) { up[0] = -dir.z * dir.x / hz; up[1] = -dir.z * dir.y / hz; up[2] = hz; }
+        }
+        if (SH.n++ < 300) {
+            float upm = cfg().vr_units_per_meter;
+            float ang = acosf((std::max)(-1.0f, (std::min)(1.0f, dot(dir, game_fwd)))) * DEG;
+            // dove tocca il colpo (8192 unita'), il nostro e quello che avrebbe sparato il gioco
+            auto hit = [&](const vm::Vec3& a, const vm::Vec3& d) {
+                vm::Vec3 e = v3add(a, v3scale(d, 8192));
+                TraceT t{};
+                float s0[3] = {a.x, a.y, a.z}, e0[3] = {e.x, e.y, e.z};
+                g_gtrace(&t, s0, g_vec_zero, g_vec_zero, e0, (void*)owner, 0x46001b9b, 0, "pcvr colpo dalla mano", 0);
+                return t.fraction * 8192 / upm;
+            };
+            vm::Vec3 gb = world_to_body(game_pos), mb = world_to_body(m);
+            logf("mohaa: colpo dalla mano: parte da %.2f %.2f %.2f (gioco %.2f %.2f %.2f, m nel corpo), testa a %.2f m "
+                 "dagli occhi del soldato, direzione a %.1f gradi da quella del gioco; tocca a %.2f m (il gioco: %.2f m)%s%s",
+                 mb.x, mb.y, mb.z, gb.x, gb.y, gb.z, v3len(v3sub(head, eye)) / upm, fwd ? ang : 0.0f, hit(m, dir),
+                 fwd ? hit(game_pos, game_fwd) : 0.0f, SH.clipped != cl0 ? ", accorciato: fra soldato e arma c'e' un muro" : "",
+                 melee ? " (colpo col calcio: dalla mano lungo il gesto)" : "");
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+int shot_hook() {
+    static int bad_logged = 0;
+    HMODULE g = GetModuleHandleA("gamex86.dll");
+    if (!g) return 0;
+    BYTE* a = (BYTE*)g + 0x169734;
+    BYTE* target = (BYTE*)g + 0x168920;
+    bool done = false;
+    __try {
+        if (a[0] != 0xE8) return bad_logged++ ? 0 : -1;
+        BYTE* cur = a + 5 + *(int32_t*)(a + 1);
+        // gia' agganciato: anche da un'altra copia di questa DLL caricata prima allo stesso indirizzo (il gioco la
+        // scarica e ricarica, tests\tank8: i puntatori qui erano vuoti e il primo colpo andava a 0)
+        done = cur == (BYTE*)&gmp_hook;
+        if ((!done && cur != target) || !eng::bytes_at((uintptr_t)target, "81ECB8010000") || !eng::bytes_at((uintptr_t)g + 0xE0A50, "8B44241883EC44"))
+            return bad_logged++ ? 0 : -1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return bad_logged++ ? 0 : -1; }
+    g_gmp_orig = (GmpFn)target;
+    g_gtrace = (GTraceFn)((BYTE*)g + 0xE0A50);
+    g_vec_zero = (const float*)((BYTE*)g + 0x21570C);
+    if (done) return 0;
+    DWORD old;
+    if (!VirtualProtect(a + 1, 4, PAGE_EXECUTE_READWRITE, &old)) return -1;
+    *(int32_t*)(a + 1) = (int32_t)((BYTE*)&gmp_hook - (a + 5));
+    VirtualProtect(a + 1, 4, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), a, 5);
+    return 1;
+}
+
+// rimette il codice del gioco com'era (DLL scaricata: il gioco la ricarica, magari a un altro indirizzo)
+void write_code(BYTE* a, const BYTE* b, int n) {
+    DWORD old;
+    if (!VirtualProtect(a, n, PAGE_EXECUTE_READWRITE, &old)) return;
+    memcpy(a, b, n);
+    VirtualProtect(a, n, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), a, n);
+}
+void hooks_unhook() {
+    HMODULE g = GetModuleHandleA("gamex86.dll");
+    if (!g) return;
+    __try {
+        BYTE* a = (BYTE*)g + 0x169734;
+        if (a[0] == 0xE8 && a + 5 + *(int32_t*)(a + 1) == (BYTE*)&gmp_hook) {
+            BYTE b[4];
+            *(int32_t*)b = (int32_t)(((BYTE*)g + 0x168920) - (a + 5));
+            write_code(a + 1, b, 4);
+        }
+        a = (BYTE*)g + 0x176770;
+        if (g_pa_tramp && a[0] == 0xE9 && a + 5 + *(int32_t*)(a + 1) == (BYTE*)&proj_attack_hook) write_code(a, g_pa_tramp, 7);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+// prova: dove va la granata (origine dell'entita', +0x14) ogni 100 ms per 3,5 s
+void grenade_watch() {
+    if (!GP.proj || !getenv("PCVR_GRENADE_LOG")) return;
+    ULONGLONG now = GetTickCount64();
+    static ULONGLONG last = 0;
+    if (now - GP.proj_t > 3500) { GP.proj = nullptr; return; }
+    if (now - last < 100) return;
+    last = now;
+    __try {
+        const float* o = (const float*)((const BYTE*)GP.proj + 0x14);
+        const float* v = (const float*)((const BYTE*)GP.proj + 0x8c);
+        float dx = o[0] - GP.proj_o[0], dy = o[1] - GP.proj_o[1];
+        logf("mohaa: (prova) granata a %d ms: %.2f m in orizzontale, %+.2f m in altezza, velocita' %.0f %.0f %.0f",
+             (int)(now - GP.proj_t), sqrtf(dx * dx + dy * dy) / cfg().vr_units_per_meter,
+             (o[2] - GP.proj_o[2]) / cfg().vr_units_per_meter, v[0], v[1], v[2]);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { GP.proj = nullptr; }
+}
+
+vm::Quat q_from_to(vm::Vec3 a, vm::Vec3 b) {
+    vm::Vec3 c = v3cross(a, b);
+    float w = 1 + dot(a, b);
+    if (w < 1e-5f) return vm::Quat{0, 1, 0, 0};
+    float l = sqrtf(c.x * c.x + c.y * c.y + c.z * c.z + w * w);
+    return vm::Quat{c.x / l, c.y / l, c.z / l, w / l};
+}
+
+vm::Quat q_nlerp(vm::Quat a, vm::Quat b, float t) {
+    if (a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w < 0) b = vm::Quat{-b.x, -b.y, -b.z, -b.w};
+    vm::Quat r{a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t};
+    float l = sqrtf(r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w);
+    return vm::Quat{r.x / l, r.y / l, r.z / l, r.w / l};
+}
+
+void two_hands_apply() {
+    if (g_hand_ok[1]) memcpy(TW.q_real, g_hand[1].q, sizeof TW.q_real);
+    ULONGLONG now = GetTickCount64();
+    float dt = TW.last ? (std::min)(0.1f, (now - TW.last) / 1000.0f) : 0.0f;
+    TW.last = now;
+    float len = g_cur_auto ? g_cur_auto->len : (g_geo.ok ? g_geo.xmax - g_geo.xmin : 0);
+    TW.long_wpn = len >= 30 && A.active && g_have_wpn_W && g_frame_no - g_wpn_W_frame <= 2 && !mg_mounted() &&
+                  !tank_on();   // nel carro il modello "arma" e' il portello: niente canna che cade (tests\tank5: mira 46 gradi in giu')
+    if (!g_hand_ok[1] || !TW.long_wpn || !C.aim_hand) {
+        if (TW.held) logf("mohaa: due mani: lasciata (nessuna arma lunga)");
+        TW.held = false; TW.drop = 0; TW.sup = 0;
+        if (g_hand_ok[1]) memcpy(TW.q_disp, g_hand[1].q, sizeof TW.q_disp);
+        return;
+    }
+    if (getenv("PCVR_TW_LOG") && g_frame_no % 90 == 0) {
+        // rollio del modello nella mano: asse della canna (x del modello) e "su" del modello (-z) nello spazio della mano
+        vm::Mat4 M = rest_weapon(g_wpn_W * g_wpn_V) * weapon_to_hand();
+        vm::Vec3 bx = v3norm(vm::Vec3{M.m[0][0], M.m[0][1], M.m[0][2]});
+        vm::Vec3 up = v3norm(vm::Vec3{-M.m[2][0], -M.m[2][1], -M.m[2][2]});
+        logf("mohaa: (prova) arma nella mano: canna %.2f %.2f %.2f, su %.2f %.2f %.2f, rollio %.1f gradi", bx.x, bx.y, bx.z,
+             up.x, up.y, up.z, atan2f(up.x, up.y) * DEG);
+    }
+    st::HandInfo& R = g_hand[1];
+    const st::HandInfo& Lh = g_hand[0];
+    vm::Quat qr{R.q[0], R.q[1], R.q[2], R.q[3]};
+    vm::Vec3 pr{R.p[0], R.p[1], R.p[2]};
+    bool l_ok = g_hand_ok[0];
+    vm::Vec3 pl = l_ok ? vm::Vec3{Lh.p[0], Lh.p[1], Lh.p[2]} : pr;
+    vm::Vec3 rl = v3sub(pl, pr);
+    float dist = v3len(rl);
+    if (TW.held) {
+        if (!l_ok || Lh.squeeze < 0.3f || dist < 0.05f || dist > 0.95f) {
+            TW.held = false;
+            logf("mohaa: due mani: lasciata (%s)", !l_ok || Lh.squeeze < 0.3f ? "impugnatura" : "mani troppo vicine o lontane");
+        }
+    } else if (l_ok && Lh.squeeze > 0.4f) {
+        // linea della canna come e' disegnata (orientamento dell'ultimo fotogramma)
+        vm::Quat qd{TW.q_disp[0], TW.q_disp[1], TW.q_disp[2], TW.q_disp[3]};
+        vm::Vec3 o = pr, d = vm::qrot(qd, {0, 0, 1});
+        const float* pm = g_cur_grip && (g_cur_grip->pm[0] || g_cur_grip->pm[1] || g_cur_grip->pm[2]) ? g_cur_grip->pm
+                          : g_cur_auto ? g_cur_auto->pm : nullptr;
+        if (pm) {
+            vm::Mat4 M = rest_weapon(g_wpn_W * g_wpn_V) * weapon_to_hand();
+            float upm = cfg().vr_units_per_meter;
+            vm::Vec3 ph{pm[0] * M.m[0][0] + pm[1] * M.m[1][0] + pm[2] * M.m[2][0] + M.m[3][0],
+                        pm[0] * M.m[0][1] + pm[1] * M.m[1][1] + pm[2] * M.m[2][1] + M.m[3][1],
+                        pm[0] * M.m[0][2] + pm[1] * M.m[1][2] + pm[2] * M.m[2][2] + M.m[3][2]};
+            vm::Vec3 ah = v3norm(vm::Vec3{M.m[0][0], M.m[0][1], M.m[0][2]});
+            d = vm::qrot(qd, ah);
+            vm::Vec3 m = vm::qrot(qd, v3scale(ph, 1 / upm));
+            o = v3add(pr, m);
+            o = v3sub(o, v3scale(d, dot(v3sub(o, pr), d)));   // punto della linea all'altezza della mano destra
+        }
+        vm::Vec3 w = v3sub(pl, o);
+        float along = dot(w, d);
+        float perp = v3len(v3sub(w, v3scale(d, along)));
+        static int n_miss = 0;
+        if (along >= 0.07f && along <= 0.80f && perp <= 0.15f) {
+            TW.held = true;
+            TW.v0 = vm::qrot(vm::qconj(qd), v3scale(rl, 1 / (std::max)(dist, 1e-4f)));
+            logf("mohaa: due mani: presa (sinistra %.0f cm davanti alla destra, %.0f cm dalla canna)", along * 100, perp * 100);
+        } else if (n_miss++ < 10 || getenv("PCVR_AIM_LOG")) {
+            if (Lh.squeeze > 0.4f && n_miss % 45 == 1)
+                logf("mohaa: due mani: sinistra non sulla canna (%.0f cm davanti, %.0f cm di lato)", along * 100, perp * 100);
+        }
+    }
+    // a una mano: la canna scende
+    float target_drop = !TW.held && C.two_hands == 1 ? 1.0f : 0.0f;
+    TW.drop += (target_drop > TW.drop ? 1 : -1) * dt / 0.6f;
+    TW.drop = (std::max)(0.0f, (std::min)(1.0f, TW.drop));
+    TW.sup += (TW.held ? 1 : -1) * dt / 0.15f;
+    TW.sup = (std::max)(0.0f, (std::min)(1.0f, TW.sup));
+    static float s_down = 0;
+    if (s_down == 0) s_down = vm::qrot(vm::quat_axis(1, 0, 0, 0.5f), {0, 0, 1}).y < 0 ? 1.0f : -1.0f;
+    float ease = TW.drop * TW.drop * (3 - 2 * TW.drop);
+    vm::Quat q1 = vm::qmul(qr, vm::quat_axis(1, 0, 0, s_down * 50 * RAD * ease));
+    if (TW.sup > 0 && dist > 1e-3f) {
+        // Come mohu (presa del fucile buona secondo l'utente): la canna va dalla mano destra alla sinistra, e il fucile e'
+        // quello della mano destra girato con la rotazione piu' corta dalla canna come la punta la mano da sola alla
+        // canna fra le mani. Niente direzione salvata alla presa, niente rollio dalla verticale: il "su" segue la mano
+        // (prima: direzione alla presa + rollio forzato; andava bene solo con la mano in certe direzioni, 11/12).
+        vm::Vec3 bl{0, 0, 1};
+        {
+            vm::Mat4 M = rest_weapon(g_wpn_W * g_wpn_V) * weapon_to_hand();
+            vm::Vec3 b{M.m[0][0], M.m[0][1], M.m[0][2]};
+            if (v3len(b) > 1e-3f) bl = v3norm(b);
+        }
+        vm::Vec3 cur = v3norm(vm::qrot(qr, bl));
+        vm::Vec3 dn = v3scale(rl, 1 / dist);
+        vm::Quat q2 = vm::qmul(q_from_to(cur, dn), qr);
+        if (getenv("PCVR_TW_LOG") && g_frame_no % 45 == 0) {
+            vm::Vec3 d2 = v3norm(vm::qrot(q2, bl));
+            vm::Vec3 u2 = vm::qrot(q2, vm::Vec3{0, 1, 0});
+            u2 = v3norm(v3sub(u2, v3scale(d2, dot(u2, d2))));
+            vm::Vec3 rv = v3norm(vm::Vec3{-d2.x * d2.y, 1 - d2.y * d2.y, -d2.z * d2.y});
+            logf("mohaa: (prova) due mani: canna %.0f %.0f gradi (sulla linea %.3f), rollio del fucile dalla verticale %.1f gradi",
+                 atan2f(d2.x, d2.z) * DEG, asinf((std::max)(-1.0f, (std::min)(1.0f, d2.y))) * DEG, dot(d2, dn),
+                 atan2f(dot(v3cross(rv, u2), d2), dot(rv, u2)) * DEG);
+        }
+        q1 = q_nlerp(q1, q2, TW.sup);
+    }
+    R.q[0] = q1.x; R.q[1] = q1.y; R.q[2] = q1.z; R.q[3] = q1.w;
+    memcpy(TW.q_disp, R.q, sizeof TW.q_disp);
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// Laser: dove il raggio della mano tocca il mondo. Il colpo parte dalla vista del gioco (occhi del soldato), non dalla
+// mano: la mira con la mano fa puntare la vista del gioco al punto colpito dal raggio della mano, cosi' il colpo va
+// dove c'e' il punto del laser a ogni distanza (prima: solo a crosshair_distance, altrove sfasato della distanza
+// fra occhi e mano). Il punto colpito si misura sulla profondita' dell'occhio destro con test di occlusione
+// (D3DQUERYTYPE_OCCLUSION) su campioni lungo il raggio: il primo campione nascosto dal mondo. I draw dell'arma
+// (davanti a tutto) segnano lo stencil (bit 0x80): i pixel dell'arma non contano. Risultato al fotogramma dopo.
+struct Laser {
+    static const int N = 48;
+    float dist[N] = {};                       // metri dalla mano
+    IDirect3DQuery9* vis[N] = {};             // pixel visibili (profondita' + stencil)
+    IDirect3DQuery9* tot[N] = {};             // pixel non dell'arma (solo stencil)
+    bool pending = false, ok = false, failed = false;
+    bool have_hit = false;
+    float hit_m = 0;                          // metri dalla mano (0 = niente entro l'ultimo campione: cielo)
+    int frames_unknown = 0;
+    int age = 0;                              // fotogrammi dall'ultima misura letta
+    // statistiche (log ogni ~10 s col laser acceso): misure lette, fotogrammi, attese, eta' massima
+    int st_reads = 0, st_frames = 0, st_waits = 0, st_max_age = 0;
+    bool trig = false;
+    float world_q = 0, world_r = 0;           // proiezione degli occhi dei draw del mondo (profondita' confrontabile)
+    bool have_qr = false;
+    // stencil dell'arma: stati del gioco da rimettere
+    bool st_set = false;
+    DWORD st_save[7] = {};
+} L;
+
+const D3DRENDERSTATETYPE ST_STATES[7] = {D3DRS_STENCILENABLE, D3DRS_STENCILFUNC, D3DRS_STENCILPASS, D3DRS_STENCILREF,
+                                         D3DRS_STENCILWRITEMASK, D3DRS_STENCILFAIL, D3DRS_STENCILZFAIL};
+
+bool laser_on() {
+    return C.crosshair == "laser" && A.active && g_hand_ok[1] && !A.head_aim && !binoc_in_hand() &&
+           !(g_cur_grip && (strcmp(g_cur_grip->name, "granata") == 0 || strcmp(g_cur_grip->name, "documenti") == 0));   // niente da sparare
+}
+
+// distanza (metri dalla mano) del punto mirato: quella del laser se misurata, altrimenti crosshair_distance
+float aim_distance() {
+    if (C.crosshair == "laser" && L.have_hit) return L.hit_m > 0 ? L.hit_m : 150.0f;
+    return C.crosshair_distance;
+}
+
+void laser_read() {
+    if (!L.pending) return;
+    DWORD v[Laser::N], t[Laser::N];
+    // risultati del fotogramma prima: di solito pronti (il nucleo aspetta la GPU prima dell'invio). Se no si forza
+    // l'invio dei comandi e, dal secondo fotogramma di ritardo, si aspetta fino a 3 ms: con una misura vecchia il
+    // gioco mirerebbe a un punto alla distanza sbagliata lungo la canna (gradi di errore vicino)
+    LARGE_INTEGER t0, fq, now;
+    QueryPerformanceCounter(&t0);
+    QueryPerformanceFrequency(&fq);
+    for (int i = 0; i < Laser::N; i++) {
+        for (;;) {
+            HRESULT a = L.vis[i]->GetData(&v[i], sizeof(DWORD), D3DGETDATA_FLUSH);
+            HRESULT b = a == S_OK ? L.tot[i]->GetData(&t[i], sizeof(DWORD), D3DGETDATA_FLUSH) : a;
+            if (b == S_OK) break;
+            QueryPerformanceCounter(&now);
+            if (FAILED(b) || L.age < 2 || (now.QuadPart - t0.QuadPart) * 1000 > fq.QuadPart * 3) {
+                L.st_waits++;
+                if (++L.frames_unknown > 30) { L.pending = false; L.frames_unknown = 0; }   // perso (device perso...)
+                return;
+            }
+        }
+    }
+    L.age = 0;
+    L.st_reads++;
+    L.pending = false;
+    L.frames_unknown = 0;
+    // primo campione nascosto (meno di meta' dei suoi pixel visibili) fra quelli non coperti dall'arma
+    int last_vis = -1, hit = -1, first_known = -1;
+    for (int i = 0; i < Laser::N; i++) {
+        if (t[i] == 0) continue;               // coperto dall'arma o fuori dall'occhio: non si sa
+        if (first_known < 0) first_known = i;
+        if (v[i] * 2 >= t[i]) { last_vis = i; continue; }
+        hit = i;
+        break;
+    }
+    if (hit < 0 && last_vis < 0) return;       // nessun campione utile (mira dentro l'arma): resta il valore di prima
+    // inizio del raggio coperto dall'arma e la misura di prima cadeva li': resta quella
+    if (first_known > 0 && L.have_hit && L.hit_m > 0 && L.hit_m < L.dist[first_known]) return;
+    if (getenv("PCVR_LASER_LOG")) {   // prova: pixel dei campioni (visibili/non dell'arma)
+        char b[1024]; int n = 0;
+        for (int i = 0; i < Laser::N && n < 1000; i += 2) n += snprintf(b + n, sizeof(b) - n, " %.1f:%lu/%lu", L.dist[i], v[i], t[i]);
+        logf("mohaa: (prova) laser campioni%s", b);
+    }
+    L.have_hit = true;
+    if (hit < 0) L.hit_m = 0;
+    else if (last_vis < 0) L.hit_m = L.dist[hit];
+    else L.hit_m = 0.5f * (L.dist[last_vis] + L.dist[hit]);
+}
+
+// nello spazio del corpo (unita'), occhio con view (righe D3D: corpo -> occhio) e proiezione del mondo
+void laser_test(IDirect3DDevice9* dev, const float view[16], const float proj[16]) {
+    if (L.failed || L.pending || !L.have_qr) return;
+    if (!L.ok) {
+        for (int i = 0; i < Laser::N; i++)
+            if (FAILED(dev->CreateQuery(D3DQUERYTYPE_OCCLUSION, &L.vis[i])) || FAILED(dev->CreateQuery(D3DQUERYTYPE_OCCLUSION, &L.tot[i]))) {
+                L.failed = true;
+                logf("mohaa: laser: test di occlusione non disponibili: punto a crosshair_distance");
+                return;
+            }
+        float d0 = 0.5f, d1 = 150.0f;
+        for (int i = 0; i < Laser::N; i++) L.dist[i] = d0 * powf(d1 / d0, (float)i / (Laser::N - 1));
+        L.ok = true;
+    }
+    float upm = cfg().vr_units_per_meter;
+    vm::Vec3 bo, d;
+    barrel_ray(bo, d, nullptr);
+    // assi e posizione dell'occhio nello spazio del corpo (view = [R|0; t|1], righe)
+    const float* M = view;
+    vm::Vec3 ex{M[0], M[4], M[8]}, ey{M[1], M[5], M[9]};
+    vm::Vec3 ep{-(M[12] * M[0] + M[13] * M[1] + M[14] * M[2]), -(M[12] * M[4] + M[13] * M[5] + M[14] * M[6]),
+                -(M[12] * M[8] + M[13] * M[9] + M[14] * M[10])};
+    float pr[16];
+    memcpy(pr, proj, sizeof(pr));
+    pr[10] = L.world_q; pr[14] = L.world_r;
+    IDirect3DStateBlock9* sb = nullptr;
+    if (FAILED(dev->CreateStateBlock(D3DSBT_ALL, &sb))) return;
+    D3DMATRIX I = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    dev->SetTransform(D3DTS_WORLD, &I);
+    dev->SetTransform(D3DTS_VIEW, (const D3DMATRIX*)view);
+    dev->SetTransform(D3DTS_PROJECTION, (const D3DMATRIX*)pr);
+    dev->SetVertexShader(nullptr);
+    dev->SetPixelShader(nullptr);
+    dev->SetFVF(D3DFVF_XYZ);
+    dev->SetTexture(0, nullptr);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ZENABLE, TRUE);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+    dev->SetRenderState(D3DRS_CLIPPING, TRUE);
+    dev->SetRenderState(D3DRS_STENCILENABLE, TRUE);
+    dev->SetRenderState(D3DRS_STENCILFUNC, D3DCMP_NOTEQUAL);
+    dev->SetRenderState(D3DRS_STENCILREF, 0x80);
+    dev->SetRenderState(D3DRS_STENCILMASK, 0x80);
+    dev->SetRenderState(D3DRS_STENCILWRITEMASK, 0);
+    dev->SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_KEEP);
+    dev->SetRenderState(D3DRS_STENCILFAIL, D3DSTENCILOP_KEEP);
+    dev->SetRenderState(D3DRS_STENCILZFAIL, D3DSTENCILOP_KEEP);
+    for (int i = 0; i < Laser::N; i++) {
+        float t = L.dist[i];
+        vm::Vec3 c{(bo.x + d.x * t) * upm, (bo.y + d.y * t) * upm, (bo.z + d.z * t) * upm};
+        float de = v3len(v3sub(c, ep));
+        float s = de * 0.004f;   // ~0.25 gradi: qualche pixel
+        vm::Vec3 v[4] = {v3sub(v3sub(c, v3scale(ex, s)), v3scale(ey, s)), v3sub(v3add(c, v3scale(ex, s)), v3scale(ey, s)),
+                         v3add(v3sub(c, v3scale(ex, s)), v3scale(ey, s)), v3add(v3add(c, v3scale(ex, s)), v3scale(ey, s))};
+        dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_ALWAYS);
+        L.tot[i]->Issue(D3DISSUE_BEGIN);
+        pcvr::raw_draw_up(dev, D3DPT_TRIANGLESTRIP, 2, v, sizeof(vm::Vec3));
+        L.tot[i]->Issue(D3DISSUE_END);
+        dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+        L.vis[i]->Issue(D3DISSUE_BEGIN);
+        pcvr::raw_draw_up(dev, D3DPT_TRIANGLESTRIP, 2, v, sizeof(vm::Vec3));
+        L.vis[i]->Issue(D3DISSUE_END);
+    }
+    L.pending = true;
+    sb->Apply();
+    sb->Release();
+}
+
+// raggio (dalla canna al punto) e punto colpito, in ogni occhio
+void draw_laser(IDirect3DDevice9* dev, const float view[16], const float proj[16]) {
+    float upm = cfg().vr_units_per_meter;
+    vm::Vec3 bo, d;
+    float t0 = 0.2f;
+    barrel_ray(bo, d, &t0);
+    float D = aim_distance();
+    const float* M = view;
+    vm::Vec3 ex{M[0], M[4], M[8]}, ey{M[1], M[5], M[9]};
+    vm::Vec3 ep{-(M[12] * M[0] + M[13] * M[1] + M[14] * M[2]), -(M[12] * M[4] + M[13] * M[5] + M[14] * M[6]),
+                -(M[12] * M[8] + M[13] * M[9] + M[14] * M[10])};
+    auto P = [&](float t) { return vm::Vec3{(bo.x + d.x * t) * upm, (bo.y + d.y * t) * upm, (bo.z + d.z * t) * upm}; };
+    struct V { float x, y, z; DWORD col; };
+    V v[6 + 12 * 3 * 2];
+    int n = 0;
+    // raggio: nastro largo 3 mm rivolto all'occhio, dalla bocca della canna fino a poco prima del punto; sfuma verso il fondo
+    float t1 = (std::max)(t0, D - 0.05f);
+    bool beam = C.laser_beam > 0 && t1 > t0 + 0.05f;
+    if (MG.veh && getenv("PCVR_VT_LOG")) {
+        static int n = 0;
+        if (n++ % 200 == 0)
+            logf("mohaa: (vt) disegno laser: da %.2f %.2f %.2f dir %.2f %.2f %.2f, t %.2f..%.2f, occhio %.2f %.2f %.2f",
+                 bo.x, bo.y, bo.z, d.x, d.y, d.z, t0, t1, ep.x / upm, ep.y / upm, ep.z / upm);
+    }
+    if (beam) {
+        vm::Vec3 a = P(t0), b = P(t1);
+        vm::Vec3 dir = v3sub(b, a);
+        vm::Vec3 side = v3cross(dir, v3sub(a, ep));
+        float sl = v3len(side);
+        if (sl > 1e-4f) {
+            side = v3scale(side, 0.0015f * upm / sl);
+            DWORD ca = ((DWORD)(C.laser_beam * 255) << 24) | 0xFF2020, cb = ((DWORD)(C.laser_beam * 60) << 24) | 0xFF2020;
+            V a0{a.x - side.x, a.y - side.y, a.z - side.z, ca}, a1{a.x + side.x, a.y + side.y, a.z + side.z, ca};
+            V b0{b.x - side.x, b.y - side.y, b.z - side.z, cb}, b1{b.x + side.x, b.y + side.y, b.z + side.z, cb};
+            v[n++] = a0; v[n++] = a1; v[n++] = b0;
+            v[n++] = a1; v[n++] = b1; v[n++] = b0;
+        } else beam = false;
+    }
+    int nb = n;
+    // punto: dimensione angolare fissa vista dall'occhio, sempre visibile
+    vm::Vec3 c = P(D);
+    float s = v3len(v3sub(c, ep)) * tanf(C.crosshair_size * RAD);
+    const int K = 12;
+    for (int ring = 0; ring < 2; ring++) {
+        float rr = ring == 0 ? 1.0f : 0.55f;
+        DWORD col = ring == 0 ? 0x90400000 : 0xFFFF3030;
+        for (int i = 0; i < K; i++) {
+            float a0 = 6.2831853f * i / K, a1 = 6.2831853f * (i + 1) / K;
+            auto Q = [&](float x, float y) { return V{c.x + (ex.x * x + ey.x * y) * s, c.y + (ex.y * x + ey.y * y) * s, c.z + (ex.z * x + ey.z * y) * s, col}; };
+            v[n++] = Q(0, 0);
+            v[n++] = Q(cosf(a0) * rr, sinf(a0) * rr);
+            v[n++] = Q(cosf(a1) * rr, sinf(a1) * rr);
+        }
+    }
+    float pr[16];
+    memcpy(pr, proj, sizeof(pr));
+    if (L.have_qr) { pr[10] = L.world_q; pr[14] = L.world_r; }
+    IDirect3DStateBlock9* sb = nullptr;
+    if (FAILED(dev->CreateStateBlock(D3DSBT_ALL, &sb))) return;
+    D3DMATRIX I = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    dev->SetTransform(D3DTS_WORLD, &I);
+    dev->SetTransform(D3DTS_VIEW, (const D3DMATRIX*)view);
+    dev->SetTransform(D3DTS_PROJECTION, (const D3DMATRIX*)pr);
+    dev->SetVertexShader(nullptr);
+    dev->SetPixelShader(nullptr);
+    dev->SetFVF(D3DFVF_XYZ | D3DFVF_DIFFUSE);
+    dev->SetTexture(0, nullptr);
+    dev->SetTexture(1, nullptr);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+    dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+    dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+    dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+    dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CLIPPING, TRUE);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+    if (beam) {   // il raggio si nasconde dietro al mondo e all'arma
+        dev->SetRenderState(D3DRS_ZENABLE, TRUE);
+        dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+        pcvr::raw_draw_up(dev, D3DPT_TRIANGLELIST, nb / 3, v, sizeof(V));
+    }
+    dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+    pcvr::raw_draw_up(dev, D3DPT_TRIANGLELIST, (n - nb) / 3, v + nb, sizeof(V));
+    sb->Apply();
+    sb->Release();
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// Mirino nostro: un punto (due triangoli a croce) lungo la canna a crosshair_distance, senza profondita' (sempre visibile)
+void draw_crosshair(IDirect3DDevice9* dev, const float view[16], const float proj[16]) {
+    if (C.crosshair != "punto" || !A.active || !g_hand_ok[1]) return;
+    const st::HandInfo& h = g_hand[1];
+    float upm = cfg().vr_units_per_meter;
+    vm::Quat q{h.q[0], h.q[1], h.q[2], h.q[3]};
+    vm::Vec3 d = vm::qrot(q, {0, 0, 1}), r = vm::qrot(q, {1, 0, 0}), u = vm::qrot(q, {0, 1, 0});
+    float D = C.crosshair_distance;
+    vm::Vec3 bo, bd;
+    barrel_ray(bo, bd, nullptr);   // la mira segue la canna
+    vm::Vec3 c{(bo.x + d.x * D) * upm, (bo.y + d.y * D) * upm, (bo.z + d.z * D) * upm};
+    float s = D * upm * tanf(C.crosshair_size * RAD);
+    struct V { float x, y, z; DWORD col; };
+    auto P = [&](float a, float b, DWORD col) { return V{c.x + (r.x * a + u.x * b) * s, c.y + (r.y * a + u.y * b) * s, c.z + (r.z * a + u.z * b) * s, col}; };
+    const int N = 12;
+    V v[N * 3 * 2];
+    int n = 0;
+    for (int ring = 0; ring < 2; ring++) {   // bordo scuro e punto chiaro
+        float rr = ring == 0 ? 1.0f : 0.6f;
+        DWORD col = ring == 0 ? 0xC0000000 : 0xFFFFE060;
+        for (int i = 0; i < N; i++) {
+            float a0 = 6.2831853f * i / N, a1 = 6.2831853f * (i + 1) / N;
+            v[n++] = P(0, 0, col);
+            v[n++] = P(cosf(a0) * rr, sinf(a0) * rr, col);
+            v[n++] = P(cosf(a1) * rr, sinf(a1) * rr, col);
+        }
+    }
+    IDirect3DStateBlock9* sb = nullptr;
+    if (FAILED(dev->CreateStateBlock(D3DSBT_ALL, &sb))) return;
+    D3DMATRIX I = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    dev->SetTransform(D3DTS_WORLD, &I);
+    dev->SetTransform(D3DTS_VIEW, (const D3DMATRIX*)view);
+    dev->SetTransform(D3DTS_PROJECTION, (const D3DMATRIX*)proj);
+    dev->SetVertexShader(nullptr);
+    dev->SetPixelShader(nullptr);
+    dev->SetFVF(D3DFVF_XYZ | D3DFVF_DIFFUSE);
+    dev->SetTexture(0, nullptr);
+    dev->SetTexture(1, nullptr);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+    dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+    dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+    dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+    dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CLIPPING, TRUE);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+    pcvr::raw_draw_up(dev, D3DPT_TRIANGLELIST, n / 3, v, sizeof(V));
+    sb->Apply();
+    sb->Release();
+}
+
+void set_cvar_ptr(CVar** pp, float v) {
+    if (!pp) return;
+    __try {
+        CVar* c = *pp;
+        if (c && (c->integer != (int)v || c->value != v)) { c->integer = (int)v; c->value = v; }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+void set_nocull(int v = 1) {
+    if (!eng::r_nocull) return;
+    __try {
+        CVar* c = *eng::r_nocull;
+        if (c && c->integer != v) { c->integer = v; c->value = (float)v; }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+} // namespace
+
+// ============================================================================================================
+const char* name() { return "Medal of Honor: Allied Assault (id Tech 3, OpenGL)"; }
+
+void init_process() {
+    load_cfg();
+    load_grips();
+    eng::init();
+    logf("mohaa: mira %s, comandi dai controller %s (girare %s %.0f gradi, movimento verso %s)",
+         C.aim_hand ? "con la mano destra" : "con la levetta", C.controllers ? "attivi" : "spenti", C.turn.c_str(),
+         C.snap_deg, C.move_dir.c_str());
+}
+
+// Terreno attorno alla testa ([mohaa] terrain_nocull = 1). Il gioco scarta le zone di terreno fuori da un cono attorno
+// alla sua vista (ter_cull) e ne sceglie il dettaglio con la distanza lungo la sua direzione di vista (piano
+// orizzontale). Con ter_cull 0 (come si faceva prima) le zone dietro la vista del gioco hanno distanza negativa e il
+// gioco le suddivide al massimo: i triangoli del terreno finiscono e le liste si guastano (fine di m3l1b: giro senza
+// fine a 0x4D3DB0-0x4D4F10, stack overflow, "RB_CheckOverflow" e crash a MOHAA.exe+0xB3281; tests\crash3..21).
+// Ora ter_cull resta 1 e alla fine della preparazione del fotogramma del terreno (funzione che finisce a 0x4D37B7 /
+// 0x4D37D9, agganci a 0x4D37B2 e 0x4D37C9) cono e piano del dettaglio si rifanno con la direzione della testa VR: direzione del cono 0xBF3148..50,
+// vertice 0xBF3154..5C (= origine - direzione * r - (256, 256, 255), r ricavato dai valori del gioco), coseno^2 del
+// mezzo angolo 0xBF317C (al massimo cos^2 70 gradi), piano del dettaglio 0xBF3460/64/68 (x, y della direzione,
+// -(x*ox + y*oy)). L'origine resta la telecamera del gioco (0xBF3168..70). Solo in memoria.
+// Riserva dei triangoli (15/12/2026, blocco dell'utente nel carro di m5l2a: 15 triangoli liberi su ~46000, stesso giro
+// senza fine a 0x4D3DB0): col cono largo 70 gradi le zone dietro il piano del dettaglio sono molte di piu' che col cono
+// del gioco, e in alto sul carro, su una mappa quasi tutta terreno, i triangoli finiscono. Si conta la riserva
+// (triangoli liberi a 0x12F76B8) e, se scende sotto un quarto del massimo visto, il piano del dettaglio va indietro
+// (shift unita': tutto il terreno conta piu' lontano, si divide meno); risale piano quando la riserva torna sopra meta'.
+struct TerHead { bool ok = false; float f[3]{}; int n = 0; float r = 0, k0 = 0, gf[3]{}, far_ = 0; int free_max = 0, free_min = 1 << 30; float shift = 0; } TERH;
+extern "C" void __cdecl ter_head_apply() {
+    float* fw = (float*)0xBF3148; float* ap = (float*)0xBF3154; float* org = (float*)0xBF3168;
+    float* k = (float*)0xBF317C; float* lp = (float*)0xBF3460;
+    if (!TERH.ok) return;
+    // r dal gioco: vertice = origine - f * r - 256 (componente con |f| piu' grande)
+    int i = 0;
+    for (int j = 1; j < 3; j++) if (fabsf(fw[j]) > fabsf(fw[i])) i = j;
+    if (fabsf(fw[i]) < 0.3f) return;
+    float r = (org[i] - (i == 2 ? 255.f : 256.f) - ap[i]) / fw[i];
+    TERH.r = r; TERH.k0 = *k; TERH.far_ = *(float*)0xBF3178;
+    for (int j = 0; j < 3; j++) TERH.gf[j] = fw[j];
+    if (!std::isfinite(r) || r < 0 || r > 100000) return;
+    for (int j = 0; j < 3; j++) fw[j] = TERH.f[j];
+    ap[0] = org[0] - TERH.f[0] * r - 256.f;
+    ap[1] = org[1] - TERH.f[1] * r - 256.f;
+    ap[2] = org[2] - TERH.f[2] * r - 255.f;
+    const float kmax = 0.1170f;   // cos^2(70 gradi): cono largo come il campo del visore e oltre
+    if (*k > kmax) *k = kmax;
+    lp[0] = TERH.f[0]; lp[1] = TERH.f[1];
+    static const int fake = (getenv)("PCVR_TER_RESERVE") ? atoi((getenv)("PCVR_TER_RESERVE")) : 0;   // prova: riserva finta piu' piccola
+    int fr = *(const int*)0x12F76B8 - fake;
+    if (fr > TERH.free_max) TERH.free_max = fr;
+    if (fr < TERH.free_min) TERH.free_min = fr;
+    if (TERH.free_max > 1000) {
+        if (fr < TERH.free_max / 16) TERH.shift += 1024;
+        else if (fr < TERH.free_max / 4) TERH.shift += 128;
+        else if (fr > TERH.free_max / 2) TERH.shift -= 8;
+        TERH.shift = (std::max)(0.0f, (std::min)(8192.0f, TERH.shift));
+    }
+    lp[2] = -(TERH.f[0] * org[0] + TERH.f[1] * org[1]) + TERH.shift;
+    TERH.n++;
+}
+extern "C" __declspec(naked) void ter_head_stub1() {   // al posto di 0x4D37B2: fstp st(0); add esp,0x10; ret
+    __asm {
+        fstp st(0)
+        add esp, 0x10
+        pushad
+        call ter_head_apply
+        popad
+        ret
+    }
+}
+extern "C" __declspec(naked) void ter_head_stub2() {   // al posto di 0x4D37C9: mov [0xBF3178],0x497423F0 e il resto
+    __asm {                                             // (0x4D37D3..: fstp st(0); pop esi; add esp,0x10; ret)
+        mov dword ptr ds:[0xBF3178], 0x497423F0
+        fstp st(0)
+        pop esi
+        add esp, 0x10
+        pushad
+        call ter_head_apply
+        popad
+        ret
+    }
+}
+int ter_head_patch() {   // 1 = agganciato ora, 0 = gia' fatto, -1 = codice diverso
+    struct Site { uintptr_t a; BYTE orig[7]; int n; void* to; } sites[2] = {
+        {0x4D37B2, {0xDD, 0xD8, 0x83, 0xC4, 0x10, 0xC3}, 6, (void*)&ter_head_stub1},
+        // 0x4D37C9 (10 byte, raggiunto da jle a 0x4D379B); non 0x4D37D3: a 0x4D37D5 saltano 0x4D3470 e 0x4D3695
+        {0x4D37C9, {0xC7, 0x05, 0x78, 0x31, 0xBF, 0x00, 0xF0}, 7, (void*)&ter_head_stub2}};
+    int done = 0;
+    for (auto& t : sites) {
+        BYTE* a = (BYTE*)t.a;
+        int32_t rel = (int32_t)((uintptr_t)t.to - (t.a + 5));
+        __try {
+            if (a[0] == 0xE9 && *(int32_t*)(a + 1) == rel) { done++; continue; }
+            if (memcmp(a, t.orig, t.n) != 0) return -1;
+        } __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
+    }
+    if (done == 2) return 0;
+    for (auto& t : sites) {
+        BYTE* a = (BYTE*)t.a;
+        DWORD old;
+        if (!VirtualProtect(a, t.n, PAGE_EXECUTE_READWRITE, &old)) return -1;
+        a[0] = 0xE9;
+        *(int32_t*)(a + 1) = (int32_t)((uintptr_t)t.to - (t.a + 5));
+        for (int j = 5; j < t.n; j++) a[j] = 0x90;
+        VirtualProtect(a, t.n, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), a, t.n);
+    }
+    return 1;
+}
+// prova (PCVR_TER_LOG): zone di terreno che hanno passato lo scarto nell'ultimo fotogramma (lista a tr.world+0x3F8,
+// successiva a +0x90; tr.world = [0x1313D80]) e quante sono in tutto (tr.world+0x3F0), ogni 60 fotogrammi
+void ter_count_log() {
+    static const bool tl = (getenv)("PCVR_TER_LOG") != nullptr;   // (getenv): senza la cache (C2712 con __try)
+    static int tc = 0;
+    if (!tl || tc++ % 60) return;
+    __try {
+        const BYTE* w = *(const BYTE* const*)0x1313D80;
+        if (!w) return;
+        int tot = *(const int*)(w + 0x3F0), vis = 0;
+        const BYTE* q = *(const BYTE* const*)(w + 0x3F8);
+        while (q && vis < 100000) { vis++; q = *(const BYTE* const*)(q + 0x90); }
+        logf("mohaa: (prova) terreno: %d zone su %d passano lo scarto; r %.0f, k del gioco %.3f, lontano %.0f, vista del gioco %.2f %.2f %.2f, testa %.2f %.2f %.2f (%s); triangoli liberi %d (minimo %d, massimo %d), piano del dettaglio indietro di %.0f",
+             vis, tot, TERH.r, TERH.k0, TERH.far_, TERH.gf[0], TERH.gf[1], TERH.gf[2], TERH.f[0], TERH.f[1], TERH.f[2], TERH.ok ? "si'" : "no",
+             *(const int*)0x12F76B8, TERH.free_min, TERH.free_max, TERH.shift);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+// prova (PCVR_INV_LOG): entita' del giocatore (proprietario +0x3F0 = giocatore) con tabella virtuale e campi del
+// giocatore che le puntano (per trovare l'arma attiva), ogni 120 fotogrammi
+void inv_probe() {
+    static const bool on = (getenv)("PCVR_INV_LOG") != nullptr;   // (getenv): senza la cache (C2712 con __try)
+    static int cnt = 0;
+    if (!on || cnt++ % 120) return;
+    HMODULE gm = GetModuleHandleA("gamex86.dll");
+    if (!gm) return;
+    const BYTE* gl = (const BYTE*)gm + 0x215718;
+    __try {
+        const BYTE* ge = *(const BYTE* const*)(gl + 0x90);
+        int sz = *(const int*)(gl + 0x94), n = *(const int*)(gl + 0x98);
+        if (!ge || sz != 0x364 || n < 2 || n > 4096) return;
+        const BYTE* pl = *(const BYTE* const*)(ge + 0x308);
+        if (!pl) return;
+        for (int i = 1; i < n; i++) {
+            const BYTE* e = *(const BYTE* const*)(ge + (size_t)i * sz + 0x308);
+            if (!e || *(const BYTE* const*)(e + 0x3F0) != pl) continue;
+            char b[600]; int k = 0;
+            for (int j = 0; j < 0x1800 && k < 500; j += 4)
+                if (*(const BYTE* const*)(pl + j) == e) k += sprintf(b + k, " +%X", j);
+            logf("mohaa: (prova) inventario: entita' %d tabella RVA %X, puntata dal giocatore a:%s", i,
+                 (unsigned)(*(const uintptr_t*)e - (uintptr_t)gm), b);
+            // stringhe dell'entita': char* diretto o str (puntatore a strdata con char* in testa)
+            for (int j = 0; j < 0x600; j += 4) {
+                const char* cs[2] = {nullptr, nullptr};
+                const BYTE* pp = *(const BYTE* const*)(e + j);
+                if ((uintptr_t)pp < 0x10000) continue;
+                if (!IsBadReadPtr(pp, 4)) {
+                    cs[0] = (const char*)pp;
+                    const char* q = *(const char* const*)pp;
+                    if ((uintptr_t)q >= 0x10000 && !IsBadReadPtr(q, 32)) cs[1] = q;
+                }
+                for (int c = 0; c < 2; c++) {
+                    const char* t = cs[c];
+                    if (!t || IsBadReadPtr(t, 32)) continue;
+                    int L = 0;
+                    while (L < 60 && t[L] >= 32 && t[L] < 127) L++;
+                    if (L >= 3 && L < 60 && t[L] == 0) logf("mohaa: (prova) inventario: entita' %d +%X %s \"%s\"", i, j, c ? "str" : "char*", t);
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+// direzione della testa nel mondo per ter_head_apply (a ogni fotogramma; beccheggio al massimo 80 gradi come il gioco)
+void ter_head_update() {
+    float hq[4], hp[3];
+    TERH.ok = false;
+    if (!C.terrain_nocull || !A.active || !g_have_view || !st::head_pose(hq, hp)) return;
+    vm::Vec3 d = vm::qrot(vm::Quat{hq[0], hq[1], hq[2], hq[3]}, {0, 0, 1});
+    float df[3] = {d.x, d.y, d.z};
+    vm::Vec3 w = body_to_world(df, false);
+    float h = sqrtf(w.x * w.x + w.y * w.y), l = v3len(w);
+    if (l < 1e-3f || h < 1e-4f) return;
+    float pitch = atan2f(w.z, h);
+    const float lim = 80.f * RAD;
+    if (pitch > lim) pitch = lim;
+    if (pitch < -lim) pitch = -lim;
+    TERH.f[0] = cosf(pitch) * w.x / h; TERH.f[1] = cosf(pitch) * w.y / h; TERH.f[2] = sinf(pitch);
+    TERH.ok = true;
+}
+
+// Scarto dalla testa ([mohaa] cull_head = 1, al posto di nocull). Con nocull il gioco disegnava tutta la mappa attorno
+// (r_nocull 1 + planeBits 0 nei nodi del BSP): in m3l3 976 draw per fotogramma contro ~375 con lo scarto del gioco
+// (tests\perf4 / perf5), e ogni draw si ridisegna per i due occhi: 78 fps invece di 90+ nella prova, 42-60 nella
+// sessione dell'utente. Lo scarto del gioco pero' usa la sua vista (la mano, con un'arma), non la testa. Qui:
+// R_SetupFrustum (0x49BA60) costruisce i 4 piani della vista (tr.viewParms.frustum a 0x1314544, 0x14 byte: normale,
+// distanza a +0xC, tipo a +0x10, signbits a +0x11; origine della vista a 0x13143C4); a 0x49BC47 (mov eax,[0x1314680],
+// subito dopo i 4 piani) un salto a fr_head_stub li riscrive attorno alla direzione della testa nel mondo: 75 gradi
+// di lato e 70 in alto/basso dall'asse (il visore ne vede ~55), con la punta 40 unita' (~75 cm) dietro la telecamera
+// (passi veri, occhi fuori dall'origine del gioco). Senza testa (menu, filmati senza mira): piani che accettano tutto.
+// Vale anche per il cielo (portale, stessa direzione) e per gli oggetti (R_CullLocalBox usa gli stessi piani).
+struct FrHead { bool ok = false; float f[3], l[3], u[3]; } FRH;
+int g_fr_head = 0;   // 1 = agganciato e attivo
+void fr_head_update() {
+    float hq[4], hp[3];
+    FRH.ok = false;
+    if (!g_fr_head || !A.active || !g_have_view || !st::head_pose(hq, hp)) return;
+    vm::Quat q{hq[0], hq[1], hq[2], hq[3]};
+    vm::Vec3 b[3] = {vm::qrot(q, {0, 0, 1}), vm::qrot(q, {1, 0, 0}), vm::qrot(q, {0, 1, 0})};
+    float* out[3] = {FRH.f, FRH.l, FRH.u};
+    for (int i = 0; i < 3; i++) {
+        float v[3] = {b[i].x, b[i].y, b[i].z};
+        vm::Vec3 w = body_to_world(v, false);
+        float l = v3len(w);
+        if (!(l > 1e-3f)) return;
+        out[i][0] = w.x / l; out[i][1] = w.y / l; out[i][2] = w.z / l;
+    }
+    FRH.ok = true;
+}
+extern "C" void __cdecl fr_head_apply() {
+    BYTE* pl = (BYTE*)0x1314544;
+    const float* org = (const float*)0x13143C4;
+    if (!FRH.ok) {   // tutto dentro
+        for (int i = 0; i < 4; i++) {
+            float* n = (float*)(pl + i * 0x14);
+            n[0] = 0; n[1] = 0; n[2] = 1; n[3] = -1e9f;
+            pl[i * 0x14 + 0x10] = 3;
+            pl[i * 0x14 + 0x11] = 0;
+        }
+        return;
+    }
+    const float H = 75.0f * 0.0174532925f, V = 70.0f * 0.0174532925f, back = 40.0f;
+    float apex[3];
+    for (int k = 0; k < 3; k++) apex[k] = org[k] - FRH.f[k] * back;
+    const float sh = sinf(H), ch = cosf(H), sv = sinf(V), cv = cosf(V);
+    for (int i = 0; i < 4; i++) {
+        float* n = (float*)(pl + i * 0x14);
+        const float* side = i < 2 ? FRH.l : FRH.u;
+        float s = i < 2 ? sh : sv, c = i < 2 ? ch : cv, sg = (i & 1) ? -1.0f : 1.0f;
+        BYTE bits = 0;
+        for (int k = 0; k < 3; k++) {
+            n[k] = FRH.f[k] * s + sg * side[k] * c;
+            if (n[k] < 0) bits |= (BYTE)(1 << k);
+        }
+        n[3] = n[0] * apex[0] + n[1] * apex[1] + n[2] * apex[2];
+        pl[i * 0x14 + 0x10] = 3;
+        pl[i * 0x14 + 0x11] = bits;
+    }
+}
+extern "C" __declspec(naked) void fr_head_stub() {   // al posto di 0x49BC47: mov eax,[0x1314680]; poi 0x49BC4C
+    __asm {
+        pushad
+        pushfd
+        call fr_head_apply
+        popfd
+        popad
+        mov eax, dword ptr ds:[0x1314680]
+        push 0x49BC4C
+        ret
+    }
+}
+int fr_head_patch() {   // 1 = agganciato ora, 0 = gia' fatto, -1 = codice diverso
+    BYTE* a = (BYTE*)0x49BC47;
+    static const BYTE orig[5] = {0xA1, 0x80, 0x46, 0x31, 0x01};
+    int32_t rel = (int32_t)((uintptr_t)&fr_head_stub - (0x49BC47 + 5));
+    __try {
+        if (a[0] == 0xE9 && *(int32_t*)(a + 1) == rel) return 0;
+        if (memcmp(a, orig, 5) != 0) return -1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
+    DWORD old;
+    if (!VirtualProtect(a, 5, PAGE_EXECUTE_READWRITE, &old)) return -1;
+    a[0] = 0xE9;
+    *(int32_t*)(a + 1) = rel;
+    VirtualProtect(a, 5, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), a, 5);
+    return 1;
+}
+
+void unhook() {
+    hooks_unhook();
+    __try {
+        BYTE* a = (BYTE*)0x49BC47;
+        static const BYTE fr_orig[5] = {0xA1, 0x80, 0x46, 0x31, 0x01};
+        if (a[0] == 0xE9 && *(int32_t*)(a + 1) == (int32_t)((uintptr_t)&fr_head_stub - (0x49BC47 + 5))) write_code(a, fr_orig, 5);
+        static const BYTE t1[6] = {0xDD, 0xD8, 0x83, 0xC4, 0x10, 0xC3};
+        static const BYTE t2[7] = {0xC7, 0x05, 0x78, 0x31, 0xBF, 0x00, 0xF0};
+        a = (BYTE*)0x4D37B2;
+        if (a[0] == 0xE9 && *(int32_t*)(a + 1) == (int32_t)((uintptr_t)&ter_head_stub1 - (0x4D37B2 + 5))) write_code(a, t1, 6);
+        a = (BYTE*)0x4D37C9;
+        if (a[0] == 0xE9 && *(int32_t*)(a + 1) == (int32_t)((uintptr_t)&ter_head_stub2 - (0x4D37C9 + 5))) write_code(a, t2, 7);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+void init() {
+    if (C.cull_head) {
+        int r = fr_head_patch();
+        g_fr_head = r >= 0 ? 1 : 0;
+        logf("mohaa: scarto del gioco dalla testa %s", r > 0 ? "agganciato (in memoria)" : r == 0 ? "gia' agganciato"
+             : "NON agganciato: codice diverso dal previsto (si torna a nocull)");
+    }
+    if (C.nocull && !g_fr_head)
+        logf("mohaa: scarto dei nodi della mappa fuori dalla vista del gioco %s", eng::world_node_cull(false)
+             ? "tolto (in memoria)" : "NON tolto: codice diverso dal previsto");
+    if (C.terrain_nocull) {
+        int r = ter_head_patch();
+        logf("mohaa: terreno: cono e dettaglio dalla testa %s", r > 0 ? "agganciati (in memoria)" : r == 0 ? "gia' agganciati" : "NON agganciati: codice diverso dal previsto");
+    }
+    logf("mohaa: cielo all'infinito %d, mirino %s a %.1f m, impugnatura %.1f %.1f %.1f unita', r_nocull %d",
+         C.sky_infinite, C.crosshair.c_str(), C.crosshair_distance, C.grip[0], C.grip[1], C.grip[2], C.nocull && !g_fr_head);
+}
+
+void on_frame_begin(IDirect3DDevice9*) {
+    g_frame_no++;
+    g_cam_ents.clear();
+    F_last = F;
+    F = Frame{};
+    if (g_weapon_sig_frame != g_weapon_sig && g_weapon_sig_frame) {
+        const Grip* gr = grip_for(g_weapon_sig_frame);
+        static std::vector<int> logged;
+        if (std::find(logged.begin(), logged.end(), g_weapon_sig_frame) == logged.end() && logged.size() < 64) {
+            logged.push_back(g_weapon_sig_frame);
+            int learned = 0;
+            for (auto& ts : g_tex_sig) if (ts.first == g_weapon_tex_frame) learned = ts.second;
+            const Grip* gl = learned ? grip_for(learned) : nullptr;
+            logf("mohaa: arma in mano: firma %d (%s%s)", g_weapon_sig_frame,
+                 gr ? gr->name : gl ? gl->name : "sconosciuta: impugnatura weapon_grip", !gr && gl ? ", riconosciuta dalla texture" : "");
+        }
+    }
+    if (g_weapon_sig_frame) {
+        g_weapon_sig = g_weapon_sig_frame;
+        const Grip* gr = grip_for(g_weapon_sig);
+        int learned = 0;
+        for (auto& ts : g_tex_sig) if (ts.first == g_weapon_tex_frame) learned = ts.second;
+        if (gr && g_weapon_tex_frame && !learned) g_tex_sig.push_back({g_weapon_tex_frame, gr->sig});
+        if (!gr && learned) gr = grip_for(learned);
+        g_cur_grip = gr;
+    }
+    // geometria dell'arma del fotogramma finito -> bocca imparata (solo armi non in tabella: le altre sono misurate)
+    g_geo = g_geo_frame;
+    g_geo_frame = WpnGeo{};
+    g_cur_auto = nullptr;
+    if (g_weapon_tex_frame) {
+        AutoMuzzle* am = nullptr;
+        for (auto& a : g_auto_mz) if (a.tex == g_weapon_tex_frame) am = &a;
+        if (g_geo.ok && g_geo.n_tip > 0 && !RW.frozen) {
+            float t[3] = {g_geo.xmax, g_geo.ty / g_geo.n_tip, g_geo.tz / g_geo.n_tip};
+            float len = g_geo.xmax - g_geo.xmin;
+            if (!am && g_auto_mz.size() < 32) { g_auto_mz.push_back({g_weapon_tex_frame, {t[0], t[1], t[2]}, len, 0}); am = &g_auto_mz.back(); }
+            if (am && am->n < 60) {
+                float k = 1.0f / (am->n + 1);
+                for (int i = 0; i < 3; i++) am->pm[i] += (t[i] - am->pm[i]) * k;
+                am->len += (len - am->len) * k;
+                if (++am->n == 60)
+                    logf("mohaa: arma in mano: bocca della canna imparata dal modello %.1f %.1f %.1f, lunghezza %.0f unita' (%s)",
+                         am->pm[0], am->pm[1], am->pm[2], am->len, g_cur_grip ? g_cur_grip->name : "non in tabella");
+            }
+        }
+        if (am && am->n >= 60) g_cur_auto = am;
+    }
+    if (g_weapon_tex_frame) g_weapon_tex_last = g_weapon_tex_frame;
+    g_weapon_sig_frame = 0;
+    g_weapon_tex_frame = nullptr;
+    VF.frame_worlds.clear();
+    g_have_view = false;
+    g_view_vf = false;
+    read_hands();
+    // mira con la mano in questo fotogramma: in partita (dopo almeno un fotogramma 3D) e con il controller destro
+    bool want = C.aim_hand && C.controllers && eng::ok && g_have_mode && A.frames_2d == 0 && A.no_follow < 45 && !g_vehicle;
+    A.active = want && A.init;
+    // primi 3 secondi dopo l'inizio del corpo: vista, angoli del client e scarto nel log (diagnosi dell'avvio)
+    static int since = -1;
+    if (!A.init) since = -1;
+    else if (++since <= 270 && since % 15 == 0 && eng::viewangles) {
+        vm::Mat4 m;
+        float vy = vf_read(m) ? axes_of(m).yaw : -999;
+        logf("mohaa: (avvio %d) draw del mondo con vista/modo %d/%d, vista %.2f, modo %.2f, cl.viewangles %.2f, scarto %.2f%s, corpo %.2f, mira %s", since, g_vf_n, g_mode_n, vy, axes_of(g_last_mode).yaw, eng::viewangles[1], H.off_yaw, H.have_off ? "" : " (non stimato)", A.body_yaw,
+             A.active ? "attiva" : "spenta");
+    }
+}
+
+int g_gasmask_frame = -100;   // ultimo fotogramma in cui il gioco ha disegnato la maschera antigas
+Target classify(const DrawInfo& d) {
+    g_kind = Kind::Other;
+    g_part.on = false;   // (prima solo piu' avanti: restava acceso dal draw prima nei draw usciti presto, tests\omaha_bianco1)
+    D3DVIEWPORT9 vp;
+    d.dev->GetViewport(&vp);
+    if (!d.perspective || d.shader || d.pretransformed) {
+        // 2D: il mirino del gioco (widget 16x16 al centro) con la mira con la mano non serve (non e' dove va il colpo)
+        IDirect3DSurface9* rt = nullptr;
+        int bw = 800, bh = 600;
+        if (SUCCEEDED(d.dev->GetRenderTarget(0, &rt))) {
+            D3DSURFACE_DESC sd;
+            rt->GetDesc(&sd);
+            bw = (int)sd.Width; bh = (int)sd.Height;
+            rt->Release();
+        }
+        if (is_crosshair_vp(vp, bw, bh)) {
+            F.cross++;
+            if (C.crosshair == "no" || ((C.crosshair == "punto" || C.crosshair == "laser") && A.active)) return Target::Skip;
+            return Target::Hud;
+        }
+        // maschera 2D del binocolo (textures/hud/binocularsoverlay.tga, 256x256 con alfa, 4 quadranti a tutto schermo):
+        // nel visore ci sono gli oculari veri
+        if (C.binoculars && binoc_in_hand()) {
+            IDirect3DBaseTexture9* bt = nullptr;
+            if (SUCCEEDED(d.dev->GetTexture(0, &bt)) && bt) {
+                bool mask = false;
+                if (bt->GetType() == D3DRTYPE_TEXTURE) {
+                    D3DSURFACE_DESC td;
+                    if (SUCCEEDED(((IDirect3DTexture9*)bt)->GetLevelDesc(0, &td)))
+                        mask = td.Width == 256 && td.Height == 256 && td.Format == D3DFMT_A8R8G8B8 && vp.Width >= (DWORD)bw * 3 / 4;
+                }
+                bt->Release();
+                if (mask) return Target::Skip;
+            }
+        }
+        // maschera antigas (textures/hud/gasmask_overlay.tga, 512x256 con alfa, a tutto schermo): fuori dal pannello
+        // HUD, disegnata negli occhi attaccata al visore (draw_gasmask)
+        if (C.gasmask_fov > 0 && d.prims <= 2 && vp.Width >= (DWORD)bw * 3 / 4 && vp.Height >= (DWORD)bh * 3 / 4) {
+            IDirect3DBaseTexture9* bt = nullptr;
+            bool mask = false;
+            if (SUCCEEDED(d.dev->GetTexture(0, &bt)) && bt) {
+                if (bt->GetType() == D3DRTYPE_TEXTURE) {
+                    D3DSURFACE_DESC td;
+                    if (SUCCEEDED(((IDirect3DTexture9*)bt)->GetLevelDesc(0, &td)))
+                        mask = td.Width == 512 && td.Height == 256 && td.Format == D3DFMT_A8R8G8B8;
+                }
+                bt->Release();
+            }
+            if (mask) { g_gasmask_frame = g_frame_no; return Target::Skip; }
+        }
+        F.hud++;
+        return Target::Auto;
+    }
+    d.dev->GetTransform(D3DTS_VIEW, &g_draw_view);
+    mg_learn_world_model(d);
+    // vista del fotogramma dalla memoria del renderer gia' dal primo draw 3D: il cielo viene disegnato prima del mondo
+    // e senza la vista non avrebbe la correzione del corpo (body_transform), cioe' seguirebbe la mira della mano
+    if (!g_have_view) {
+        vm::Mat4 m;
+        take_frame_view();
+    }
+    if (vp.MinZ >= 0.99f) {
+        if (!g_have_view && g_have_mode) { g_view = g_last_mode; g_have_view = true; }
+        F.sky++;
+        if (C.sky_infinite) g_kind = Kind::Sky;
+        return Target::Eyes;
+    }
+    if (vp.MaxZ <= 0.31f) {
+        F.weapon++;
+        g_kind = Kind::Weapon;
+        // appena saliti il gioco mette l'arma dove guardava la vista ("usa" guarda il perno: in orizzontale) e la
+        // porta dove la vogliono le mani in qualche fotogramma: intanto non la si disegna (sembrava saltare via
+        // dalle mani e tornare, tests\mgr4)
+        if (mg_mounted() && MG.have_tgt && MG.mount_frames < 90 &&
+            (fabsf(wrap180(MG.yaw - MG.tgt_yaw)) > 4 || fabsf(MG.pitch - MG.tgt_pitch) > 4))
+            return Target::Skip;
+        mg_fix_view_model(d);
+        // manica (216 vertici): il modello del braccio e' rigido con l'arma, e con l'arma nella mano puntata in giu'
+        // la manica sale verso la faccia e copre la vista (tests\giu2): la si nasconde
+        if (d.verts == 216 && C.sleeve_hide > 0 && A.active && g_hand_ok[1] && !mg_mounted()) {
+            const st::HandInfo& h = g_hand[1];
+            vm::Vec3 f = vm::qrot(vm::Quat{h.q[0], h.q[1], h.q[2], h.q[3]}, {0, 0, 1});
+            if (f.y < -sinf(C.sleeve_hide * RAD)) return Target::Skip;
+        }
+        // firma dell'arma: draw grandi (le fiammate dello sparo, 4-24 vertici, non contano), mani e maniche escluse
+        if (d.verts >= 100 && d.verts != 720 && d.verts != 722 && d.verts != 216) {
+            // ricarica del Garand: il caricatore (295/263 vertici, altra texture) si disegna PRIMA del fucile; con la sua
+            // trasformazione e la sua texture il fucile finiva fuori posto e l'arma non era riconosciuta (firma 1129/1097:
+            // due mani lasciate e riprese storte, prova dell'utente; tests\rcg2). Se arriva un draw con una texture gia'
+            // imparata (il corpo di un'arma) dopo uno sconosciuto, comanda lui.
+            IDirect3DBaseTexture9* dt = nullptr;
+            if (d.dev && SUCCEEDED(d.dev->GetTexture(0, &dt)) && dt) dt->Release();
+            auto known_tex = [](IDirect3DBaseTexture9* t) {
+                for (auto& ts : g_tex_sig) if (ts.first == t) return true;
+                return false;
+            };
+            if (g_weapon_sig_frame && dt && dt != g_weapon_tex_frame && known_tex(dt) && !known_tex(g_weapon_tex_frame) && d.dev) {
+                D3DMATRIX w;
+                d.dev->GetTransform(D3DTS_WORLD, &w);
+                g_wpn_W = vm::Mat4::from(&w._11);
+                g_weapon_tex_frame = dt;
+                g_geo_frame = WpnGeo{};
+            }
+            if (!g_weapon_sig_frame && d.dev) {   // primo draw dell'arma: la sua trasformazione
+                D3DMATRIX w, v;
+                d.dev->GetTransform(D3DTS_WORLD, &w);
+                g_wpn_W = vm::Mat4::from(&w._11);
+                g_wpn_V = vm::Mat4::from(&g_draw_view._11);
+                g_have_wpn_W = true;
+                g_wpn_W_frame = g_frame_no;
+                if (getenv("PCVR_BOB_LOG") && g_frame_no % 3 == 0)
+                    logf("mohaa: (prova) arma: posizione %.2f %.2f %.2f", g_wpn_W.m[3][0], g_wpn_W.m[3][1], g_wpn_W.m[3][2]);
+            }
+            g_weapon_sig_frame += (int)d.verts;
+            if (getenv("PCVR_WPN_LOG") && g_frame_no % 30 == 0 && d.dev) {
+                IDirect3DBaseTexture9* t = nullptr;
+                d.dev->GetTexture(0, &t);
+                if (t) t->Release();
+                logf("mohaa: (prova) draw dell'arma: %u vertici, texture %p, firma finora %d", d.verts, (void*)t, g_weapon_sig_frame);
+            }
+            weapon_geometry(d);
+            if (!g_weapon_tex_frame && d.dev) {
+                IDirect3DBaseTexture9* t = nullptr;
+                if (SUCCEEDED(d.dev->GetTexture(0, &t)) && t) { g_weapon_tex_frame = t; t->Release(); }
+            }
+        }
+        return Target::EyesNear;
+    }
+    F.world++;
+    g_kind = Kind::World;
+    D3DMATRIX w;
+    d.dev->GetTransform(D3DTS_WORLD, &w);
+    vm::Mat4 W = vm::Mat4::from(&w._11);
+    if (VF.frame_worlds.size() < 512) VF.frame_worlds.push_back(W);
+    if ((g_collect_ents || g_cam_log_on) && g_have_view) {   // entita' traslate (carrozza del treno): vedi g_cam_ents
+        vm::Mat4 E = W * rigid_inverse(g_view);
+        bool rot_id = fabsf(E.m[0][0] - 1) < 1e-3f && fabsf(E.m[1][1] - 1) < 1e-3f && fabsf(E.m[2][2] - 1) < 1e-3f;
+        float tl = sqrtf(E.m[3][0] * E.m[3][0] + E.m[3][1] * E.m[3][1] + E.m[3][2] * E.m[3][2]);
+        if (rot_id && tl > 1) {
+            bool found = false;
+            for (auto& c : g_cam_ents)
+                if (fabsf(c.p.x - E.m[3][0]) < 0.01f && fabsf(c.p.y - E.m[3][1]) < 0.01f && fabsf(c.p.z - E.m[3][2]) < 0.01f) { c.n++; found = true; break; }
+            if (!found && g_cam_ents.size() < 32) g_cam_ents.push_back({vm::Vec3{E.m[3][0], E.m[3][1], E.m[3][2]}, 1});
+        }
+    }
+    mg_fix_tracer(d);
+    bev_check(W);
+    // vista del fotogramma: dalla memoria del renderer (se trovata), altrimenti quella dell'ultimo fotogramma
+    if (!g_have_view) {
+        vm::Mat4 m;
+        take_frame_view();
+    }
+    // vista di ripiego: al primo draw che usa la vista in memoria come WORLD (il BSP) la si prende subito, nello stesso
+    // fotogramma (i draw prima, pochi modelli, restano col ripiego)
+    if (g_have_view && !g_view_vf && g_vf_trusted) {
+        vm::Mat4 m;
+        if (vf_read_view(m) && same12(&m.m[0][0], &W.m[0][0])) {
+            g_view = m;
+            g_view_vf = true;
+            static int said = 0;
+            if (said++ < 5) logf("mohaa: vista presa dalla memoria al draw %d del fotogramma (prima: ripiego)", d.index);
+        }
+    }
+    // particelle: piu' quadrati rivolti alla telecamera del gioco
+    g_part.on = false;
+    // (WORLD diversa dalla vista come i billboard: il mondo del BSP no; vertici che una volta non passano: mai, come
+    // sprite_check_known: un modello guardato di fronte per caso resterebbe fermo)
+    // solo effetti trasparenti (fusione accesa, profondita' non scritta: bolle, schizzi, fumo): alberi (autosprite2,
+    // alfa con profondita') e porte restano al loro posto. Anche un quadrato solo (bolla singola, parallel_oriented col
+    // suo rollio: col girare attorno a un lato dei billboard veniva storta)
+    DWORD p_blend = 0, p_zw = 1;
+    if (d.dev) { d.dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &p_blend); d.dev->GetRenderState(D3DRS_ZWRITEENABLE, &p_zw); }
+    if (C.sprites && pcvr::gl_last_positions && p_blend && !p_zw && d.verts >= 4 && d.verts <= 4096 && g_have_view &&
+        !same12(&g_view.m[0][0], &W.m[0][0])) {
+        const float (*xyz)[3] = nullptr;
+        int n = pcvr::gl_last_positions(&xyz);
+        uint64_t k = n >= 4 ? quad_key(xyz) ^ (uint64_t)n : 0;
+        bool known_no = !getenv("PCVR_PART_NOCACHE") && g_not_part.count(k) != 0;
+        bool ok = !known_no && n == (int)d.verts && particle_check(W, xyz, n);
+        if (getenv("PCVR_PART_LOG") && g_frame_no % 200 == 0 && d.verts <= 64 && n >= 4) {
+            vm::Vec3 c[4];
+            for (int i = 0; i < 4; i++) {
+                const float* p = xyz[i];
+                for (int j = 0; j < 3; j++) (&c[i].x)[j] = p[0] * W.m[0][j] + p[1] * W.m[1][j] + p[2] * W.m[2][j] + W.m[3][j];
+            }
+            vm::Vec3 e01 = v3sub(c[1], c[0]), e12 = v3sub(c[2], c[1]);
+            vm::Vec3 nn = v3cross(e01, e12);
+            logf("mohaa: (prova) particelle? verts %u, posizioni %d, gia' no %d, ok %d; quad 0: lati %.2f %.2f, para %.3f, nz %.3f; v0 %.1f %.1f %.1f",
+                 d.verts, n, (int)known_no, (int)ok, v3len(e01), v3len(e12), v3len(v3sub(v3add(c[0], c[2]), v3add(c[1], c[3]))),
+                 v3len(nn) > 0 ? nn.z / v3len(nn) : 0.0f, xyz[0][0], xyz[0][1], xyz[0][2]);
+        }
+        if (!ok && !known_no && n == (int)d.verts) {
+            if (g_not_part.size() > 8192) g_not_part.clear();
+            g_not_part.insert(k);
+        }
+        if (ok && getenv("PCVR_PART_LOG") && g_frame_no % 100 == 0) {
+            vm::Vec3 c{0, 0, 0}; float smax = 0;
+            for (int i = 0; i < n; i++) {
+                vm::Vec3 v;
+                for (int j = 0; j < 3; j++) (&v.x)[j] = xyz[i][0] * W.m[0][j] + xyz[i][1] * W.m[1][j] + xyz[i][2] * W.m[2][j] + W.m[3][j];
+                c = v3add(c, v3scale(v, 1.0f / n));
+            }
+            for (int i = 1; i < 4; i++) smax = (std::max)(smax, v3len(v3sub(vm::Vec3{xyz[i][0], xyz[i][1], xyz[i][2]}, vm::Vec3{xyz[0][0], xyz[0][1], xyz[0][2]})));
+            DWORD sb = 0, db = 0; d.dev->GetRenderState(D3DRS_SRCBLEND, &sb); d.dev->GetRenderState(D3DRS_DESTBLEND, &db);
+            logf("mohaa: (prova) particelle girate: draw %d, %d quadrati, lato %.0f, centro %.0f %.0f %.0f, fusione %u %u, prims %u", d.index, n / 4, smax, c.x, c.y, c.z, sb, db, d.prims);
+        }
+        if (ok) {
+            g_part.on = true; g_part.n = n; g_part.W = W;
+            F.sprites++;
+            static int said = 0;
+            if (said++ < 5) logf("mohaa: particelle rivolte alla telecamera del gioco (%d quadrati): girate verso gli occhi", n / 4);
+            static int tot = 0;
+            if (++tot % 5000 == 0) logf("mohaa: particelle girate verso gli occhi: %d draw finora", tot);
+        }
+    }
+    // billboard: 4 vertici, WORLD diversa dalla vista (modello con la sua posizione)
+    if (!g_part.on && C.sprites && pcvr::gl_last_positions && d.verts == 4 && g_have_view && !same12(&g_view.m[0][0], &W.m[0][0])) {
+        const float (*xyz)[3] = nullptr;
+        if (pcvr::gl_last_positions(&xyz) == 4 && sprite_check_known(W, xyz)) {
+            g_kind = Kind::Sprite;
+            g_spr.world = w;
+            F.sprites++;
+        }
+    }
+    // verifica dei posti trovati per la matrice di vista
+    if (!VF.addr && !VF.cand.empty()) {
+        VF.world_draws++;
+        for (size_t i = 0; i < VF.cand.size(); i++)
+            if (same12((const float*)VF.cand[i], &W.m[0][0])) VF.hits[i]++;
+    }
+    return Target::Eyes;
+}
+
+// Braccia divise a due mani (arm_split). Il modello delle mani (720/722 vertici, maniche 216) e' rigido con il fucile:
+// tenendo ferma la destra e girando il fucile con la sinistra la mano e l'avambraccio destri disegnati giravano
+// (l'utente). Lo si disegna in tre passate con piani di ritaglio nello spazio della telecamera del gioco (dove sono
+// i vertici dopo WORLD: QindieGL mette tutta la modelview in WORLD).
+// - Mani: direzione w (entro 40 gradi dalla canna) con il vuoto piu' grande fra i vertici (meta' centrale): taglio cs
+//   in mezzo al vuoto, mano destra = w.p < cs. Solo lungo la canna il vuoto era 4,4 (Garand), 1,6 (MP40), 0,8
+//   (Thompson); con w inclinata 6,5 / 5,1 / 2,5, sempre 362 vertici nella mano destra (tests\arma2/arma3/arm_tom).
+// - Maniche dietro il taglio: lungo l = destra della telecamera c'e' un vuoto di 6-9 unita' fra il braccio sinistro e
+//   il destro: ct a meta' fra il suo inizio e il bordo sinistro della mano destra.
+// Passata 0 (mano vera): w.p <= cs e l.p >= ct; 1 (fucile): w.p >= cs; 2 (fucile, braccio sinistro): w.p <= cs, l.p <= ct.
+struct ArmSplit {
+    bool on = false;          // draw corrente diviso (deciso in eye_passes)
+    bool set = false;         // piani cambiati: da rimettere in after_eyes
+    DWORD en_save = 0;
+    float pl_save[2][4] = {};
+    float w[3], l[3];
+    float cs = 0, ct = 0;     // tagli (unita', telecamera del gioco)
+    float rh_tmin = 0;        // bordo sinistro (l.p) della mano destra
+    int cut_frame = -1000;    // fotogramma dei tagli (dal draw delle mani; le maniche vengono dopo)
+    int th = -1, ph = 0;      // direzione trovata (gradi dalla canna, giro attorno): si ricerca ogni 60 fotogrammi
+    int search_frame = -1000;
+} AS;
+
+// vertici del draw in corso nello spazio della telecamera del gioco
+bool draw_points(const DrawInfo& d, std::vector<vm::Vec3>& out) {
+    out.clear();
+    if (!pcvr::gl_last_positions || !d.dev) return false;
+    const float (*xyz)[3] = nullptr;
+    int n = pcvr::gl_last_positions(&xyz);
+    if (n < 100 || !xyz) return false;
+    D3DMATRIX w;
+    d.dev->GetTransform(D3DTS_WORLD, &w);
+    vm::Mat4 W = vm::Mat4::from(&w._11);
+    out.reserve(n);
+    for (int i = 0; i < n; i++) {
+        const float* v = xyz[i];
+        if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2])) return false;
+        out.push_back({v[0] * W.m[0][0] + v[1] * W.m[1][0] + v[2] * W.m[2][0] + W.m[3][0],
+                       v[0] * W.m[0][1] + v[1] * W.m[1][1] + v[2] * W.m[2][1] + W.m[3][1],
+                       v[0] * W.m[0][2] + v[1] * W.m[1][2] + v[2] * W.m[2][2] + W.m[3][2]});
+    }
+    return true;
+}
+
+// vuoto piu' grande fra i valori ordinati (fra i e i+1, i nella meta' centrale)
+float mid_gap(std::vector<float>& v, int& at) {
+    std::sort(v.begin(), v.end());
+    int n = (int)v.size();
+    float g = 0;
+    at = -1;
+    for (int i = n / 4; i < n * 3 / 4 && i + 1 < n; i++)
+        if (v[i + 1] - v[i] > g) { g = v[i + 1] - v[i]; at = i; }
+    return g;
+}
+
+bool arm_split_hands(const DrawInfo& d, vm::Vec3 a, vm::Vec3 l) {
+    static std::vector<vm::Vec3> P;
+    static std::vector<float> s;
+    if (!draw_points(d, P)) return false;
+    vm::Vec3 u = v3norm(v3cross(a, vm::Vec3{1, 0, 0})), v = v3cross(a, u);
+    auto dir = [&](int th, int ph) {
+        float t = th * RAD, p = ph * RAD;
+        return v3add(v3scale(a, cosf(t)), v3scale(v3add(v3scale(u, cosf(p)), v3scale(v, sinf(p))), sinf(t)));
+    };
+    auto gap_of = [&](vm::Vec3 w, int& at) {
+        s.resize(P.size());
+        for (size_t i = 0; i < P.size(); i++) s[i] = dot(P[i], w);
+        return mid_gap(s, at);
+    };
+    int at = -1;
+    float gap = 0;
+    if (AS.th >= 0) gap = gap_of(dir(AS.th, AS.ph), at);
+    if (AS.th < 0 || gap < 1.5f || g_frame_no - AS.search_frame >= 60) {
+        AS.search_frame = g_frame_no;
+        float best = -1;
+        for (int th = 0; th <= 40; th += 5)
+            for (int ph = 0; ph < 360; ph += (th ? 15 : 360)) {
+                int a2;
+                float g = gap_of(dir(th, ph), a2);
+                if (g > best + 0.05f) { best = g; AS.th = th; AS.ph = ph; }
+            }
+        gap = gap_of(dir(AS.th, AS.ph), at);
+    }
+    static int n_bad = 0;
+    if (at < 0 || gap < 1.5f) {
+        if (n_bad++ < 3) logf("mohaa: due mani: mani del modello non separabili (vuoto %.1f unita'): braccia col fucile", gap);
+        return false;
+    }
+    vm::Vec3 w = dir(AS.th, AS.ph);
+    AS.cs = (s[at] + s[at + 1]) / 2;
+    AS.rh_tmin = 1e9f;
+    int nr = 0;
+    for (auto& p : P) if (dot(p, w) < AS.cs) { AS.rh_tmin = (std::min)(AS.rh_tmin, dot(p, l)); nr++; }
+    AS.ct = AS.rh_tmin - 0.5f;
+    AS.w[0] = w.x; AS.w[1] = w.y; AS.w[2] = w.z;
+    AS.cut_frame = g_frame_no;
+    static int n_log = 0;
+    if (n_log++ < 2)
+        logf("mohaa: due mani: braccio destro con la mano vera, il resto col fucile (mano destra %d vertici su %d, vuoto %.1f "
+             "unita', taglio a %d gradi dalla canna)", nr, (int)P.size(), gap, AS.th);
+    return true;
+}
+
+bool arm_split_sleeves(const DrawInfo& d, vm::Vec3 l) {
+    static std::vector<vm::Vec3> P;
+    static std::vector<float> t;
+    if (!draw_points(d, P)) return false;
+    vm::Vec3 w{AS.w[0], AS.w[1], AS.w[2]};
+    t.clear();
+    for (auto& p : P) if (dot(p, w) <= AS.cs) t.push_back(dot(p, l));
+    if (t.size() < 20) return false;
+    std::sort(t.begin(), t.end());
+    float g = 0, lo = 0, hi = 0;
+    for (size_t i = 0; i + 1 < t.size(); i++)
+        if (t[i + 1] - t[i] > g && t[i] < AS.rh_tmin) { g = t[i + 1] - t[i]; lo = t[i]; hi = t[i + 1]; }
+    if (g < 1.5f) return false;
+    AS.ct = (lo + (std::min)(hi, AS.rh_tmin)) / 2;
+    return true;
+}
+
+int eye_passes(const DrawInfo& d) {
+    AS.on = false;
+    if (g_kind != Kind::Weapon || !(d.verts == 720 || d.verts == 722 || d.verts == 216)) return 1;
+    if (!C.arm_split || !A.active || !g_hand_ok[1] || !g_have_view || mg_mounted() || TW.sup <= 0) return 1;
+    if (!g_have_wpn_W || g_frame_no - g_wpn_W_frame > 0) return 1;   // fucile non ancora disegnato in questo fotogramma
+    const float* q0 = TW.q_real; const float* q1 = g_hand[1].q;
+    float dq = fabsf(q0[0] * q1[0] + q0[1] * q1[1] + q0[2] * q1[2] + q0[3] * q1[3]);
+    if (dq > 0.99999f) return 1;   // stessa posa (meno di ~0,5 gradi): niente da dividere
+    vm::Vec3 a = v3norm(vm::Vec3{g_wpn_W.m[0][0], g_wpn_W.m[0][1], g_wpn_W.m[0][2]});
+    vm::Vec3 l = v3sub(vm::Vec3{1, 0, 0}, v3scale(a, a.x));
+    if (v3len(l) < 0.3f) return 1;
+    l = v3norm(l);
+    if (d.verts != 216) { if (!arm_split_hands(d, a, l)) return 1; }
+    else if (AS.cut_frame != g_frame_no || !arm_split_sleeves(d, l)) return 1;
+    AS.l[0] = l.x; AS.l[1] = l.y; AS.l[2] = l.z;
+    AS.on = true;
+    return 3;
+}
+
+void arm_split_planes(IDirect3DDevice9* dev, int pass) {
+    if (!AS.set) {
+        dev->GetRenderState(D3DRS_CLIPPLANEENABLE, &AS.en_save);
+        for (int i = 0; i < 2; i++) dev->GetClipPlane(i, AS.pl_save[i]);
+        AS.set = true;
+    }
+    // piano (n, d): si tiene n.p + d >= 0
+    float back[4] = {-AS.w[0], -AS.w[1], -AS.w[2], AS.cs};     // w.p <= cs
+    float front[4] = {AS.w[0], AS.w[1], AS.w[2], -AS.cs};      // w.p >= cs
+    float right[4] = {AS.l[0], AS.l[1], AS.l[2], -AS.ct};      // l.p >= ct
+    float left[4] = {-AS.l[0], -AS.l[1], -AS.l[2], AS.ct};     // l.p <= ct
+    if (pass == 0) { dev->SetClipPlane(0, back); dev->SetClipPlane(1, right); dev->SetRenderState(D3DRS_CLIPPLANEENABLE, 3); }
+    else if (pass == 1) { dev->SetClipPlane(0, front); dev->SetRenderState(D3DRS_CLIPPLANEENABLE, 1); }
+    else { dev->SetClipPlane(0, back); dev->SetClipPlane(1, left); dev->SetRenderState(D3DRS_CLIPPLANEENABLE, 3); }
+}
+
+// Pistola in mano (richiesta dell'utente): il braccio sinistro del gioco non si disegna. Fermo sta 60 cm sotto la
+// mano destra, ma nella ricarica la mano sinistra sale sulla pistola e si vede (tests\pistsx21). Un piano di taglio
+// non basta (nella ricarica le mani si toccano): i vertici del braccio sinistro si schiacciano in un punto nel
+// buffer dei vertici di QindieGL (vertice i del draw = i * passo dall'inizio, base -primo), triangoli degeneri.
+// - Mani (722 vertici): due blocchi, sinistra 360 e destra 362, in ordine che cambia fra un fotogramma e l'altro;
+//   coordinate di texture uguali all'inizio di ogni blocco: se il vertice 360 ha quelle del vertice 0 la sinistra
+//   e' prima (0..359), se le ha il 362 e' dopo (362..721).
+// - Maniche (216): 108 vertici per braccio intercalati in un ordine fisso; lo schema si impara con la pistola ferma
+//   (vuoto di 7 unita' lungo x fra le due maniche nello spazio della telecamera del gioco) e vale anche nella ricarica.
+std::vector<char> g_left_sleeve;          // 216 valori: 1 = vertice della manica sinistra (vuoto finche' non imparato)
+
+void pistol_learn_sleeve(const DrawInfo& d) {
+    std::vector<vm::Vec3> pts;
+    if (!draw_points(d, pts) || pts.size() != 216) return;
+    std::vector<float> x;
+    for (auto& q : pts) x.push_back(q.x);
+    std::vector<float> xs = x;
+    std::sort(xs.begin(), xs.end());
+    float g = 0, c = 0;
+    for (size_t i = 0; i + 1 < xs.size(); i++)
+        if (xs[i + 1] - xs[i] > g) { g = xs[i + 1] - xs[i]; c = 0.5f * (xs[i] + xs[i + 1]); }
+    if (g < 5) return;
+    std::vector<char> m(216);
+    int n = 0;
+    for (int i = 0; i < 216; i++) n += (m[i] = x[i] < c ? 1 : 0);
+    if (n != 108) return;
+    if (g_left_sleeve != m) logf("mohaa: pistola: manica sinistra riconosciuta (108 vertici su 216, vuoto %.1f unita')", g);
+    g_left_sleeve = m;
+}
+
+void pistol_hide_left_arm(const DrawInfo& d) {
+    static int frame = -1, idx = -1;
+    if (frame == g_frame_no && idx == d.index) return;   // una volta per draw (vale per tutti e due gli occhi)
+    frame = g_frame_no; idx = d.index;
+    if (d.verts == 216) pistol_learn_sleeve(d);
+    if (d.verts == 216 && g_left_sleeve.size() != 216) return;
+    IDirect3DVertexBuffer9* vb = nullptr;
+    UINT off = 0, stride = 0;
+    if (FAILED(d.dev->GetStreamSource(0, &vb, &off, &stride)) || !vb) return;
+    BYTE* p = nullptr;
+    static int said = 0;
+    if (stride >= 24 && SUCCEEDED(vb->Lock(off, d.verts * stride, (void**)&p, D3DLOCK_NOOVERWRITE)) && p) {
+        int lo = -1, hi = -1;   // mani: blocco sinistro
+        if (d.verts == 722) {
+            const float* t0 = (const float*)(p + 16);
+            const float* t360 = (const float*)(p + 360 * stride + 16);
+            const float* t362 = (const float*)(p + 362 * stride + 16);
+            if (t360[0] == t0[0] && t360[1] == t0[1]) { lo = 0; hi = 360; }
+            else if (t362[0] == t0[0] && t362[1] == t0[1]) { lo = 362; hi = 722; }
+            else if (said++ < 3) logf("mohaa: pistola: mani senza i due blocchi attesi (360/362): braccio sinistro lasciato");
+        }
+        float k[3] = {0, 0, 0};
+        bool have = false;
+        for (unsigned i = 0; i < d.verts; i++) {
+            bool left = d.verts == 722 ? ((int)i >= lo && (int)i < hi) : g_left_sleeve[i] != 0;
+            if (!left) continue;
+            float* v = (float*)(p + i * stride);
+            if (!have) { k[0] = v[0]; k[1] = v[1]; k[2] = v[2]; have = true; }
+            else { v[0] = k[0]; v[1] = k[1]; v[2] = k[2]; }
+        }
+        vb->Unlock();
+    }
+    vb->Release();
+}
+
+void on_eye(const DrawInfo& d, const EyeInfo& e) {
+    if (g_kind == Kind::Weapon && C.pistol_hide_left && (d.verts == 722 || d.verts == 216) && !mg_mounted() &&
+        pistol_in_hand_now())
+        pistol_hide_left_arm(d);
+    if (g_kind == Kind::World) { L.world_q = e.proj[10]; L.world_r = e.proj[14]; L.have_qr = true; }
+    if (g_kind == Kind::Weapon && e.eye == 0 && C.crosshair == "laser" && A.active) {
+        // pixel dell'arma segnati nello stencil (bit 0x80): il laser non li conta (se il gioco non usa lo stencil qui)
+        // solo i draw che scrivono la profondita' (il modello): fumo e fiammata dello sparo no (coprirebbero il raggio)
+        DWORD en = 0, zw = 0;
+        d.dev->GetRenderState(D3DRS_STENCILENABLE, &en);
+        d.dev->GetRenderState(D3DRS_ZWRITEENABLE, &zw);
+        if (!en && zw) {
+            for (int i = 0; i < 7; i++) d.dev->GetRenderState(ST_STATES[i], &L.st_save[i]);
+            d.dev->SetRenderState(D3DRS_STENCILENABLE, TRUE);
+            d.dev->SetRenderState(D3DRS_STENCILFUNC, D3DCMP_ALWAYS);
+            d.dev->SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_REPLACE);
+            d.dev->SetRenderState(D3DRS_STENCILFAIL, D3DSTENCILOP_KEEP);
+            d.dev->SetRenderState(D3DRS_STENCILZFAIL, D3DSTENCILOP_KEEP);
+            d.dev->SetRenderState(D3DRS_STENCILREF, 0x80);
+            d.dev->SetRenderState(D3DRS_STENCILWRITEMASK, 0x80);
+            L.st_set = true;
+        }
+    }
+    vm::Mat4 flip = vm::Mat4::identity();
+    flip.m[2][2] = -1;   // telecamera OpenGL (destrorsa) -> sinistrorsa, come fa il nucleo
+    vm::Mat4 gv = vm::Mat4::from(&g_draw_view._11);
+    if (g_kind == Kind::Sky) {
+        vm::Mat4 E = vm::Mat4::from(e.eye_view);
+        E.m[3][0] = E.m[3][1] = E.m[3][2] = 0;   // solo la rotazione della testa
+        vm::Mat4 v = gv * flip * E;
+        d.dev->SetTransform(D3DTS_VIEW, (const D3DMATRIX*)v.m);
+    }
+    if (g_part.on && e.eye == 0 && e.pass == 0) {
+        // verso la testa (occhio sinistro: 3 cm di differenza, niente da rifare fra i due occhi)
+        vm::Mat4 Ei = rigid_inverse(vm::Mat4::from(e.eye_view));
+        particle_face(d.dev, vm::Vec3{Ei.m[3][0], Ei.m[3][1], -Ei.m[3][2]}, v3norm(vm::Vec3{Ei.m[1][0], Ei.m[1][1], -Ei.m[1][2]}));
+    }
+    if (g_kind == Kind::Sky) {
+        // (gia' fatto sopra)
+    } else if (g_kind == Kind::Sprite) {
+        // occhio nello spazio della telecamera del gioco: E porta da quello (sinistrorso, dopo flip) all'occhio
+        vm::Mat4 Ei = rigid_inverse(vm::Mat4::from(e.eye_view));
+        vm::Vec3 eye{Ei.m[3][0], Ei.m[3][1], -Ei.m[3][2]};
+        const vm::Vec3& a = g_spr.axis;
+        vm::Vec3 dp = v3sub(g_spr.ctr, eye);
+        dp = v3sub(dp, v3scale(a, dot(dp, a)));
+        float l = v3len(dp);
+        if (l > 1e-3f) {
+            dp = v3scale(dp, 1 / l);
+            float ang = atan2f(dot(a, v3cross(g_spr.fp, dp)), dot(g_spr.fp, dp));
+            vm::Mat4 r = vm::translation(v3scale(g_spr.ctr, -1)) * vm::rotation(vm::quat_axis(a.x, a.y, a.z, ang)) *
+                         vm::translation(g_spr.ctr);
+            vm::Mat4 nw = vm::Mat4::from(&g_spr.world._11) * r;
+            d.dev->SetTransform(D3DTS_WORLD, (const D3DMATRIX*)nw.m);
+        }
+    } else if (g_kind == Kind::Weapon && tank_on() && g_have_view) {
+        // carro: il modello "arma" e' il portello della torretta, disegnato attorno alla telecamera del gioco (2 m davanti
+        // al perno): lo si mette attorno agli occhi, che stanno sul perno (gira con la torretta)
+        vm::Mat4 bf = body_full(g_view), b0 = bf;
+        b0.m[3][0] = b0.m[3][1] = b0.m[3][2] = 0;
+        vm::Mat4 v = gv * flip * b0 * rigid_inverse(bf) * vm::Mat4::from(e.eye_view);
+        d.dev->SetTransform(D3DTS_VIEW, (const D3DMATRIX*)v.m);
+    } else if (g_kind == Kind::Weapon && A.active && g_hand_ok[1] && g_have_view && !mg_mounted() && !tank_on()) {
+        // (sulla mitragliatrice fissa il modello resta dove lo mette il gioco: sull'arma, non nella mano)
+        // arma nella mano destra: telecamera del gioco -> impugnatura all'origine -> posa del controller (spazio del
+        // corpo) -> occhio (eye_view comprende body_transform: la si toglie)
+        float upm = cfg().vr_units_per_meter;
+        const st::HandInfo& h = g_hand[1];
+        const Grip* gr = g_cur_grip;
+        float gx = gr ? gr->x : C.grip[0], gy = gr ? gr->y : C.grip[1], gz = gr ? gr->z : C.grip[2];
+        float gp = gr ? gr->pitch : C.grip_pitch;
+        vm::Mat4 g = vm::Mat4::identity();
+        float s = C.weapon_scale;
+        g.m[0][0] = g.m[1][1] = g.m[2][2] = s;
+        g.m[3][0] = -gx * s; g.m[3][1] = -gy * s; g.m[3][2] = -gz * s;
+        // canna del modello inclinata di gp in su: la si riporta in orizzontale (rotazione attorno a x, + = punta in giu')
+        vm::Mat4 tilt = vm::rotation(vm::quat_axis(0, 1, 0, grip_yaw(gr) * RAD)) * vm::rotation(vm::quat_axis(1, 0, 0, gp * RAD));
+        tilt = tilt * vm::translation(vm::Vec3{-g_grip_off[0] * s, -g_grip_off[1] * s, -g_grip_off[2] * s});
+        vm::Quat hq{h.q[0], h.q[1], h.q[2], h.q[3]};
+        if (AS.on) {
+            // a due mani il modello delle braccia (rigido con l'arma) e' diviso: il braccio destro resta con la mano
+            // vera (passata 0), mano sinistra e resto del braccio sinistro col fucile (1: davanti, 2: a sinistra)
+            if (e.pass == 0) hq = vm::Quat{TW.q_real[0], TW.q_real[1], TW.q_real[2], TW.q_real[3]};
+            arm_split_planes(d.dev, e.pass);
+        }
+        vm::Mat4 hand = vm::pose_matrix(hq, vm::Vec3{h.p[0] * upm, h.p[1] * upm, h.p[2] * upm});
+        vm::Mat4 bi = rigid_inverse(body_full(g_view));
+        vm::Mat4 v = gv * flip * g * tilt * hand * bi * vm::Mat4::from(e.eye_view);
+        d.dev->SetTransform(D3DTS_VIEW, (const D3DMATRIX*)v.m);
+    }
+}
+
+void after_eyes(const DrawInfo& d) {
+    if (AS.set) {
+        d.dev->SetRenderState(D3DRS_CLIPPLANEENABLE, AS.en_save);
+        for (int i = 0; i < 2; i++) d.dev->SetClipPlane(i, AS.pl_save[i]);
+        AS.set = false;
+    }
+    AS.on = false;
+    if (L.st_set) {
+        for (int i = 0; i < 7; i++) d.dev->SetRenderState(ST_STATES[i], L.st_save[i]);
+        L.st_set = false;
+    }
+    if (g_kind == Kind::Sprite) d.dev->SetTransform(D3DTS_WORLD, &g_spr.world);
+}
+
+bool body_transform(float m[16]) {
+    if (!g_have_view) return false;
+    // il gioco comanda la vista (scala presa dall'alto, telecamere): l'orizzonte resta dritto, si segue solo la sua
+    // imbardata (prima la correzione si spegneva e il mondo restava inclinato come la vista del gioco)
+    if (!A.active && A.init && (A.no_follow >= 45 || g_vehicle)) A.body_yaw = axes_of(g_view).yaw;
+    else if (!A.active) return false;
+    vm::Mat4 b = body_full(g_view);
+    memcpy(m, &b.m[0][0], sizeof(float) * 16);
+    return true;
+}
+
+float depth_scale(const DrawInfo&) { return 1.0f; }
+
+void before_present(IDirect3DDevice9* dev) { opt_draw(dev); }
+
+// prova (PCVR_SPAWN_LOG): posizione del giocatore (entita' 0, +0x14) per capire il secondo "incontrollabile" dopo la morte
+bool spawn_probe(float o[4]) {
+    HMODULE gm = GetModuleHandleA("gamex86.dll");
+    if (!gm) return false;
+    const BYTE* gl = (const BYTE*)gm + 0x215718;
+    __try {
+        const BYTE* ge = *(const BYTE* const*)(gl + 0x90);
+        if (!ge || *(const int*)(gl + 0x94) != 0x364) return false;
+        const BYTE* pl = *(const BYTE* const*)(ge + 0x308);
+        if (!pl) return false;
+        for (int k = 0; k < 3; k++) o[k] = ((const float*)(pl + 0x14))[k];
+        o[3] = (float)(uintptr_t)pl;
+        if (getenv("PCVR_SPAWN_DUMP") && g_frame_no % 60 == 0) {   // float fra 0 e 200 del giocatore (cerca la salute)
+            char b[2000]; int k = 0;
+            for (int j = 0; j < 0x1000 && k < 1900; j += 4) {
+                float v = *(const float*)(pl + j);
+                if (v > 0.5f && v <= 200 && v == (float)(int)v) k += sprintf(b + k, " %X=%g", j, v);
+            }
+            logf("mohaa: (prova) giocatore:%s", b);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+void on_present(IDirect3DDevice9* dev) {
+    if (getenv("PCVR_WPN_DIFF")) wpn_diff_probe();
+    if (getenv("PCVR_CAM_LOG") && g_have_view) {   // prova: telecamera del gioco e piattaforma sotto i piedi a ogni fotogramma
+        static int n = 0;
+        int gn = -1; vm::Vec3 gp{};
+        bool on = ground_platform(gn, gp);
+        vm::Vec3 c = cam_pos(g_view), o = body_origin_world();
+        ViewAxes a = axes_of(g_view);
+        const CamEnt* best = nullptr;
+        for (auto& e : g_cam_ents) if (!best || e.n > best->n) best = &e;
+        if (n++ < 3000)
+            logf("mohaa: (cam) telecamera %.2f %.2f %.2f vista %.2f %.2f corpo %.2f %.2f %.2f piattaforma %d %.2f %.2f %.2f disegnata %d %.3f %.3f %.3f", c.x, c.y, c.z,
+                 a.yaw, a.pitch, o.x, o.y, o.z, on ? gn : -1, gp.x, gp.y, gp.z, best ? best->n : 0, best ? best->p.x : 0, best ? best->p.y : 0, best ? best->p.z : 0);
+    }
+    if (getenv("PCVR_TANK_LOG")) tank_probe();
+    tank_find();
+    if (getenv("PCVR_SPAWN_LOG") && g_frame_no % 3 == 0) {
+        float o[4];
+        bool ok = spawn_probe(o);
+        logf("mohaa: (prova) nascita: giocatore %08X %s %.1f %.1f %.1f, cl.viewangles %.1f %.1f, corpo %.1f, attivo %d, vista %d, arma %d",
+             ok ? (unsigned)o[3] : 0, ok ? "" : "?", ok ? o[0] : 0, ok ? o[1] : 0, ok ? o[2] : 0, eng::viewangles ? eng::viewangles[0] : 0,
+             eng::viewangles ? eng::viewangles[1] : 0, A.body_yaw, (int)A.active, (int)g_have_view, g_weapon_sig);
+    }
+    // SteamVR chiuso: il gioco esce col suo "quit" (cfg scritto, segnale sm.000 tolto). Prima SteamVR lo chiudeva
+    // a forza dopo ~190 fotogrammi e al lancio dopo usciva la finestra "chiusura non corretta / modalita' sicura"
+    {
+        static bool sent = false;
+        if (!sent && st::exit_requested() && eng::Cbuf_AddText) {
+            sent = true;
+            logf("mohaa: SteamVR chiuso: esco dal gioco col suo comando quit");
+            eng::cmd("quit");
+        }
+    }
+    ter_head_update();
+    fr_head_update();
+    inv_probe();
+    if (getenv("PCVR_TER_CULL0") && eng::ter_cull) set_cvar_ptr(eng::ter_cull, 0);   // prova: comportamento vecchio
+    {
+        static int last = -1, nl = 0;
+        if (TERH.n > 0 && last <= 0 && nl++ < 5) logf("mohaa: terreno: cono e dettaglio seguono la testa (%d fotogrammi)", TERH.n);
+        last = TERH.n;
+        ter_count_log();
+    }
+    if (C.shot_from_hand) {
+        int r = shot_hook();
+        if (r == 1) logf("mohaa: colpo dalla bocca dell'arma VR agganciato (gamex86.dll, Weapon::Shoot)");
+        else if (r < 0) logf("mohaa: colpo dalla mano NON agganciato: codice di gamex86.dll diverso dal previsto");
+    }
+    if (C.grenade_throw) {
+        int r = grenade_hook();
+        if (r == 1) logf("mohaa: lancio della granata col braccio agganciato (gamex86.dll, ProjectileAttack)");
+        else if (r < 0) logf("mohaa: lancio della granata NON agganciato: codice di gamex86.dll diverso dal previsto");
+        grenade_watch();
+    }
+    if (!C.weapon_bob) {
+        // Oscillazione dell'arma camminando (cgamex86: vm_sway_* e vm_offset_vel_*, cvar senza archivio: non vanno nel
+        // cfg, verificato). L'arma e' nella mano: l'oscillazione del gioco la muoveva nella mano. Si rimandano a ogni
+        // livello (la console del gioco puo' rimetterle).
+        static int sent = -1;
+        if (A.init && g_body_inits != sent && eng::ok) {
+            sent = g_body_inits;
+            eng::cmd("set vm_sway_front 0;set vm_sway_side 0;set vm_sway_up 0;set vm_offset_vel_front 0;"
+                     "set vm_offset_vel_side 0;set vm_offset_vel_up 0;set vm_offset_upvel 0");
+            static bool said = false;
+            if (!said) { said = true; logf("mohaa: oscillazione dell'arma camminando tolta (vm_sway_*, vm_offset_vel_* = 0)"); }
+        }
+    }
+    if (!C.auto_reload) {   // una volta messa resta: con "automatic" il gancio fa quello che faceva il gioco
+        int r = eng::reload_patch();
+        if (r == 1) logf("mohaa: ricarica manuale: Weapon::ShouldReload deviata (gamex86.dll, in memoria)");
+        else if (r < 0) logf("mohaa: ricarica manuale NON attiva: codice di gamex86.dll diverso dal previsto");
+    }
+    if (C.no_spread) {
+        int r = eng::no_spread_patch();
+        if (r == 1) logf("mohaa: dispersione dei colpi del giocatore tolta (gamex86.dll, in memoria)");
+        else if (r < 0) logf("mohaa: dispersione NON tolta: codice di gamex86.dll diverso dal previsto");
+    }
+    LARGE_INTEGER now, fr;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&fr);
+    float dt = K.last.QuadPart ? (float)(now.QuadPart - K.last.QuadPart) / fr.QuadPart : 0.0f;
+    K.last = now;
+    if (dt > 0.1f) dt = 0.1f;
+    if (!st::enabled()) read_hands();
+    {
+        float target = g_crouch_keys ? EYE_SCALE_CROUCH : 1.0f, step = dt * (1 - EYE_SCALE_CROUCH) / 0.3f;
+        g_eye_scale = g_eye_scale < target ? (std::min)(target, g_eye_scale + step) : (std::max)(target, g_eye_scale - step);
+    }
+
+    bool is3d = st::enabled() ? st::frame_draws3d() >= cfg().vr_min_3d_draws : F.world > 0;
+    {
+        IDirect3DSurface9* bb = nullptr;
+        if (dev && SUCCEEDED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb))) {
+            D3DSURFACE_DESC sd;
+            bb->GetDesc(&sd);
+            M.bb_w = (int)sd.Width; M.bb_h = (int)sd.Height;
+            bb->Release();
+        }
+    }
+    if (F.world > 0) {
+        // vista piu' frequente fra i draw del mondo (il BSP): ripiego e ricerca nella memoria
+        const auto& v = VF.frame_worlds;
+        // matrici piu' frequenti (fino a 3, almeno 3 draw ciascuna): la prima e' di solito la vista; ma con un
+        // modello grande (camion, carro) puo' vincere la sua matrice
+        std::vector<std::pair<size_t, size_t>> top;   // (conteggio, indice)
+        for (size_t i = 0; i < v.size() && i < 128; i++) {
+            bool dup = false;
+            for (auto& t : top) if (same12(&v[i].m[0][0], &v[t.second].m[0][0])) { dup = true; break; }
+            if (dup) continue;
+            size_t n = 0;
+            for (size_t j = 0; j < v.size(); j++) if (same12(&v[i].m[0][0], &v[j].m[0][0])) n++;
+            if (n >= 3) top.push_back({n, i});
+        }
+        std::sort(top.begin(), top.end(), [](auto& a, auto& b) { return a.first > b.first; });
+        if (!top.empty()) {
+            g_last_mode = v[top[0].second];
+            g_have_mode = true;
+            static int since = 1000;
+            since++;
+            if (!VF.addr && VF.cand.empty()) {
+                if (VF.scans == 0 && since > 0 && VF.frames_checked == 0 && !VF.known_tried) {
+                    VF.known_tried = true;
+                    vf_seed_known();
+                } else if (since >= 60) {   // nuova ricerca al massimo ogni 60 fotogrammi, senza limite
+                    since = 0;
+                    std::vector<vm::Mat4> ms;
+                    for (size_t k = 0; k < top.size() && k < 3; k++) ms.push_back(v[top[k].second]);
+                    vf_scan(ms);
+                }
+            }
+        }
+        if (!VF.addr && !VF.cand.empty() && ++VF.frames_checked >= 20) {
+            size_t bi = 0;
+            for (size_t i = 1; i < VF.cand.size(); i++) if (VF.hits[i] > VF.hits[bi]) bi = i;
+            if (VF.hits[bi] * 2 > VF.world_draws) {
+                VF.addr = VF.cand[bi];
+                logf("mohaa: matrice di vista del renderer a %08X (%u draw del mondo su %u)", (unsigned)VF.addr, VF.hits[bi], VF.world_draws);
+            } else {
+                static int nlog = 0;
+                if (nlog++ < 10)
+                    logf("mohaa: matrice di vista non confermata (%u su %u): nuova ricerca", VF.hits[bi], VF.world_draws);
+            }
+            VF.cand.clear();
+        }
+    }
+    A.frames_2d = is3d ? 0 : A.frames_2d + 1;
+    if (A.frames_2d > 30 && A.init) {   // menu, caricamento: al ritorno il corpo riparte dalla vista del gioco
+        // sulla .30 della jeep si ricorda il corpo rispetto alla jeep: tornando dalla pausa (senza livello nuovo) si
+        // riprende da li' invece di rimettere tutto dritto come la jeep (si perdeva il giro fatto, prova opz2)
+        g_pause_keep = mg_mounted() && MG.veh && MG.have_veh_yaw;
+        if (g_pause_keep) g_pause_rel = wrap180(A.body_yaw - MG.veh_yaw);
+        g_pause_body = A.body_yaw;   // pausa / opzioni VR: al ritorno nello stesso posto il corpo riprende da qui
+        g_pause_have_body = true;
+        A.init = false;
+        A.no_follow = 0;
+    }
+    // ripartenza dopo la morte: l'altezza del giocatore torna da morto (32) a vivo (94). Il salto della telecamera
+    // (sotto) non basta: morendo vicino al punto del salvataggio la telecamera si sposta meno di 64 unita' e la mira
+    // restava sospesa fino a 2 s (sessione dell'utente 14-12, nemico dall'armadio)
+    {
+        static float ph = -1;
+        float hh = player_height();
+        if (ph >= 0 && ph <= 40 && hh >= 50) {
+            logf("mohaa: giocatore di nuovo in piedi (altezza %.0f -> %.0f, ripartenza dopo la morte): mira di nuovo attiva fra %d fotogrammi", ph, hh, 12);
+            A.no_follow = 0;
+            A.init = false;
+            // la telecamera del client arriva qualche fotogramma dopo: il corpo preso subito restava quello della
+            // telecamera della morte e la mira si sospendeva di nuovo appena la vista saltava (tests\morte6)
+            g_respawn_wait = 12;
+            g_respawn_recenter = true;
+        }
+        ph = hh;
+        if (g_respawn_wait > 0 && is3d) g_respawn_wait--;
+    }
+    {
+        static bool said = false;
+        if (A.no_follow >= 45 && !said)
+            logf("mohaa: la vista del gioco non segue la mira (scala, telecamera del gioco): mira sospesa, il corpo segue il gioco");
+        said = A.no_follow >= 45;
+    }
+    if (A.no_follow >= 45 && is3d) {
+        // si riprova ogni 2 secondi; subito se la telecamera salta altrove: dopo la morte il gioco riparte dal
+        // salvataggio senza schermata di caricamento e per fino a 2 s mano e vista restavano ferme ("dopo una morte
+        // per circa un secondo il player e' incontrollabile e la mano fuori posto", tests\morte2: 1,4 s)
+        static int retry = 0;
+        static vm::Vec3 prev_cam{};
+        static int prev_frame = -10;
+        vm::Vec3 c = cam_pos(g_view);
+        bool jump = g_have_view && prev_frame == g_frame_no - 1 && v3len(v3sub(c, prev_cam)) > 64;
+        prev_frame = g_have_view ? g_frame_no : -10;
+        prev_cam = c;
+        if (jump) logf("mohaa: telecamera spostata di colpo (ripartenza dopo la morte?): mira di nuovo attiva subito");
+        if (++retry > 180 || jump) { retry = 0; A.no_follow = 0; A.init = false; }
+    }
+
+    if (g_fr_head) set_nocull(0);   // scarto dalla testa: r_nocull 0 (anche gli oggetti si scartano con i piani nuovi)
+    else if (C.nocull) set_nocull();
+
+    if (is3d && VF.addr && !VF.frame_worlds.empty()) {
+        vm::Mat4 m;
+        vf_read(m);
+        int n = 0, nm = 0;
+        for (const auto& w : VF.frame_worlds) {
+            if (same12(&m.m[0][0], &w.m[0][0])) n++;
+            if (same12(&g_last_mode.m[0][0], &w.m[0][0])) nm++;
+        }
+        g_vf_n = n; g_mode_n = nm;
+        g_vf_match = n >= 3;
+        // la vista per la mira e il corpo: quella che i draw del mondo hanno usato davvero
+        {
+            int vc = view_is_camera(m);
+            if (vc == 0) g_vf_match = false;        // matrice di un pezzo di mappa, non la vista
+            else if (vc == 1) g_vf_match = true;    // e' la telecamera vera anche con pochi draw del mondo
+        }
+        if (g_vf_match && g_have_view && !same12(&g_view.m[0][0], &m.m[0][0])) {
+            static int said = 0;
+            if (said++ < 10) {
+                vm::Vec3 a = cam_pos(g_view), b = cam_pos(m);
+                logf("mohaa: vista del fotogramma corretta a fine fotogramma (%d draw del mondo): era %.1f %.1f %.1f imbardata %.1f, "
+                     "ora %.1f %.1f %.1f imbardata %.1f (%s)", n, a.x, a.y, a.z, axes_of(g_view).yaw, b.x, b.y, b.z, axes_of(m).yaw,
+                     g_view_vf ? "dalla memoria al primo draw" : "piu' frequente");
+            }
+            g_view = m;
+            g_view_vf = true;
+        }
+        if (g_vf_match != g_vf_trusted) {
+            static int said = 0;
+            if (said++ < 20) logf("mohaa: vista in memoria %s ai draw del mondo", g_vf_match ? "di nuovo uguale" : "diversa (valore vecchio): uso la matrice piu' frequente");
+        }
+        g_vf_trusted = g_vf_match;
+    }
+    // corpo: si orienta con la vista del gioco di QUESTO fotogramma letta dalla memoria del renderer (all'inizio di un
+    // livello o dopo un caricamento la memoria ha ancora la vista vecchia, e la matrice piu' frequente fra i draw puo'
+    // essere un modello: salvataggio davanti alla scala del training, 105.6 gradi contro -29.4). Ripiego dopo 2 s.
+    {
+        static int wait = 0;
+        bool want = C.aim_hand && C.controllers && eng::ok && is3d && g_have_mode && !A.init && A.no_follow < 45 && g_respawn_wait == 0;
+        if (!want) wait = 0;
+        else if ((VF.addr && g_have_mode) || ++wait > 180) {
+            // vista in memoria se corrisponde ai draw del mondo, altrimenti la matrice piu' frequente; prima che la
+            // vista in memoria sia confermata si aspetta (la piu' frequente puo' essere un modello: scala del training)
+            vm::Mat4 v = g_last_mode;
+            if (g_vf_match) vf_read(v);
+            A.body_yaw = axes_of(v).yaw;
+            A.init = true;
+            H.have_off = false;
+            // livello nuovo o salvataggio caricato (la telecamera e' altrove rispetto all'ultimo fotogramma 3D, o primo
+            // livello): ricentro, cosi' la direzione di partenza del gioco e' davanti a dove guardi. Dal menu di pausa no.
+            vm::Vec3 c = cam_pos(v);
+            bool moved = !g_have_last_cam || v3len(v3sub(c, g_last_cam)) > 64 || g_respawn_recenter;   // ripartenza: come un caricamento
+            g_respawn_recenter = false;
+            if (moved && C.recenter_on_load) { st::recenter(); g_recenter_again = 90; }
+            g_body_inits++;
+            if (mg_mounted() && MG.veh && !moved && g_pause_keep) {   // ritorno dalla pausa sulla jeep
+                A.body_yaw = wrap180(MG.veh_yaw + g_pause_rel);
+                logf("mohaa: mitragliatrice del mezzo: dopo la pausa corpo di nuovo a %.1f gradi dalla jeep", g_pause_rel);
+            } else if (mg_mounted() && MG.veh) g_veh_reset = true;   // livello ricaricato da saliti sulla jeep
+            // nel carro ogni inizializzazione del corpo che non sia il ritorno dalla pausa nello stesso posto (caricamento,
+            // ripartenza dopo la morte anche se non riconosciuta come tale, fine della telecamera della morte) rimette
+            // dritti come la torretta e ricentra. Prima solo con "moved": dopo la morte nel carro il corpo prendeva la
+            // vista del primo fotogramma (spesso lo scafo, girato di 180 rispetto alla torretta: utente 15/12)
+            else if (tank_on() && (moved || !g_pause_have_body)) tank_reset();
+            else if (!moved && g_pause_have_body) {
+                // ritorno dalla pausa (anche dalle opzioni VR) senza cambio di posto: il corpo come prima. Dalla vista
+                // del gioco, che segue l'arma, ci si ritrovava girati verso dove puntava la mano (prova dell'utente)
+                logf("mohaa: ritorno dalla pausa: corpo di nuovo a %.1f gradi (la vista del gioco diceva %.1f)", g_pause_body, A.body_yaw);
+                A.body_yaw = g_pause_body;
+            }
+            g_pause_have_body = false;
+            g_pause_keep = false;
+            logf("mohaa: corpo inizializzato (imbardata %.1f gradi%s)%s", A.body_yaw, wait > 180 ? ", vista non trovata: ripiego" : "",
+                 moved && C.recenter_on_load ? ", ricentro (livello caricato)" : "");
+            wait = 0;
+        }
+    }
+    // Niente secondo ricentro 1 s dopo un caricamento o una ripartenza (c'era dal 15/12 per una posa del visore forse
+    // vecchia al primo fotogramma, mai provata): nelle partite dell'utente girava il mondo di 22-38 gradi un secondo
+    // dopo essere rinati, "crea molta confusione ed e' fatale" (16/12). Resta solo il ricentro al primo fotogramma.
+    // Diagnosi: imbardata vera della testa ogni 15 fotogrammi per 1,5 s dopo quel ricentro (se la posa del primo
+    // fotogramma fosse vecchia, qui la testa risulterebbe girata subito di molto anche stando fermi).
+    if (g_recenter_again > 0 && is3d && A.init) {
+        float hq[4], hp[3];
+        if ((g_recenter_again-- % 15) == 0 && st::head_pose(hq, hp)) {
+            vm::Vec3 f = vm::qrot(vm::Quat{hq[0], hq[1], hq[2], hq[3]}, {0, 0, -1});
+            logf("mohaa: dopo il ricentro: testa a %.1f gradi dall'avanti, %.0f cm di lato", atan2f(-f.x, -f.z) * DEG, hp[0] * 100);
+        }
+    }
+    // solo con il corpo inizializzato: al cambio di livello (m1l2a -> m1l2b) un fotogramma 3D isolato durante il
+    // caricamento aggiornava l'ultima telecamera alla posizione nuova, e all'inizializzazione del corpo il livello
+    // risultava "non cambiato": niente ricentro, la mano puntava 130 gradi di lato rispetto alla partenza del gioco
+    // (sessione dell'utente 11/12, tests\copia_save_m1l2b_20261211_2142)
+    // e solo con il fotogramma prima 3D anch'esso (quel fotogramma isolato arriva 6 fotogrammi dopo l'inizio della
+    // schermata di caricamento, col corpo ancora inizializzato: tests\lev4)
+    {
+        static bool prev3d = false;
+        if (is3d && prev3d && g_have_view && A.init) { g_last_cam = cam_pos(g_view); g_have_last_cam = true; }
+        g_have_prev_view = is3d && g_have_view && g_view_vf;   // vista confermata (memoria = draw del mondo)
+        if (g_have_prev_view) g_prev_view = g_view;
+        prev3d = is3d;
+    }
+    if (is3d) g_noweapon = F.weapon == 0 ? g_noweapon + 1 : 0;
+    if (is3d && OP.open) {   // il gioco e' ripartito (aperto in gioco: si aspetta il menu di pausa)
+        if (OP.wait > 0) OP.wait--;
+        else { OP.ingame = false; opt_close(); }
+    }
+    if (is3d) {
+        mg_update();
+        mg_write_aim();
+        update_aim();
+        update_controls(dt);
+        write_move();
+        wheel_preload(dev);
+    } else {
+        // menu / caricamenti: si lasciano i comandi tenuti
+        for (int i = 0; i < N_IN; i++) {
+            if (K.prev[i]) {
+                const Action& a = K.layer_at_press[i] && g_act_alt[i].kind != Action::None ? g_act_alt[i] : g_act[i];
+                if (a.kind == Action::Hold) hold_cmd(a.cmd, i, false);
+                if (a.kind == Action::Key) eng::key(a.key, false);
+                K.prev[i] = false;
+            }
+        }
+        if (st::enabled()) menu_update();
+    }
+
+    static unsigned n = 0;
+    if (C.log_input && (++n % 450) == 0)
+        logf("mohaa: comandi dati al gioco: %u; movimento %.2f %.2f", K.cmds, K.fwd, K.side);
+    static bool logged = false;
+    if (!logged && F.world > 0) {
+        logged = true;
+        logf("mohaa: primo fotogramma 3D: %d cielo, %d mondo, %d arma, %d mirino, %d 2D", F.sky, F.world, F.weapon, F.cross, F.hud);
+    }
+}
+
+void on_clear(DWORD) {}
+
+float vignette() { return (std::max)(C.vignette_move * K.moving, C.vignette_turn * K.turning); }
+
+// Prove automatiche: righe "GAME ..." dello script
+//   GAME hand l|r campo=valore ...   controller finti (stick_x stick_y trigger squeeze primary secondary stick_click menu
+//                                    yaw pitch roll x y z [gradi, metri]); "GAME hand l off" toglie il controller finto
+//                                    dx dy dz: spostamento relativo; mg=1: nel cubo della mitragliatrice;
+//                                    ry rp: rotazione attorno al perno della mitragliatrice (gradi)
+//   GAME cmd <testo>                 comando della console del gioco
+//   GAME log                         vista del gioco, corpo, mira e posizione nel log
+int mg_read_floats(int off, float* out, int n) {
+    if (!MG.obj) return 0;
+    int k = 0;
+    __try { for (; k < n; k++) out[k] = *(const float*)((const BYTE*)MG.obj + off + k * 4); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return k;
+}
+int mg_scan_pairs(int* offs, float (*va)[2], int max) {
+    int n = 0;
+    if (!MG.obj || !MG.mounted) return 0;   // prima della salita la mira e' 0 0: centinaia di coppie (mgy5: gioco bloccato)
+    __try {
+        const BYTE* e = (const BYTE*)MG.obj;
+        for (int o = 0; o < 0x900 && n < max; o += 4) {
+            float a0 = *(const float*)(e + o), a1 = *(const float*)(e + o + 4);
+            // valori enormi: wrap180 sottrae 360 in un ciclo e con 1e30 non finisce (mgy5: gioco bloccato)
+            if (!std::isfinite(a0) || !std::isfinite(a1) || fabsf(a0) > 720 || fabsf(a1) > 720) continue;
+            if (fabsf(a0) < 0.01f && fabsf(a1) < 0.01f) continue;
+            float cp = eng::viewangles ? eng::viewangles[0] : 999, cy = eng::viewangles ? eng::viewangles[1] : 999;
+            bool pm = fabsf(wrap180(a0 - MG.pitch)) < 3 || fabsf(wrap180(a0 - MG.tgt_pitch)) < 3 || fabsf(wrap180(a0 - cp)) < 3;
+            bool ym = fabsf(wrap180(a1 - MG.yaw)) < 3 || fabsf(wrap180(a1 - MG.tgt_yaw)) < 3 || fabsf(wrap180(a1 - cy)) < 3;
+            if (pm && ym) { offs[n] = o; va[n][0] = a0; va[n][1] = a1; n++; }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return n;
+}
+
+void script_command(const char* cmdline) {
+    char w[32] = {};
+    int pos = 0;
+    if (sscanf(cmdline, "%31s %n", w, &pos) < 1) return;
+    std::string rest = cmdline + pos;
+    if (_stricmp(w, "hand") == 0) {
+        char side[8] = {};
+        int p2 = 0;
+        sscanf(rest.c_str(), "%7s %n", side, &p2);
+        int i = (side[0] == 'l' || side[0] == 'L') ? 0 : 1;
+        static st::HandInfo th[2];
+        static float ty[2] = {0, 0}, tp[2] = {0, 0}, tr[2] = {0, 0};
+        static float tpos[2][3] = {{-0.2f, -0.35f, 0.35f}, {0.2f, -0.3f, 0.4f}};
+        st::HandInfo& h = th[i];
+        if (strstr(rest.c_str() + p2, "off")) { st::test_hand(i, nullptr); logf("mohaa: (prova) controller %d tolto", i); return; }
+        h.tracked = true;
+        const char* s = rest.c_str() + p2;
+        char kv[64];
+        int used = 0;
+        while (sscanf(s, "%63s%n", kv, &used) == 1) {
+            s += used;
+            char* eq = strchr(kv, '=');
+            if (!eq) continue;
+            *eq = 0;
+            float v = (float)atof(eq + 1);
+            std::string k = kv;
+            if (k == "stick_x") h.stick_x = v; else if (k == "stick_y") h.stick_y = v;
+            else if (k == "trigger") h.trigger = v; else if (k == "squeeze") h.squeeze = v;
+            else if (k == "primary") h.primary = v != 0; else if (k == "secondary") h.secondary = v != 0;
+            else if (k == "stick_click") h.stick_click = v != 0; else if (k == "menu") h.menu = v != 0;
+            else if (k == "yaw") ty[i] = v * RAD; else if (k == "pitch") tp[i] = v * RAD;
+            else if (k == "roll") tr[i] = v * RAD;
+            else if (k == "x") tpos[i][0] = v; else if (k == "y") tpos[i][1] = v; else if (k == "z") tpos[i][2] = v;
+            else if (k == "dx") tpos[i][0] += v; else if (k == "dy") tpos[i][1] += v; else if (k == "dz") tpos[i][2] += v;
+            else if ((k == "ry" || k == "rp") && MG.obj && g_hand_ok[i]) {
+                // mano ruotata attorno al perno: ry in orizzontale (+ = a destra), rp in verticale (+ = mani in su)
+                vm::Vec3 pv = MG.mounted && MG.anchor_live ? MG.piv_anchor : world_to_body(MG.piv);
+                const float* hp = g_hand[i].p;
+                vm::Vec3 d{hp[0] - pv.x, hp[1] - pv.y, hp[2] - pv.z};
+                float a = v * RAD;
+                if (k == "ry") {
+                    float c = cosf(a), sn = sinf(a);
+                    d = vm::Vec3{d.x * c - d.z * sn, d.y, d.x * sn + d.z * c};
+                } else {
+                    // attorno all'asse orizzontale dell'arma (quello del beccheggio), come la si alza e abbassa davvero:
+                    // attorno a un asse dalla direzione delle mani la rotazione aveva un rollio che l'arma non puo' fare
+                    // (10 cm di scarto in tests\mgy8)
+                    float yw = (MG.have_tgt ? MG.tgt_yaw : MG.yaw) * RAD;
+                    vm::Vec3 k = world_dir_to_body(vm::Vec3{sinf(yw), -cosf(yw), 0});
+                    k = v3scale(k, 1.0f / (std::max)(1e-6f, v3len(k)));
+                    float c = cosf(-a), sn = sinf(-a);
+                    vm::Vec3 kx = v3cross(k, d);
+                    float kd = dot(k, d);
+                    d = vm::Vec3{d.x * c + kx.x * sn + k.x * kd * (1 - c), d.y * c + kx.y * sn + k.y * kd * (1 - c),
+                                 d.z * c + kx.z * sn + k.z * kd * (1 - c)};
+                }
+                for (int c = 0; c < 3; c++) tpos[i][c] = (&pv.x)[c] + (&d.x)[c] + (tpos[i][c] - hp[c]);
+            }
+            else if (k == "mg" && MG.obj && g_hand_ok[i]) {
+                // mano nel suo cubo della mitragliatrice (coordinate della prova = corpo + spostamenti del riferimento,
+                // ricavati dalla mano finta dell'ultimo fotogramma)
+                const float* hp = g_hand[i].p;
+                for (int c = 0; c < 3; c++) tpos[i][c] = (&MG.zone[i].x)[c] + (tpos[i][c] - hp[c]);
+            }
+        }
+        vm::Quat q = vm::qmul(vm::qmul(vm::quat_axis(0, 1, 0, ty[i]), vm::quat_axis(1, 0, 0, -tp[i])), vm::quat_axis(0, 0, 1, -tr[i]));
+        h.q[0] = q.x; h.q[1] = q.y; h.q[2] = q.z; h.q[3] = q.w;
+        h.p[0] = tpos[i][0]; h.p[1] = tpos[i][1]; h.p[2] = tpos[i][2];
+        st::test_hand(i, &h);
+        logf("mohaa: (prova) controller %s: direzione %.1f %.1f gradi, posizione %.2f %.2f %.2f, levetta %.2f %.2f, grilletto %.2f, impugnatura %.2f, tasti %d%d%d%d",
+             i ? "destro" : "sinistro", ty[i] * DEG, tp[i] * DEG, h.p[0], h.p[1], h.p[2], h.stick_x, h.stick_y, h.trigger,
+             h.squeeze, h.primary, h.secondary, h.stick_click, h.menu);
+    } else if (_stricmp(w, "mgdump") == 0) {   // GAME mgdump: coppie di float nell'oggetto della mitragliatrice vicine agli angoli
+        int offs[12]; float va[12][2];
+        int n = mg_scan_pairs(offs, va, 12);
+        std::string l;
+        for (int k = 0; k < n; k++) { char t[64]; sprintf(t, " +%03X: %.2f %.2f;", offs[k], va[k][0], va[k][1]); l += t; }
+        logf("mohaa: (prova) mitragliatrice arma %.2f %.2f mira %.2f %.2f cl %.2f %.2f, coppie:%s", MG.pitch, MG.yaw, MG.tgt_pitch,
+             MG.tgt_yaw, eng::viewangles ? eng::viewangles[0] : 0.f, eng::viewangles ? eng::viewangles[1] : 0.f, l.c_str());
+    } else if (_stricmp(w, "mgfloats") == 0) {   // GAME mgfloats: float dell'oggetto della mitragliatrice da 0x600 a 0x760
+        float f[88];
+        int n = mg_read_floats(0x600, f, 88);
+        std::string l;
+        for (int k = 0; k < n; k++) {
+            if (!std::isfinite(f[k]) || fabsf(f[k]) > 1e6f || (f[k] != 0 && fabsf(f[k]) < 1e-4f)) continue;
+            char t[40]; sprintf(t, " %03X=%g", 0x600 + k * 4, f[k]); l += t;
+        }
+        logf("mohaa: (prova) mitragliatrice float:%s", l.c_str());
+    } else if (_stricmp(w, "step") == 0) {   // GAME step <gradi>: gira cl.viewangles e scrive la vista per 15 fotogrammi
+        float deg = (float)atof(rest.c_str());
+        if (eng::viewangles && g_have_mode) {
+            H.step_base = axes_of(g_last_mode).yaw;
+            eng::viewangles[1] += deg;
+            H.step_frames = 15;
+            logf("mohaa: (prova) passo di %.1f gradi su cl.viewangles (vista %.2f)", deg, H.step_base);
+        }
+    } else if (_stricmp(w, "mouse") == 0) {   // GAME mouse dx dy: evento del mouse del motore
+        int dx = 0, dy = 0;
+        sscanf(rest.c_str(), "%d %d", &dx, &dy);
+        if (eng::Sys_QueEvent) eng::Sys_QueEvent(0, eng::SE_MOUSE, dx, dy, 0, nullptr);
+        logf("mohaa: (prova) mouse %d %d", dx, dy);
+    } else if (_stricmp(w, "key") == 0) {     // GAME key <numero tasto del motore> 1|0 (181 = MOUSE1, 13 = invio, 27 = esc)
+        int k = 0, dn = 1;
+        sscanf(rest.c_str(), "%d %d", &k, &dn);
+        if (eng::Sys_QueEvent) eng::Sys_QueEvent(0, eng::SE_KEY, k, dn, 0, nullptr);
+        logf("mohaa: (prova) tasto %d %d", k, dn);
+    } else if (_stricmp(w, "findpair") == 0) {   // GAME findpair a b: coppie di int o float consecutivi nella memoria dell'exe
+        float a = 0, b = 0;
+        sscanf(rest.c_str(), "%f %f", &a, &b);
+        uintptr_t out[64];
+        int n = find_pairs(a, b, out, 64);
+        std::string l;
+        for (int i = 0; i < n; i++) { char t[24]; sprintf(t, " %08X%s", (unsigned)(out[i] & ~1u), (out[i] & 1) ? "f" : "i"); l += t; }
+        logf("mohaa: (prova) coppia %.0f %.0f trovata in %d posti:%s", a, b, n, l.c_str());
+    } else if (_stricmp(w, "snap") == 0) {   // GAME snap: copia della memoria dei dati dell'exe (per GAME diff)
+        static_snap(true, 0, 0);
+    } else if (_stricmp(w, "diff") == 0) {   // GAME diff dx dy: posti cambiati di dx (e il successivo di dy) da GAME snap
+        float dx = 0, dy = 0;
+        sscanf(rest.c_str(), "%f %f", &dx, &dy);
+        static_snap(false, dx, dy);
+    } else if (_stricmp(w, "peek") == 0) {   // GAME peek <indirizzo esadecimale>: due int e due float
+        unsigned a = 0;
+        sscanf(rest.c_str(), "%x", &a);
+        logf("mohaa: (prova) %08X: int %d %d  float %.2f %.2f", a, ((int*)a)[0], ((int*)a)[1], ((float*)a)[0], ((float*)a)[1]);
+    } else if (_stricmp(w, "cvar") == 0) {   // GAME cvar <puntatore al cvar_t, esadecimale> <valore>: scrive value e integer
+        unsigned a = 0;
+        float v = 0;
+        sscanf(rest.c_str(), "%x %f", &a, &v);
+        set_cvar_ptr((CVar**)(uintptr_t)a, v);
+        logf("mohaa: (prova) cvar %08X = %g", a, v);
+    } else if (_stricmp(w, "cmd") == 0) {
+        eng::cmd(rest.c_str());
+        logf("mohaa: (prova) comando '%s'", rest.c_str());
+    } else if (_stricmp(w, "turret") == 0) {   // GAME turret: oggetti TurretGun (tabella virtuale) e i loro campi
+        HMODULE gm = GetModuleHandleA("gamex86.dll");
+        uintptr_t vt = gm ? (uintptr_t)gm + 0x1A93C8 : 0;
+        MEMORY_BASIC_INFORMATION mbi;
+        int n = 0;
+        for (uintptr_t a = 0x10000; vt && a < 0x7FFF0000 && VirtualQuery((void*)a, &mbi, sizeof mbi); a = (uintptr_t)mbi.BaseAddress + mbi.RegionSize) {
+            if (mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE || !(mbi.Protect & PAGE_READWRITE) || (mbi.Protect & PAGE_GUARD)) continue;
+            const BYTE* b = (const BYTE*)mbi.BaseAddress;
+            for (size_t i = 0; i + 0x71c <= mbi.RegionSize; i += 4) {
+                if (*(const uintptr_t*)(b + i) != vt) continue;
+                const BYTE* o = b + i;
+                if (*(const int*)(o + 0x44) <= 0 || *(const int*)(o + 0x44) > 1024) continue;
+                logf("mohaa: (prova) TurretGun %p", o);
+                {
+                    const BYTE* gl = (const BYTE*)gm + 0x215718;
+                    logf("mohaa: (prova)   globals +8C..+A4: %X %X %X %X %X %X %X", *(const uint32_t*)(gl + 0x8c),
+                         *(const uint32_t*)(gl + 0x90), *(const uint32_t*)(gl + 0x94), *(const uint32_t*)(gl + 0x98),
+                         *(const uint32_t*)(gl + 0x9c), *(const uint32_t*)(gl + 0xa0), *(const uint32_t*)(gl + 0xa4));
+                    const BYTE* ed = *(const BYTE* const*)(o + 0x4c);
+                    for (int j = 0; ed && j < 0x364; j += 4)
+                        if (*(const uintptr_t*)(ed + j) == (uintptr_t)o) logf("mohaa: (prova)   edict %p: entity a +%X", ed, j);
+                }
+                for (int r = 0; r < 0x71c; r += 32) {
+                    char l[400]; int k = 0;
+                    for (int j = 0; j < 32; j += 4) {
+                        uint32_t u = *(const uint32_t*)(o + r + j);
+                        float f = *(const float*)(o + r + j);
+                        if (fabsf(f) > 1e-4f && fabsf(f) < 1e6f) k += sprintf(l + k, " %g", f);
+                        else k += sprintf(l + k, " %X", u);
+                    }
+                    logf("mohaa: (prova)   +%03X:%s", r, l);
+                }
+                n++;
+            }
+        }
+        logf("mohaa: (prova) %d TurretGun; giocatore %p", n, g_player_obj);
+    } else if (_stricmp(w, "findplayer") == 0) {
+        if (g_have_mode) {
+            ViewAxes a = axes_of(g_last_mode);
+            logf("mohaa: (prova) cerco Player con occhi %.2f %.2f: %d trovati", a.pitch, a.yaw, find_player(a.pitch, a.yaw));
+        }
+    } else if (_stricmp(w, "log") == 0) {
+        if (g_have_mode) {
+            vm::Mat4 vv = g_last_mode;
+            if (VF.addr) vf_read(vv);   // vista del renderer (la piu' frequente fra i draw a volte non e' la vista)
+            const vm::Mat4& v = vv;
+            ViewAxes a = axes_of(v);
+            // posizione della telecamera nel mondo: -t * R^T
+            float p[3] = {0, 0, 0};
+            for (int k = 0; k < 3; k++) for (int j = 0; j < 3; j++) p[k] -= v.m[3][j] * v.m[k][j];
+            logf("mohaa: (prova) vista del gioco: imbardata %.2f, beccheggio %.2f gradi, posizione %.1f %.1f %.1f",
+                 a.yaw, a.pitch, p[0], p[1], p[2]);
+        }
+        if (eng::viewangles)
+            logf("mohaa: (prova) cl.viewangles %.2f %.2f %.2f", eng::viewangles[0], eng::viewangles[1], eng::viewangles[2]);
+        if (VF.addr) {
+            vm::Mat4 m;
+            vf_read(m);
+            ViewAxes a = axes_of(m);
+            logf("mohaa: (prova) vista dalla memoria: imbardata %.2f, beccheggio %.2f; mira %s, non segue da %d fotogrammi",
+                 a.yaw, a.pitch, A.active ? "attiva" : "spenta", A.no_follow);
+        }
+        {
+            float hq[4], hp[3];
+            if (A.active && st::head_pose(hq, hp)) {
+                vm::Vec3 e = body_to_world(hp, true);
+                logf("mohaa: (prova) testa nel mondo %.1f %.1f %.1f", e.x, e.y, e.z);
+                if (tank_on()) tank_pos_log();
+            }
+        }
+        if (A.active)
+            logf("mohaa: (prova) corpo %.2f gradi; mira voluta %.2f %.2f gradi%s; scarto vista-cl %.2f %.2f",
+                 A.body_yaw, A.tgt_yaw, A.tgt_pitch, A.have_tgt ? "" : " (nessuna)", H.off_yaw, H.off_pitch);
+        if (C.crosshair == "laser") {
+            // scarto fra il centro della vista del gioco (da dove parte il colpo) e il punto del laser
+            float off = -1;
+            if (g_have_view && A.active && g_hand_ok[1]) {
+                float upm = cfg().vr_units_per_meter, D = aim_distance();
+                vm::Vec3 bo, d;
+                barrel_ray(bo, d, nullptr);
+                vm::Mat4 bf = body_full(g_view);
+                vm::Vec3 c{bf.m[3][0] / upm, bf.m[3][1] / upm, bf.m[3][2] / upm};
+                vm::Vec3 p{bo.x + d.x * D - c.x, bo.y + d.y * D - c.y, bo.z + d.z * D - c.z};
+                vm::Vec3 f{bf.m[2][0], bf.m[2][1], bf.m[2][2]};
+                float cs = dot(p, f) / (v3len(p) * v3len(f));
+                off = acosf((std::min)(1.0f, cs)) * DEG;
+            }
+            logf("mohaa: (prova) laser %s: %s%.2f m dalla mano; vista del gioco a %.2f gradi dal punto", laser_on() ? "acceso" : "spento",
+                 !L.have_hit ? "non misurato, mira a " : L.hit_m > 0 ? "colpisce a " : "niente fino a 150 m, mira a ",
+                 aim_distance(), off);
+        }
+        logf("mohaa: (prova) ultimo fotogramma: %d cielo, %d mondo (%d billboard), %d arma, %d mirino, %d 2D", F_last.sky,
+             F_last.world, F_last.sprites, F_last.weapon, F_last.cross, F_last.hud);
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// Mirino del fucile da cecchino (come lo Springfield di psxvr): ogni fotogramma il nucleo ridisegna il mondo anche da
+// una telecamera nell'obiettivo del cannocchiale che guarda il punto del laser (centro del reticolo = dove va il
+// colpo), in una texture; la texture va sul vetro dell'oculare come disco con il bordo scurito, reticolo dell'M84
+// (palo dal basso fino al centro e linea orizzontale sottile). Campo = grandezza apparente del vetro vista
+// dall'occhio diviso l'ingrandimento: dentro l'oculare il mondo appare scope_zoom volte piu' grande.
+// Solo con un occhio vicino all'oculare (scope_eye_cm): altrimenti niente vista in piu' (costa un terzo dei draw).
+struct Scope {
+    bool ok = false;           // cannocchiale in mano in questo fotogramma
+    vm::Vec3 eyep, obj;        // oculare e obiettivo disegnati (spazio del corpo, metri)
+    vm::Vec3 cam;              // obiettivo dell'arma a riposo: da qui la telecamera del mirino
+    vm::Vec3 ax, up;           // asse (verso l'obiettivo) e "su" del cannocchiale
+    float r = 0.02f;           // raggio del vetro (metri)
+    vm::Vec3 f, rt, u;         // telecamera: avanti, destra, su
+    float tan_half = 0;        // 0 = immagine non disegnata in questo fotogramma
+    vm::Vec3 eye_pos[2];       // occhi (spazio del corpo, unita'), dal fotogramma prima
+    bool have_eyes = false;
+    int near_eye = 1;          // occhio che guarda nel mirino
+    bool scoped = false;       // occhio vicino all'oculare (entro scope_eye_cm)
+    int frame = -1;
+    bool logged = false;
+} SC;
+
+
+void scope_update() {
+    if (SC.frame == g_frame_no) return;
+    SC.frame = g_frame_no;
+    SC.ok = false;
+    SC.tan_half = 0;
+    SC.scoped = false;
+    g_scope_close = false;
+    const Grip* g = g_cur_grip;
+    if (!C.scope || !g || g->sc[4] <= 0 || !A.active || !g_hand_ok[1] || !g_have_wpn_W || g_frame_no - g_wpn_W_frame > 2) return;
+    float upm = cfg().vr_units_per_meter;
+    const st::HandInfo& h = g_hand[1];
+    vm::Quat q{h.q[0], h.q[1], h.q[2], h.q[3]};
+    vm::Mat4 M = (g_wpn_W * g_wpn_V) * weapon_to_hand();   // arma come e' disegnata (non a riposo): il disco sta sull'oculare
+    auto P = [&](float x, float y, float z) {
+        vm::Vec3 a{x * M.m[0][0] + y * M.m[1][0] + z * M.m[2][0] + M.m[3][0], x * M.m[0][1] + y * M.m[1][1] + z * M.m[2][1] + M.m[3][1],
+                   x * M.m[0][2] + y * M.m[1][2] + z * M.m[2][2] + M.m[3][2]};
+        vm::Vec3 m = vm::qrot(q, v3scale(a, 1 / upm));
+        return vm::Vec3{h.p[0] + m.x, h.p[1] + m.y, h.p[2] + m.z};
+    };
+    const float* c = g->sc;
+    SC.eyep = P(c[0], c[2], c[3]);
+    SC.obj = P(c[1], c[2], c[3]);
+    SC.ax = v3norm(v3sub(SC.obj, SC.eyep));
+    // "su" del cannocchiale: -z del modello (sotto l'oculare di un'unita'). Prima verso l'asse della canna: col Kar98 il
+    // cannocchiale e' montato di lato (asse y -1,9 contro la canna a -0,8) e il reticolo usciva girato di ~50 gradi
+    vm::Vec3 bore = P(c[0], c[2], c[3] + 1.0f);
+    vm::Vec3 up = v3sub(SC.eyep, bore);
+    up = v3sub(up, v3scale(SC.ax, dot(up, SC.ax)));
+    SC.up = v3norm(up);
+    SC.r = C.scope_radius_cm / 100.0f;
+    SC.ok = true;
+    // telecamera: dall'obiettivo dell'arma A RIPOSO (la stessa posa di laser e colpo) verso il punto del laser. Prima
+    // dall'obiettivo disegnato: durante la ricarica l'animazione lo sposta di 10-15 cm e il laser, che passa dentro
+    // fucile e mano animati, misurava distanze sbagliate: il mirino inquadrava muri o cielo per qualche secondo
+    // (prove ric_sc2 / ric_sc3). Il punto guardato e' ad almeno 2 m.
+    bool rok = false;
+    vm::Mat4 Mr = rest_weapon(g_wpn_W * g_wpn_V, &rok) * weapon_to_hand();
+    if (!rok) Mr = M;
+    auto Pr = [&](float x, float y, float z) {
+        vm::Vec3 a{x * Mr.m[0][0] + y * Mr.m[1][0] + z * Mr.m[2][0] + Mr.m[3][0], x * Mr.m[0][1] + y * Mr.m[1][1] + z * Mr.m[2][1] + Mr.m[3][1],
+                   x * Mr.m[0][2] + y * Mr.m[1][2] + z * Mr.m[2][2] + Mr.m[3][2]};
+        vm::Vec3 m = vm::qrot(q, v3scale(a, 1 / upm));
+        return vm::Vec3{h.p[0] + m.x, h.p[1] + m.y, h.p[2] + m.z};
+    };
+    SC.cam = Pr(c[1], c[2], c[3]);
+    vm::Vec3 cam_up = v3sub(Pr(c[0], c[2], c[3]), Pr(c[0], c[2], c[3] + 1.0f));   // -z del modello (vedi sopra)
+    vm::Vec3 bo, bd;
+    barrel_ray(bo, bd, nullptr);
+    float D = (std::max)(2.0f, aim_distance());
+    vm::Vec3 hit{bo.x + bd.x * D, bo.y + bd.y * D, bo.z + bd.z * D};
+    SC.f = v3norm(v3sub(hit, SC.cam));
+    if (getenv("PCVR_SCOPE_LOG") && g_frame_no % (getenv("PCVR_SCOPE_LOG")[0] == '2' ? 1 : 10) == 0)
+        logf("mohaa: (prova) mirino: D %.2f, raggio %.3f %.3f %.3f -> %.3f %.3f %.3f, obiettivo %.3f %.3f %.3f, guarda %.3f %.3f %.3f, riposo %s%s",
+             D, bo.x, bo.y, bo.z, bd.x, bd.y, bd.z, SC.cam.x, SC.cam.y, SC.cam.z, SC.f.x, SC.f.y, SC.f.z, RW.ok ? "ok" : "no",
+             RW.frozen ? " bloccata" : "");
+    vm::Vec3 u = v3sub(cam_up, v3scale(SC.f, dot(cam_up, SC.f)));
+    SC.u = v3norm(u);
+    SC.rt = v3norm(v3cross(SC.u, SC.f));
+    // campo: dall'occhio piu' vicino all'oculare
+    if (!SC.have_eyes) return;
+    if (getenv("PCVR_SCOPE_LOG") && g_frame_no % (getenv("PCVR_SCOPE_LOG")[0] == '2' ? 1 : 60) == 0) {
+        vm::Vec3 e1 = v3scale(SC.eye_pos[1], 1 / upm);
+        logf("mohaa: (prova) mirino: oculare %.3f %.3f %.3f, occhio destro %.3f %.3f %.3f, mano %.3f %.3f %.3f, asse %.2f %.2f %.2f",
+             SC.eyep.x, SC.eyep.y, SC.eyep.z, e1.x, e1.y, e1.z, h.p[0], h.p[1], h.p[2], SC.ax.x, SC.ax.y, SC.ax.z);
+    }
+    float best = 1e9f;
+    for (int e = 0; e < 2; e++) {
+        vm::Vec3 ee = v3scale(SC.eye_pos[e], 1 / upm);
+        float dd = v3len(v3sub(ee, SC.eyep));
+        if (dd < best) { best = dd; SC.near_eye = e; }
+    }
+    // immagine sempre (richiesta dell'utente); "nel mirino" (laser nascosto, misura sull'altro occhio) solo vicino
+    SC.scoped = best <= C.scope_eye_cm / 100.0f;
+    g_scope_close = SC.scoped;
+    // campo: da lontano come con l'occhio a 10 cm (si vede la scena, non un pixel ingrandito)
+    // campo fisso (come con l'occhio a 8 cm), non dalla distanza dell'occhio: prima l'immagine si ingrandiva e
+    // rimpiccioliva con ogni movimento della testa (2 cm = +31% / -19%, tests\mov3) e nel visore il mondo nel mirino
+    // sembrava muoversi da solo (prova dell'utente)
+    SC.tan_half = tanf(atanf(SC.r / 0.08f) / C.scope_zoom);
+    if (!SC.logged && SC.scoped) {
+        SC.logged = true;
+        logf("mohaa: mirino: occhio a %.1f cm dall'oculare, campo %.2f gradi (ingrandimento %.1f)", best * 100,
+             2 * atanf(SC.tan_half) * DEG, C.scope_zoom);
+    }
+}
+
+bool binoc_extra_view(ExtraView& v);
+bool extra_view(ExtraView& v) {
+    if (binoc_extra_view(v)) return true;
+    scope_update();
+    if (!SC.ok || SC.tan_half <= 0) return false;
+    float upm = cfg().vr_units_per_meter;
+    vm::Vec3 o = v3scale(SC.cam, upm);
+    const vm::Vec3 &r = SC.rt, &u = SC.u, &f = SC.f;
+    float m[16] = {r.x, u.x, f.x, 0, r.y, u.y, f.y, 0, r.z, u.z, f.z, 0,
+                   -dot(r, o), -dot(u, o), -dot(f, o), 1};
+    memcpy(v.view, m, sizeof(m));
+    v.tan_half = SC.tan_half;
+    v.size = C.scope_size;
+    return true;
+}
+
+void draw_scope(IDirect3DDevice9* dev, int eye, const float view[16], const float proj[16]) {
+    const float* Mv = view;
+    vm::Vec3 ep{-(Mv[12] * Mv[0] + Mv[13] * Mv[1] + Mv[14] * Mv[2]), -(Mv[12] * Mv[4] + Mv[13] * Mv[5] + Mv[14] * Mv[6]),
+                -(Mv[12] * Mv[8] + Mv[13] * Mv[9] + Mv[14] * Mv[10])};
+    SC.eye_pos[eye] = ep;
+    if (eye == 1) SC.have_eyes = true;
+    scope_update();
+    if (!SC.ok) return;
+    float upm = cfg().vr_units_per_meter;
+    vm::Vec3 E = v3scale(SC.eyep, upm);
+    vm::Vec3 toeye = v3sub(ep, E);
+    if (dot(toeye, SC.ax) >= 0) return;                     // occhio davanti all'oculare: il vetro non si vede
+    IDirect3DTexture9* tex = SC.tan_half > 0 ? pcvr::stereo::extra_view_texture() : nullptr;
+    // occhio fuori asse: l'immagine si scurisce (pupilla d'uscita)
+    vm::Vec3 lat = v3sub(toeye, v3scale(SC.ax, dot(toeye, SC.ax)));
+    float off = v3len(lat) / upm / SC.r;
+    // fuori asse si scurisce solo guardandoci dentro; da lontano (arma lontana dagli occhi) resta chiaro
+    float bright = SC.scoped ? (std::max)(0.0f, (std::min)(1.0f, 1.6f - off)) : 1.0f;
+    // disco nel piano del vetro, orientato come la telecamera del mirino (destra/su), poco davanti all'oculare
+    vm::Vec3 rr = v3norm(v3sub(SC.rt, v3scale(SC.ax, dot(SC.rt, SC.ax))));
+    vm::Vec3 uu = v3norm(v3cross(SC.ax, rr));
+    if (dot(uu, SC.u) < 0) uu = v3scale(uu, -1);
+    vm::Vec3 c = v3sub(E, v3scale(SC.ax, 0.003f * upm));
+    float R = SC.r * upm;
+    struct V { float x, y, z; DWORD col; float tu, tv; };
+    const int K = 32;
+    std::vector<V> v;
+    v.reserve(K * 9 + 64);
+    auto col = [&](float k) { BYTE b = (BYTE)(255 * k * (tex ? bright : 0.12f)); return D3DCOLOR_ARGB(255, b, b, b); };
+    auto Q = [&](float x, float y, DWORD cc) {
+        return V{c.x + (rr.x * x + uu.x * y) * R, c.y + (rr.y * x + uu.y * y) * R, c.z + (rr.z * x + uu.z * y) * R, cc,
+                 0.5f + 0.5f * x, 0.5f - 0.5f * y};
+    };
+    for (int i = 0; i < K; i++) {
+        float a0 = 6.2831853f * i / K, a1 = 6.2831853f * (i + 1) / K;
+        float c0 = cosf(a0), s0 = sinf(a0), c1 = cosf(a1), s1 = sinf(a1);
+        const float ri = 0.78f;
+        v.push_back(Q(0, 0, col(1))); v.push_back(Q(c0 * ri, s0 * ri, col(1))); v.push_back(Q(c1 * ri, s1 * ri, col(1)));
+        V a = Q(c0 * ri, s0 * ri, col(1)), b = Q(c1 * ri, s1 * ri, col(1)), a2 = Q(c0, s0, col(0.25f)), b2 = Q(c1, s1, col(0.25f));
+        v.push_back(a); v.push_back(a2); v.push_back(b2);
+        v.push_back(a); v.push_back(b2); v.push_back(b);
+    }
+    size_t n_disc = v.size();
+    // reticolo M84: palo dal basso fino al centro, linea orizzontale sottile; punto rosso al centro
+    auto rect = [&](float x0, float y0, float x1, float y1, DWORD cc) {
+        V a = Q(x0, y0, cc), b = Q(x1, y0, cc), d = Q(x1, y1, cc), e = Q(x0, y1, cc);
+        v.push_back(a); v.push_back(b); v.push_back(d); v.push_back(a); v.push_back(d); v.push_back(e);
+    };
+    if (tex) {
+        DWORD k = 0xFF000000;
+        rect(-0.03f, -1.0f, 0.03f, 0.0f, k);
+        rect(-1.0f, -0.006f, 1.0f, 0.006f, k);
+        rect(-0.012f, -0.012f, 0.012f, 0.012f, 0xFFFF2020);
+    }
+    IDirect3DStateBlock9* sb = nullptr;
+    if (FAILED(dev->CreateStateBlock(D3DSBT_ALL, &sb))) return;
+    D3DMATRIX I = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    dev->SetTransform(D3DTS_WORLD, &I);
+    dev->SetTransform(D3DTS_VIEW, (const D3DMATRIX*)view);
+    dev->SetTransform(D3DTS_PROJECTION, (const D3DMATRIX*)proj);
+    dev->SetVertexShader(nullptr);
+    dev->SetPixelShader(nullptr);
+    dev->SetFVF(D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1);
+    dev->SetTexture(0, tex);
+    dev->SetTexture(1, nullptr);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, tex ? D3DTOP_MODULATE : D3DTOP_SELECTARG2);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+    dev->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
+    dev->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+    dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+    dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+    dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+    dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+    dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+    dev->SetRenderState(D3DRS_ZENABLE, FALSE);   // l'arma ha la sua fetta di profondita': il disco va sopra
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+    dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CLIPPING, TRUE);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+    dev->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+    pcvr::raw_draw_up(dev, D3DPT_TRIANGLELIST, (UINT)(n_disc / 3), v.data(), sizeof(V));
+    if (v.size() > n_disc) {
+        dev->SetTexture(0, nullptr);
+        dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);
+        pcvr::raw_draw_up(dev, D3DPT_TRIANGLELIST, (UINT)((v.size() - n_disc) / 3), v.data() + n_disc, sizeof(V));
+    }
+    sb->Apply();
+    sb->Release();
+}
+
+// Porta (o oggetto) toccata con la mano destra: "usa" senza stringere (richiesta dell'utente). Due campioni sulla
+// profondita' dell'occhio destro lungo la retta occhio -> punta delle dita: vicino all'occhio libero e dita nascoste =
+// una superficie fra i due (la mano la tocca o ci passa dentro). Stessi test di occlusione del laser (pixel dell'arma esclusi
+// con lo stencil). Risultato al fotogramma dopo; 3 letture di fila = mano sulla superficie: allora l'impugnatura destra
+// manda "usa" verso la mano (l'utente: tocco piu' impugnatura, non il tocco da solo).
+struct Touch {
+    IDirect3DQuery9* vis[2] = {};
+    IDirect3DQuery9* tot[2] = {};
+    bool pending = false, ok = false, failed = false;
+    int on = 0, off = 0;
+} TCH;
+
+void touch_read() {
+    if (!TCH.pending) return;
+    DWORD v[2], t[2];
+    for (int i = 0; i < 2; i++) {
+        if (TCH.vis[i]->GetData(&v[i], sizeof(DWORD), 0) != S_OK || TCH.tot[i]->GetData(&t[i], sizeof(DWORD), 0) != S_OK) return;
+    }
+    TCH.pending = false;
+    bool touch = t[0] > 0 && t[1] > 0 && v[0] * 2 > t[0] && v[1] * 5 < t[1];
+    if (touch) { TCH.on++; TCH.off = 0; } else { TCH.off++; TCH.on = 0; }
+    g_hand_touch = TCH.on >= 3;
+    if (getenv("PCVR_TOUCH_LOG") && g_frame_no % 15 == 0)
+        logf("mohaa: (prova) tocco: prima %lu/%lu, dopo %lu/%lu, di fila %d", v[0], t[0], v[1], t[1], TCH.on);
+    static bool was = false;
+    if (g_hand_touch != was) logf("mohaa: mano destra %s una superficie", g_hand_touch ? "su" : "via da");
+    was = g_hand_touch;
+}
+
+void touch_test(IDirect3DDevice9* dev, const float view[16], const float proj[16]) {
+    if (TCH.pending) return;
+    if (!C.use_touch || TCH.failed || !L.have_qr || !g_hand_ok[1] || !A.active || !touch_reach()) {
+        TCH.on = 0;
+        g_hand_touch = false;
+        return;
+    }
+    if (!TCH.ok) {
+        for (int i = 0; i < 2; i++)
+            if (FAILED(dev->CreateQuery(D3DQUERYTYPE_OCCLUSION, &TCH.vis[i])) || FAILED(dev->CreateQuery(D3DQUERYTYPE_OCCLUSION, &TCH.tot[i]))) {
+                TCH.failed = true;
+                return;
+            }
+        TCH.ok = true;
+    }
+    float upm = cfg().vr_units_per_meter;
+    const st::HandInfo& h = g_hand[1];
+    vm::Vec3 hf = vm::qrot(vm::Quat{h.q[0], h.q[1], h.q[2], h.q[3]}, {0, 0, 1});
+    vm::Vec3 P{(h.p[0] + hf.x * 0.08f) * upm, (h.p[1] + hf.y * 0.08f) * upm, (h.p[2] + hf.z * 0.08f) * upm};
+    const float* M = view;
+    vm::Vec3 ex{M[0], M[4], M[8]}, ey{M[1], M[5], M[9]};
+    vm::Vec3 ep{-(M[12] * M[0] + M[13] * M[1] + M[14] * M[2]), -(M[12] * M[4] + M[13] * M[5] + M[14] * M[6]),
+                -(M[12] * M[8] + M[13] * M[9] + M[14] * M[10])};
+    vm::Vec3 u = v3norm(v3sub(P, ep));
+    // 0: 10 cm davanti all'occhio (deve essere libero), 1: la punta delle dita (nascosta = c'e' una superficie fra
+    // occhio e dita: la mano la tocca o ci passa dentro; dopo i passi veri contro la porta la mano entra anche 20 cm)
+    vm::Vec3 S[2] = {v3add(ep, v3scale(u, 0.10f * upm)), P};
+    float pr[16];
+    memcpy(pr, proj, sizeof(pr));
+    pr[10] = L.world_q; pr[14] = L.world_r;
+    IDirect3DStateBlock9* sb = nullptr;
+    if (FAILED(dev->CreateStateBlock(D3DSBT_ALL, &sb))) return;
+    D3DMATRIX I = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    dev->SetTransform(D3DTS_WORLD, &I);
+    dev->SetTransform(D3DTS_VIEW, (const D3DMATRIX*)view);
+    dev->SetTransform(D3DTS_PROJECTION, (const D3DMATRIX*)pr);
+    dev->SetVertexShader(nullptr);
+    dev->SetPixelShader(nullptr);
+    dev->SetFVF(D3DFVF_XYZ);
+    dev->SetTexture(0, nullptr);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ZENABLE, TRUE);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+    dev->SetRenderState(D3DRS_CLIPPING, TRUE);
+    dev->SetRenderState(D3DRS_STENCILENABLE, TRUE);
+    dev->SetRenderState(D3DRS_STENCILFUNC, D3DCMP_NOTEQUAL);
+    dev->SetRenderState(D3DRS_STENCILREF, 0x80);
+    dev->SetRenderState(D3DRS_STENCILMASK, 0x80);
+    dev->SetRenderState(D3DRS_STENCILWRITEMASK, 0);
+    dev->SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_KEEP);
+    dev->SetRenderState(D3DRS_STENCILFAIL, D3DSTENCILOP_KEEP);
+    dev->SetRenderState(D3DRS_STENCILZFAIL, D3DSTENCILOP_KEEP);
+    for (int i = 0; i < 2; i++) {
+        vm::Vec3 c = S[i];
+        float s = (i == 0 ? 0.01f : 0.05f) * upm;   // dita: quadrato di 10 cm, oltre la sagoma dell'arma (stencil)
+        vm::Vec3 v[4] = {v3sub(v3sub(c, v3scale(ex, s)), v3scale(ey, s)), v3sub(v3add(c, v3scale(ex, s)), v3scale(ey, s)),
+                         v3add(v3sub(c, v3scale(ex, s)), v3scale(ey, s)), v3add(v3add(c, v3scale(ex, s)), v3scale(ey, s))};
+        dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_ALWAYS);
+        TCH.tot[i]->Issue(D3DISSUE_BEGIN);
+        pcvr::raw_draw_up(dev, D3DPT_TRIANGLESTRIP, 2, v, sizeof(vm::Vec3));
+        TCH.tot[i]->Issue(D3DISSUE_END);
+        dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+        TCH.vis[i]->Issue(D3DISSUE_BEGIN);
+        pcvr::raw_draw_up(dev, D3DPT_TRIANGLESTRIP, 2, v, sizeof(vm::Vec3));
+        TCH.vis[i]->Issue(D3DISSUE_END);
+    }
+    TCH.pending = true;
+    sb->Apply();
+    sb->Release();
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// Binocolo ([mohaa] binoculars = 1). Nel gioco e' un oggetto dell'inventario (models/items/binoculars.tik, classe
+// InventoryItem: tabella virtuale RVA 0x1A4958 di gamex86.dll) con "zoom 20 1": in mano il gioco restringe la vista
+// e disegna la maschera 2D, nessun modello in prima persona (idle: "surface all +nodraw"). Arma attiva del giocatore:
+// Player+0x3E8 (tests\bino2: binocolo -> entita' 219, weapnext -> Colt, weapprev -> di nuovo 219).
+// Qui: il modello del gioco (binoculars.skd: un osso, 544 vertici, 592 triangoli, in cm; scala del TIKI 0,52 unita'
+// per cm) con la sua texture (textures/models/items/binoculars.tga) letti dai pak a runtime e disegnati nella mano
+// sinistra, tenuto per il tubo sinistro; oculari a z -11,1 (centri x -3,7 / +4,0, y 2,83), obiettivi a z +9,3 (x -7,9 /
+// +8,2, y 3,5). Due viste in piu', una per obiettivo lungo l'asse del binocolo: ogni oculare ha la sua immagine
+// (profondita' come in un binocolo vero). Campo di ogni oculare = quello di un cerchio della maschera 2D del gioco.
+// Grilletto = "usa" del gioco (activateitem) verso il centro del binocolo. Note: docs\giochi\MOHAA.md.
+struct BinocModel {
+    bool tried = false, ok = false;
+    struct V { float x, y, z, nx, ny, nz, u, v; };
+    std::vector<V> vtx;
+    std::vector<uint16_t> idx;
+    int tw = 0, th = 0;
+    std::vector<uint32_t> pix;      // A8R8G8B8, dall'alto
+    IDirect3DTexture9* tex = nullptr;
+    IDirect3DDevice9* tex_dev = nullptr;
+} BM;
+
+bool tga_decode(const std::vector<uint8_t>& d, int& w, int& h, std::vector<uint32_t>& out) {
+    if (d.size() < 18) return false;
+    int idl = d[0], type = d[2], bpp = d[16], desc = d[17];
+    w = d[12] | (d[13] << 8); h = d[14] | (d[15] << 8);
+    if ((type != 2 && type != 10) || (bpp != 24 && bpp != 32) || w <= 0 || h <= 0 || w > 4096 || h > 4096) return false;
+    int bp = bpp / 8;
+    size_t p = 18 + idl;
+    std::vector<uint32_t> px((size_t)w * h);
+    auto rd = [&](size_t q) -> uint32_t {
+        uint8_t b = d[q], g = d[q + 1], r = d[q + 2], a = bp == 4 ? d[q + 3] : 255;
+        return (uint32_t)a << 24 | (uint32_t)r << 16 | (uint32_t)g << 8 | b;
+    };
+    size_t n = (size_t)w * h, i = 0;
+    if (type == 2) {
+        if (p + n * bp > d.size()) return false;
+        for (; i < n; i++) px[i] = rd(p + i * bp);
+    } else {
+        while (i < n) {
+            if (p >= d.size()) return false;
+            int c = d[p++];
+            int k = (c & 0x7F) + 1;
+            if (c & 0x80) {
+                if (p + bp > d.size()) return false;
+                uint32_t v = rd(p); p += bp;
+                for (int j = 0; j < k && i < n; j++) px[i++] = v;
+            } else {
+                if (p + (size_t)k * bp > d.size()) return false;
+                for (int j = 0; j < k && i < n; j++, p += bp) px[i++] = rd(p);
+            }
+        }
+    }
+    out.resize(n);
+    bool top = (desc & 0x20) != 0;
+    for (int y = 0; y < h; y++) memcpy(&out[(size_t)y * w], &px[(size_t)(top ? y : h - 1 - y) * w], (size_t)w * 4);
+    return true;
+}
+
+void binoc_load() {
+    if (BM.tried) return;
+    BM.tried = true;
+    std::vector<uint8_t> d;
+    if (!pk3::read_file("models/items/binoculars/binoculars.skd", d)) { logf("mohaa: binocolo: binoculars.skd non trovato nei pak"); return; }
+    auto I = [&](size_t o) { int v; memcpy(&v, &d[o], 4); return v; };
+    auto F = [&](size_t o) { float v; memcpy(&v, &d[o], 4); return v; };
+    if (d.size() < 300 || memcmp(d.data(), "SKMD", 4) != 0 || I(4) != 5) { logf("mohaa: binocolo: binoculars.skd di formato inatteso"); return; }
+    int nS = I(72), oS = I(84);
+    if (nS < 1 || oS <= 0 || (size_t)oS + 100 > d.size()) return;
+    size_t o = (size_t)oS;
+    int nT = I(o + 68), nV = I(o + 72), oT = I(o + 80), oV = I(o + 84);
+    if (nV <= 0 || nV > 65535 || nT <= 0 || o + oT + (size_t)nT * 12 > d.size()) return;
+    size_t vo = o + oV;
+    for (int v = 0; v < nV; v++) {
+        if (vo + 28 > d.size()) return;
+        BinocModel::V x{};
+        x.nx = F(vo); x.ny = F(vo + 4); x.nz = F(vo + 8); x.u = F(vo + 12); x.v = F(vo + 16);
+        int nw = I(vo + 20), nm = I(vo + 24);
+        vo += 28 + (size_t)nm * 16;
+        if (nw < 1 || vo + (size_t)nw * 20 > d.size()) return;
+        // peso: osso (int), peso (float), offset (3 float); un solo osso, peso 1: posizione = offset
+        x.x = F(vo + 8); x.y = F(vo + 12); x.z = F(vo + 16);
+        vo += (size_t)nw * 20;
+        BM.vtx.push_back(x);
+    }
+    for (int t = 0; t < nT * 3; t++) {
+        int k = I(o + oT + (size_t)t * 4);
+        if (k < 0 || k >= nV) return;
+        BM.idx.push_back((uint16_t)k);
+    }
+    std::vector<uint8_t> td;
+    if (!pk3::read_file("textures/models/items/binoculars.tga", td) || !tga_decode(td, BM.tw, BM.th, BM.pix)) {
+        logf("mohaa: binocolo: texture binoculars.tga non letta: modello grigio");
+        BM.tw = BM.th = 0;
+    }
+    BM.ok = true;
+    logf("mohaa: binocolo: modello del gioco letto (%d vertici, %d triangoli), texture %dx%d", nV, nT, BM.tw, BM.th);
+}
+
+bool binoc_in_hand() {
+    if (!C.binoculars || g_noweapon < 10) return false;
+    HMODULE gm = GetModuleHandleA("gamex86.dll");
+    if (!gm) return false;
+    const BYTE* gl = (const BYTE*)gm + 0x215718;
+    __try {
+        const BYTE* ge = *(const BYTE* const*)(gl + 0x90);
+        int sz = *(const int*)(gl + 0x94);
+        if (!ge || sz != 0x364) return false;
+        const BYTE* pl = *(const BYTE* const*)(ge + 0x308);
+        if (!pl) return false;
+        const BYTE* w = *(const BYTE* const*)(pl + 0x3E8);
+        return w && *(const uintptr_t*)w == (uintptr_t)gm + 0x1A4958;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+struct Binoc {
+    int frame = -1;
+    bool on = false;
+    vm::Vec3 eyep[2], ax, up, rt;   // oculari (spazio del corpo, metri), asse verso gli obiettivi, su, destra
+    vm::Vec3 cam[2];                // telecamere: negli obiettivi (sinistro, destro)
+    vm::Vec3 mid;                   // in mezzo agli obiettivi: da qui la mira del gioco
+    float ipd_u = 0;                // distanza fra gli occhi (unita'), dalle viste degli occhi del fotogramma prima
+    vm::Vec3 eye_u[2];
+    bool scale_said = false;
+    float r = 0.017f;               // raggio del vetro dell'oculare (metri)
+    float tan_half = 0;
+    bool said = false;
+} BN;
+
+// punto del modello (cm) -> spazio del corpo (metri): x destra, y su, z del modello (oculari -> obiettivi) = z della
+// mano sinistra (avanti; tests\bino4: col segno invertito gli obiettivi stavano verso la faccia)
+// grandezza: binoc_scale, oppure (0) i centri degli oculari (7,71 cm del modello) alla distanza fra gli occhi del
+// visore (richiesta dell'utente: i centri delle due immagini all'IPD)
+float binoc_scale_now() {
+    if (C.binoc_scale > 0) return C.binoc_scale;
+    float ipd = BN.ipd_u > 0 ? BN.ipd_u : 0.064f * cfg().vr_units_per_meter;
+    return ipd / (7.71f * 0.52f);
+}
+// girato in giu' di binoc_pitch gradi attorno all'asse destra/sinistra della mano: con la mano quasi in verticale il
+// binocolo sta orizzontale
+vm::Vec3 binoc_tilt(vm::Vec3 a) {
+    float p = C.binoc_pitch * RAD, c = cosf(p), sn = sinf(p);
+    return vm::Vec3{a.x, a.y * c - a.z * sn, a.y * sn + a.z * c};
+}
+vm::Vec3 binoc_point(float x, float y, float z) {
+    const float s = 0.52f * binoc_scale_now();
+    float upm = cfg().vr_units_per_meter;
+    const st::HandInfo& h = g_hand[0];
+    vm::Quat q{h.q[0], h.q[1], h.q[2], h.q[3]};
+    vm::Vec3 a = binoc_tilt({(x - C.binoc_hold[0]) * s / upm, (y - C.binoc_hold[1]) * s / upm, (z - C.binoc_hold[2]) * s / upm});
+    vm::Vec3 m = vm::qrot(q, a);
+    return vm::Vec3{h.p[0] + m.x, h.p[1] + m.y, h.p[2] + m.z};
+}
+
+void binoc_update() {
+    if (BN.frame == g_frame_no) return;
+    BN.frame = g_frame_no;
+    bool on = A.active && g_hand_ok[0] && binoc_in_hand();
+    if (on) binoc_load();
+    on = on && BM.ok;
+    if (on != BN.on) logf("mohaa: binocolo %s", on ? "nella mano sinistra: modello e oculari" : "via");
+    BN.on = on;
+    BN.tan_half = 0;
+    if (!on) return;
+    BN.eyep[0] = binoc_point(-3.70f, 2.83f, -11.2f);
+    BN.eyep[1] = binoc_point(4.01f, 2.83f, -11.2f);
+    vm::Vec3 a = binoc_point(0.15f, 3.2f, -11.2f), b = binoc_point(0.15f, 3.2f, 9.3f);
+    BN.ax = v3norm(v3sub(b, a));
+    vm::Vec3 u = v3sub(binoc_point(0.15f, 13.2f, -11.2f), a);
+    BN.up = v3norm(v3sub(u, v3scale(BN.ax, dot(u, BN.ax))));
+    BN.rt = v3norm(v3cross(BN.up, BN.ax));
+    BN.cam[0] = binoc_point(-7.91f, 3.52f, 9.3f);
+    BN.cam[1] = binoc_point(8.22f, 3.52f, 9.3f);
+    BN.mid = b;
+    // vetro: 3/4 della coppa dell'oculare (raggio 2,18 cm del modello)
+    BN.r = 0.75f * 2.18f * 0.52f * binoc_scale_now() / cfg().vr_units_per_meter;
+    if (!BN.scale_said && BN.ipd_u > 0) {
+        BN.scale_said = true;
+        logf("mohaa: binocolo: grandezza %.2f (%s), occhi a %.1f mm, girato in giu' di %.1f gradi", binoc_scale_now(),
+             C.binoc_scale > 0 ? "binoc_scale" : "oculari all'IPD", BN.ipd_u / cfg().vr_units_per_meter * 1000, C.binoc_pitch);
+    }
+    // campo di ogni oculare = un cerchio della maschera 2D del gioco: zoom 20 gradi (orizzontali, 800 pixel), cerchi
+    // di raggio 194,5 pixel (tests\bino1): tan = tan(10 gradi) * 194,5 / 400 -> 9,8 gradi
+    BN.tan_half = tanf(10.0f * RAD) * 194.5f / 400.0f;
+    if (!BN.said) {
+        BN.said = true;
+        logf("mohaa: binocolo: campo di ogni oculare %.1f gradi (come un cerchio del gioco)", 2 * atanf(BN.tan_half) * DEG);
+    }
+}
+
+bool binoc_on() { binoc_update(); return BN.on; }
+void binoc_aim(vm::Vec3& o, vm::Vec3& d) { o = BN.mid; d = BN.ax; }
+
+bool binoc_extra_view(ExtraView& v) {
+    binoc_update();
+    if (!BN.on || BN.tan_half <= 0) return false;
+    float upm = cfg().vr_units_per_meter;
+    const vm::Vec3 &r = BN.rt, &u = BN.up, &f = BN.ax;
+    for (int i = 0; i < 2; i++) {
+        vm::Vec3 o = v3scale(BN.cam[i], upm);
+        float m[16] = {r.x, u.x, f.x, 0, r.y, u.y, f.y, 0, r.z, u.z, f.z, 0, -dot(r, o), -dot(u, o), -dot(f, o), 1};
+        memcpy(i ? v.view2 : v.view, m, sizeof(m));
+    }
+    v.count = 2;
+    v.tan_half = BN.tan_half;
+    v.size = C.scope_size;
+    return true;
+}
+
+void draw_binoc(IDirect3DDevice9* dev, int eye, const float view[16], const float proj[16]) {
+    if (eye > 1) return;
+    {
+        const float* Mv = view;
+        BN.eye_u[eye] = vm::Vec3{-(Mv[12] * Mv[0] + Mv[13] * Mv[1] + Mv[14] * Mv[2]), -(Mv[12] * Mv[4] + Mv[13] * Mv[5] + Mv[14] * Mv[6]),
+                                 -(Mv[12] * Mv[8] + Mv[13] * Mv[9] + Mv[14] * Mv[10])};
+        if (eye == 1) {
+            float d = v3len(v3sub(BN.eye_u[1], BN.eye_u[0]));
+            float upm = cfg().vr_units_per_meter;
+            if (d > 0.04f * upm && d < 0.09f * upm) BN.ipd_u = d;
+        }
+    }
+    binoc_update();
+    if (!BN.on) return;
+    float upm = cfg().vr_units_per_meter;
+    if (BM.tw > 0 && (!BM.tex || BM.tex_dev != dev)) {
+        if (BM.tex) { BM.tex->Release(); BM.tex = nullptr; }
+        if (SUCCEEDED(dev->CreateTexture(BM.tw, BM.th, 1, D3DUSAGE_DYNAMIC, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &BM.tex, nullptr))) {
+            D3DLOCKED_RECT lr;
+            if (SUCCEEDED(BM.tex->LockRect(0, &lr, nullptr, D3DLOCK_DISCARD))) {
+                for (int y = 0; y < BM.th; y++) memcpy((BYTE*)lr.pBits + (size_t)y * lr.Pitch, &BM.pix[(size_t)y * BM.tw], (size_t)BM.tw * 4);
+                BM.tex->UnlockRect(0);
+            }
+            BM.tex_dev = dev;
+        }
+    }
+    struct V { float x, y, z; DWORD col; float tu, tv; };
+    // modello
+    const st::HandInfo& h = g_hand[0];
+    vm::Quat q{h.q[0], h.q[1], h.q[2], h.q[3]};
+    vm::Vec3 light = v3norm(vm::Vec3{0.3f, 0.9f, -0.4f});
+    std::vector<V> mv;
+    mv.reserve(BM.idx.size());
+    std::vector<V> pv(BM.vtx.size());
+    for (size_t i = 0; i < BM.vtx.size(); i++) {
+        const auto& x = BM.vtx[i];
+        vm::Vec3 p = v3scale(binoc_point(x.x, x.y, x.z), upm);
+        vm::Vec3 n = vm::qrot(q, binoc_tilt(vm::Vec3{x.nx, x.ny, x.nz}));
+        float l = 0.45f + 0.55f * (std::max)(0.0f, dot(n, light));
+        BYTE c = (BYTE)(255 * (std::min)(1.0f, l));
+        pv[i] = V{p.x, p.y, p.z, D3DCOLOR_ARGB(255, c, c, c), x.u, x.v};
+    }
+    for (uint16_t k : BM.idx) mv.push_back(pv[k]);
+    // oculari: disco con l'immagine ingrandita (o vetro scuro), poco fuori dal vetro, visibile solo da dietro
+    const float* Mv = view;
+    vm::Vec3 ep{-(Mv[12] * Mv[0] + Mv[13] * Mv[1] + Mv[14] * Mv[2]), -(Mv[12] * Mv[4] + Mv[13] * Mv[5] + Mv[14] * Mv[6]),
+                -(Mv[12] * Mv[8] + Mv[13] * Mv[9] + Mv[14] * Mv[10])};
+    std::vector<V> dvs[2];          // dischi degli oculari: ognuno con la sua immagine
+    IDirect3DTexture9* ets[2] = {};
+    std::vector<V> cross;           // crocetta piccola al centro di ogni immagine: il punto indicato (richiesta dell'utente)
+    const int K = 32;
+    for (int e = 0; e < 2; e++) {
+        IDirect3DTexture9* et = BN.tan_half > 0 ? pcvr::stereo::extra_view_texture(e) : nullptr;
+        ets[e] = et;
+        std::vector<V>& dv = dvs[e];
+        vm::Vec3 E = v3scale(BN.eyep[e], upm);
+        if (getenv("PCVR_BINOC_LOG") && g_frame_no % 60 == 0)
+            logf("mohaa: (prova) binocolo occhio %d oculare %d: occhio %.1f %.1f %.1f, oculare %.1f %.1f %.1f, asse %.2f %.2f %.2f, prodotto %.2f",
+                 eye, e, ep.x, ep.y, ep.z, E.x, E.y, E.z, BN.ax.x, BN.ax.y, BN.ax.z, dot(v3sub(ep, E), BN.ax));
+        if (dot(v3sub(ep, E), BN.ax) >= 0) continue;
+        vm::Vec3 c = v3sub(E, v3scale(BN.ax, 0.002f * upm));
+        float R = BN.r * upm;
+        auto col = [&](float k) { BYTE b = (BYTE)(255 * k * (et ? 1.0f : 0.12f)); return D3DCOLOR_ARGB(255, b, b, b); };
+        auto Q = [&](float x, float y, DWORD cc) {
+            return V{c.x + (BN.rt.x * x + BN.up.x * y) * R, c.y + (BN.rt.y * x + BN.up.y * y) * R, c.z + (BN.rt.z * x + BN.up.z * y) * R,
+                     cc, 0.5f + 0.5f * x, 0.5f - 0.5f * y};
+        };
+        for (int i = 0; i < K; i++) {
+            float a0 = 6.2831853f * i / K, a1 = 6.2831853f * (i + 1) / K;
+            float c0 = cosf(a0), s0 = sinf(a0), c1 = cosf(a1), s1 = sinf(a1);
+            const float ri = 0.8f;
+            dv.push_back(Q(0, 0, col(1))); dv.push_back(Q(c0 * ri, s0 * ri, col(1))); dv.push_back(Q(c1 * ri, s1 * ri, col(1)));
+            V a = Q(c0 * ri, s0 * ri, col(1)), b = Q(c1 * ri, s1 * ri, col(1)), a2 = Q(c0, s0, col(0.2f)), b2 = Q(c1, s1, col(0.2f));
+            dv.push_back(a); dv.push_back(a2); dv.push_back(b2);
+            dv.push_back(a); dv.push_back(b2); dv.push_back(b);
+        }
+        if (et) {   // bracci lunghi 0,12 del raggio, spessi 0,012: centro di ogni immagine = dove va il "fuoco"
+            const DWORD k = 0xFF000000;
+            auto rect = [&](float x0, float y0, float x1, float y1) {
+                V p0 = Q(x0, y0, k), p1 = Q(x1, y0, k), p2 = Q(x1, y1, k), p3 = Q(x0, y1, k);
+                cross.push_back(p0); cross.push_back(p1); cross.push_back(p2);
+                cross.push_back(p0); cross.push_back(p2); cross.push_back(p3);
+            };
+            rect(-0.12f, -0.006f, 0.12f, 0.006f);
+            rect(-0.006f, -0.12f, 0.006f, 0.12f);
+        }
+    }
+    IDirect3DStateBlock9* sb = nullptr;
+    if (FAILED(dev->CreateStateBlock(D3DSBT_ALL, &sb))) return;
+    D3DMATRIX I = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    dev->SetTransform(D3DTS_WORLD, &I);
+    dev->SetTransform(D3DTS_VIEW, (const D3DMATRIX*)view);
+    // proiezione con il piano vicino 20 volte piu' vicino e la profondita' in una fetta davanti a tutto (come l'arma
+    // del gioco): gli oculari agli occhi stanno a 1-3 cm, dentro il piano vicino del gioco (4 unita', ~8 cm) e
+    // sparivano tagliati (tests\bino5)
+    float pj[16];
+    memcpy(pj, proj, sizeof(pj));
+    if (fabsf(pj[10]) > 1e-6f) {
+        float zn = -pj[14] / pj[10] * 0.05f;                  // z di vista del nuovo piano vicino
+        float d2 = (zn * pj[10] + pj[14]) / (zn * pj[11] + pj[15]);
+        const float slice = 0.02f;
+        for (int i = 0; i < 4; i++) pj[i * 4 + 2] = slice * (pj[i * 4 + 2] - d2 * pj[i * 4 + 3]) / (1 - d2);
+    }
+    dev->SetTransform(D3DTS_PROJECTION, (const D3DMATRIX*)pj);
+    dev->SetVertexShader(nullptr);
+    dev->SetPixelShader(nullptr);
+    dev->SetFVF(D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1);
+    dev->SetTexture(1, nullptr);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+    dev->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
+    dev->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+    dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+    dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+    dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+    dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP);
+    dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+    dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CLIPPING, TRUE);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+    dev->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+    // il modello: con la profondita' (nella fetta davanti: si copre da solo, sta sopra al mondo)
+    dev->SetRenderState(D3DRS_ZENABLE, TRUE);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+    dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+    dev->SetTexture(0, BM.tex);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, BM.tex ? D3DTOP_MODULATE : D3DTOP_SELECTARG2);
+    if (!mv.empty()) pcvr::raw_draw_up(dev, D3DPT_TRIANGLELIST, (UINT)(mv.size() / 3), mv.data(), sizeof(V));
+    dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+    dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+    for (int e = 0; e < 2; e++) {
+        if (dvs[e].empty()) continue;
+        dev->SetTexture(0, ets[e]);
+        dev->SetTextureStageState(0, D3DTSS_COLOROP, ets[e] ? D3DTOP_MODULATE : D3DTOP_SELECTARG2);
+        pcvr::raw_draw_up(dev, D3DPT_TRIANGLELIST, (UINT)(dvs[e].size() / 3), dvs[e].data(), sizeof(V));
+    }
+    if (!cross.empty()) {
+        dev->SetTexture(0, nullptr);
+        dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);
+        pcvr::raw_draw_up(dev, D3DPT_TRIANGLELIST, (UINT)(cross.size() / 3), cross.data(), sizeof(V));
+    }
+    sb->Apply();
+    sb->Release();
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// Selezione rapida delle armi (levetta destra su: "selezione_armi"). Davanti alla mano destra compare un poligono
+// regolare con un vertice per arma (4 armi = quadrato, 5 = pentagono...); in ogni vertice il modello del gioco in
+// miniatura. Mano sulla miniatura (si illumina) + impugnatura destra = il gioco prende quell'arma (use "nome", il suo
+// comando); impugnatura lontano da tutte o levetta su di nuovo = chiuso senza scegliere.
+// Armi del giocatore: entita' con proprietario il giocatore (+0x3F0), modello +0x58 (str), nome +0x408 (str), tipo
+// +0x4D4 (str: pistol, rifle, smg...); arma in mano Player+0x3E8 (tests\inv1, inv2).
+// Modelli: models/weapons/<arma>.tik (con $include) -> path + skelmodel (.skd, SKMD 5) e prima animazione (.skc, SKAN
+// 13: posa del primo fotogramma). Ossa: posizione + quaternione per canale; le rotazioni si applicano coniugate (con
+// quelle dirette il cannocchiale del Kar98 finiva sotto il calcio). Pezzi nascosti dall'animazione di riposo
+// ("entry surface X +nodraw": la lastrina del Kar98). Texture dallo shader (scripts/*.shader, prima "map" non in
+// textures/common/), ridotte a 256 punti al massimo.
+// Orientamento uniforme: asse lungo = canna, bocca = estremita' piu' sottile, altezza = massima estensione attorno alla
+// canna (area dei triangoli), impugnatura/caricatore/calcio sotto la linea della canna (verificato sulle 20 armi dei pak).
+struct WMini {
+    bool ok = false;
+    float len = 0;                                   // lunghezza (cm del modello)
+    struct V { float f, u, r, nf, nu, nr, tu, tv; };  // coordinate normalizzate (cm, centro del modello)
+    struct Surf {
+        std::vector<V> tri;                          // triangoli espansi
+        int tw = 0, th = 0;
+        std::vector<uint32_t> pix;
+        IDirect3DTexture9* tex = nullptr;
+        IDirect3DDevice9* tex_dev = nullptr;
+    };
+    std::vector<Surf> surf;
+};
+std::unordered_map<std::string, WMini> g_wmini;
+std::recursive_mutex g_wmini_mtx;   // g_wmini, shader -> texture: anche dal thread di wheel_preload
+
+std::string tik_text(const std::string& name, int depth = 0) {
+    std::vector<uint8_t> d;
+    if (depth > 4 || !pk3::read_file(name.c_str(), d)) return "";
+    std::string s(d.begin(), d.end()), o;
+    for (size_t i = 0; i < s.size(); i++) {   // commenti //
+        if (s[i] == '/' && i + 1 < s.size() && s[i + 1] == '/') { while (i < s.size() && s[i] != '\n') i++; }
+        if (i < s.size()) o += s[i];
+    }
+    std::string r;
+    size_t p = 0;
+    for (;;) {
+        size_t q = o.find("$include", p);
+        if (q == std::string::npos) { r += o.substr(p); break; }
+        r += o.substr(p, q - p);
+        size_t a = q + 8;
+        while (a < o.size() && isspace((unsigned char)o[a])) a++;
+        size_t b = a;
+        while (b < o.size() && !isspace((unsigned char)o[b])) b++;
+        r += tik_text(o.substr(a, b - a), depth + 1);
+        p = b;
+    }
+    return r;
+}
+// parole (spazi, a capo; le graffe sono parole a se')
+std::vector<std::string> tik_words(const std::string& s) {
+    std::vector<std::string> w;
+    std::string cur;
+    bool quote = false;
+    for (char c : s) {
+        if (c == '"') { quote = !quote; continue; }
+        if (!quote && (isspace((unsigned char)c) || c == '{' || c == '}')) {
+            if (!cur.empty()) { w.push_back(cur); cur.clear(); }
+            if (c == '{' || c == '}') w.push_back(std::string(1, c));
+        } else cur += c;
+    }
+    if (!cur.empty()) w.push_back(cur);
+    return w;
+}
+std::string lower_s(std::string s) { for (auto& c : s) c = (char)tolower((unsigned char)c); return s; }
+
+// shader -> texture (prima "map" fuori da textures/common/)
+std::unordered_map<std::string, std::string> g_shader_map;
+bool g_shader_map_ok = false;
+void shader_map_load() {
+    if (g_shader_map_ok) return;
+    g_shader_map_ok = true;
+    std::vector<std::string> files;
+    pk3::list_files("scripts/", ".shader", files);
+    for (const auto& f : files) {
+        std::vector<std::string> w = tik_words(tik_text(f));
+        int depth = 0;
+        std::string name;
+        for (size_t i = 0; i < w.size(); i++) {
+            if (w[i] == "{") { depth++; continue; }
+            if (w[i] == "}") { depth--; if (depth == 0) name.clear(); continue; }
+            if (depth == 0) { name = lower_s(w[i]); continue; }
+            if (depth == 2 && (lower_s(w[i]) == "map" || lower_s(w[i]) == "clampmap") && i + 1 < w.size() && !name.empty()) {
+                std::string m = lower_s(w[i + 1]);
+                if (m.rfind("textures/common/", 0) == 0 || m[0] == '$') continue;
+                if (!g_shader_map.count(name)) g_shader_map[name] = m;
+            }
+        }
+    }
+    logf("mohaa: selezione armi: %d shader in %d file", (int)g_shader_map.size(), (int)files.size());
+}
+bool tex_load(const std::string& shader, int& w, int& h, std::vector<uint32_t>& pix) {
+    shader_map_load();
+    std::string t = g_shader_map.count(lower_s(shader)) ? g_shader_map[lower_s(shader)] : "";
+    std::vector<uint8_t> d;
+    std::string base = t.empty() ? "" : t.substr(0, t.find_last_of('.'));
+    if (base.empty() || !pk3::read_file((base + ".tga").c_str(), d) || !tga_decode(d, w, h, pix)) return false;
+    while ((w > 256 || h > 256) && w >= 2 && h >= 2) {   // riduzione 2x (media di 4 punti)
+        int nw = w / 2, nh = h / 2;
+        std::vector<uint32_t> o((size_t)nw * nh);
+        for (int y = 0; y < nh; y++)
+            for (int x = 0; x < nw; x++) {
+                uint32_t s[4] = {pix[(size_t)(2 * y) * w + 2 * x], pix[(size_t)(2 * y) * w + 2 * x + 1],
+                                 pix[(size_t)(2 * y + 1) * w + 2 * x], pix[(size_t)(2 * y + 1) * w + 2 * x + 1]};
+                uint32_t r = 0;
+                for (int c = 0; c < 32; c += 8) {
+                    uint32_t a = 0;
+                    for (int k = 0; k < 4; k++) a += (s[k] >> c) & 255;
+                    r |= (a / 4) << c;
+                }
+                o[(size_t)y * nw + x] = r;
+            }
+        pix.swap(o); w = nw; h = nh;
+    }
+    return true;
+}
+
+WMini& wmini_build(const std::string& tik);
+WMini& wmini_get(const std::string& tik) {
+    std::lock_guard<std::recursive_mutex> lk(g_wmini_mtx);
+    return wmini_build(tik);
+}
+WMini& wmini_build(const std::string& tik) {
+    auto it = g_wmini.find(tik);
+    if (it != g_wmini.end()) return it->second;
+    WMini& M = g_wmini[tik];
+    std::vector<std::string> w = tik_words(tik_text(tik));
+    std::string path, skd, skc;
+    std::vector<std::pair<std::string, std::string>> shaders;   // superficie -> shader
+    std::vector<std::string> hidden;
+    for (size_t i = 0; i + 1 < w.size(); i++) {
+        std::string k = lower_s(w[i]);
+        if (k == "path" && path.empty()) path = w[i + 1];
+        else if (k == "skelmodel" && skd.empty()) skd = w[i + 1];
+        else if (k == "surface" && i + 3 < w.size() && lower_s(w[i + 2]) == "shader") shaders.push_back({lower_s(w[i + 1]), w[i + 3]});
+        else if (k == "animations" && skc.empty() && i + 3 < w.size() && w[i + 1] == "{") {
+            skc = w[i + 3];
+            // blocco della prima animazione: pezzi nascosti a riposo
+            if (i + 4 < w.size() && w[i + 4] == "{") {
+                int dep = 0;
+                for (size_t j = i + 4; j < w.size(); j++) {
+                    if (w[j] == "{") dep++;
+                    else if (w[j] == "}") { if (--dep == 0) break; }
+                    else if (lower_s(w[j]) == "surface" && j + 2 < w.size() && w[j + 2] == "+nodraw") hidden.push_back(lower_s(w[j + 1]));
+                }
+            }
+        }
+    }
+    std::vector<uint8_t> d, a;
+    if (path.empty() || skd.empty() || skc.empty() || !pk3::read_file((path + "/" + skd).c_str(), d) ||
+        !pk3::read_file((path + "/" + skc).c_str(), a) || d.size() < 100 || a.size() < 100 ||
+        memcmp(d.data(), "SKMD", 4) != 0 || memcmp(a.data(), "SKAN", 4) != 0) {
+        logf("mohaa: selezione armi: modello di %s non letto (%s / %s / %s)", tik.c_str(), path.c_str(), skd.c_str(), skc.c_str());
+        return M;
+    }
+    auto I = [&](const std::vector<uint8_t>& b, size_t o) { int v = 0; if (o + 4 <= b.size()) memcpy(&v, &b[o], 4); return v; };
+    auto F = [&](const std::vector<uint8_t>& b, size_t o) { float v = 0; if (o + 4 <= b.size()) memcpy(&v, &b[o], 4); return v; };
+    // ossa
+    int nB = I(d, 76), oB = I(d, 80), nS = I(d, 72), oS = I(d, 84);
+    if (nB <= 0 || nB > 256 || nS <= 0 || nS > 64) return M;
+    std::vector<std::string> bn(nB), bp(nB);
+    {
+        size_t o = (size_t)oB;
+        for (int b = 0; b < nB; b++) {
+            if (o + 84 > d.size()) return M;
+            bn[b] = lower_s(std::string((const char*)&d[o], strnlen((const char*)&d[o], 32)));
+            bp[b] = lower_s(std::string((const char*)&d[o + 32], strnlen((const char*)&d[o + 32], 32)));
+            int e = I(d, o + 80);
+            if (e <= 0) return M;
+            o += e;
+        }
+    }
+    // canali del primo fotogramma
+    std::unordered_map<std::string, std::array<float, 4>> ch;
+    {
+        int nC = I(a, 36), oCN = I(a, 40), oc = I(a, 48 + 44);
+        for (int c = 0; c < nC && c < 512; c++) {
+            size_t no = (size_t)oCN + 32 * c, vo = (size_t)oc + 16 * c;
+            if (no + 32 > a.size() || vo + 16 > a.size()) break;
+            ch[lower_s(std::string((const char*)&a[no], strnlen((const char*)&a[no], 32)))] = {F(a, vo), F(a, vo + 4), F(a, vo + 8), F(a, vo + 12)};
+        }
+    }
+    auto qconj_rot = [](const vm::Quat& q, vm::Vec3 v) { return vm::qrot(vm::Quat{-q.x, -q.y, -q.z, q.w}, v); };
+    auto qmul_ = [](const vm::Quat& a_, const vm::Quat& b_) {
+        return vm::Quat{a_.w * b_.x + a_.x * b_.w + a_.y * b_.z - a_.z * b_.y, a_.w * b_.y - a_.x * b_.z + a_.y * b_.w + a_.z * b_.x,
+                        a_.w * b_.z + a_.x * b_.y - a_.y * b_.x + a_.z * b_.w, a_.w * b_.w - a_.x * b_.x - a_.y * b_.y - a_.z * b_.z};
+    };
+    std::vector<vm::Vec3> wp(nB);
+    std::vector<vm::Quat> wq(nB);
+    std::vector<int> done(nB, 0);
+    std::function<void(int)> pose = [&](int b) {
+        if (done[b]) return;
+        done[b] = 1;
+        auto pi = ch.find(bn[b] + " pos");
+        auto ri = ch.find(bn[b] + " rot");
+        vm::Vec3 p = pi != ch.end() ? vm::Vec3{pi->second[0], pi->second[1], pi->second[2]} : vm::Vec3{0, 0, 0};
+        vm::Quat q = ri != ch.end() ? vm::Quat{ri->second[0], ri->second[1], ri->second[2], ri->second[3]} : vm::Quat{};
+        for (int k = 0; k < nB; k++)
+            if (bn[k] == bp[b] && k != b) {
+                pose(k);
+                p = v3add(wp[k], qconj_rot(wq[k], p));
+                q = qmul_(q, wq[k]);
+                break;
+            }
+        wp[b] = p; wq[b] = q;
+    };
+    for (int b = 0; b < nB; b++) pose(b);
+    // superfici
+    struct RawS { std::string name; std::vector<vm::Vec3> p, n; std::vector<float> uv; std::vector<int> idx; };
+    std::vector<RawS> raw;
+    {
+        size_t o = (size_t)oS;
+        for (int s = 0; s < nS; s++) {
+            if (o + 100 > d.size()) return M;
+            RawS r;
+            r.name = lower_s(std::string((const char*)&d[o + 4], strnlen((const char*)&d[o + 4], 64)));
+            int nT = I(d, o + 68), nV = I(d, o + 72), oT = I(d, o + 80), oV = I(d, o + 84), oN = I(d, o + 92);
+            if (nV < 0 || nV > 65535 || nT < 0 || nT > 65535 || oN <= 0) return M;
+            size_t vo = o + oV;
+            for (int v = 0; v < nV; v++) {
+                if (vo + 28 > d.size()) return M;
+                vm::Vec3 nrm{F(d, vo), F(d, vo + 4), F(d, vo + 8)};
+                float tu = F(d, vo + 12), tv = F(d, vo + 16);
+                int nw = I(d, vo + 20), nm = I(d, vo + 24);
+                vo += 28 + (size_t)nm * 16;
+                if (nw < 1 || nw > 16 || vo + (size_t)nw * 20 > d.size()) return M;
+                vm::Vec3 acc{0, 0, 0}, nacc{0, 0, 0};
+                for (int k = 0; k < nw; k++) {
+                    int bi = I(d, vo + 20 * k);
+                    float wt = F(d, vo + 20 * k + 4);
+                    vm::Vec3 off{F(d, vo + 20 * k + 8), F(d, vo + 20 * k + 12), F(d, vo + 20 * k + 16)};
+                    if (bi < 0 || bi >= nB) continue;
+                    acc = v3add(acc, v3scale(v3add(wp[bi], qconj_rot(wq[bi], off)), wt));
+                    nacc = v3add(nacc, v3scale(qconj_rot(wq[bi], nrm), wt));
+                }
+                vo += (size_t)nw * 20;
+                r.p.push_back(acc); r.n.push_back(nacc); r.uv.push_back(tu); r.uv.push_back(tv);
+            }
+            for (int t = 0; t < nT * 3; t++) {
+                int k = I(d, o + oT + (size_t)t * 4);
+                if (k < 0 || k >= nV) return M;
+                r.idx.push_back(k);
+            }
+            if (std::find(hidden.begin(), hidden.end(), r.name) == hidden.end()) raw.push_back(std::move(r));
+            o += oN;
+        }
+    }
+    // orientamento
+    vm::Vec3 mn{1e9f, 1e9f, 1e9f}, mx{-1e9f, -1e9f, -1e9f};
+    for (auto& r : raw)
+        for (auto& p : r.p) {
+            mn = {(std::min)(mn.x, p.x), (std::min)(mn.y, p.y), (std::min)(mn.z, p.z)};
+            mx = {(std::max)(mx.x, p.x), (std::max)(mx.y, p.y), (std::max)(mx.z, p.z)};
+        }
+    if (raw.empty() || mx.x < mn.x) return M;
+    vm::Vec3 c = v3scale(v3add(mn, mx), 0.5f), ext = v3sub(mx, mn);
+    float e3[3] = {ext.x, ext.y, ext.z};
+    int ord[3] = {0, 1, 2};
+    std::sort(ord, ord + 3, [&](int x, int y) { return e3[x] > e3[y]; });
+    auto axis = [](int k) { return vm::Vec3{k == 0 ? 1.0f : 0, k == 1 ? 1.0f : 0, k == 2 ? 1.0f : 0}; };
+    vm::Vec3 Fa = axis(ord[0]), e1 = axis(ord[1]), e2 = v3cross(Fa, e1);
+    double M2[3] = {0, 0, 0};   // xx, xy, yy attorno alla canna (area dei triangoli)
+    for (auto& r : raw)
+        for (size_t t = 0; t + 2 < r.idx.size(); t += 3) {
+            vm::Vec3 A_ = r.p[r.idx[t]], B_ = r.p[r.idx[t + 1]], C_ = r.p[r.idx[t + 2]];
+            float ar = 0.5f * v3len(v3cross(v3sub(B_, A_), v3sub(C_, A_)));
+            for (const vm::Vec3* g : {&A_, &B_, &C_}) {
+                vm::Vec3 q = v3sub(*g, c);
+                double x = dot(q, e1), y = dot(q, e2);
+                M2[0] += ar * x * x; M2[1] += ar * x * y; M2[2] += ar * y * y;
+            }
+        }
+    double th = 0.5 * atan2(2 * M2[1], M2[0] - M2[2]);   // direzione di massima estensione
+    vm::Vec3 Ua = v3add(v3scale(e1, (float)cos(th)), v3scale(e2, (float)sin(th)));
+    float fmin = 1e9f, fmax = -1e9f;
+    for (auto& r : raw) for (auto& p : r.p) { float f = dot(v3sub(p, c), Fa); fmin = (std::min)(fmin, f); fmax = (std::max)(fmax, f); }
+    float L = fmax - fmin;
+    auto uspan = [&](bool hi, float& lo_, float& hi_) {
+        lo_ = 1e9f; hi_ = -1e9f;
+        for (auto& r : raw) for (auto& p : r.p) {
+            vm::Vec3 q = v3sub(p, c);
+            float f = dot(q, Fa), u = dot(q, Ua);
+            if (hi ? f > fmax - 0.15f * L : f < fmin + 0.15f * L) { lo_ = (std::min)(lo_, u); hi_ = (std::max)(hi_, u); }
+        }
+    };
+    float al, ah, bl, bh;
+    uspan(true, al, ah); uspan(false, bl, bh);
+    if (ah - al > bh - bl) { Fa = v3scale(Fa, -1); std::swap(al, bl); std::swap(ah, bh); }   // bocca = estremita' piu' sottile
+    float ub = 0.5f * (al + ah), umin = 1e9f, umax = -1e9f;
+    for (auto& r : raw) for (auto& p : r.p) { float u = dot(v3sub(p, c), Ua); umin = (std::min)(umin, u); umax = (std::max)(umax, u); }
+    if (umax - ub > ub - umin) Ua = v3scale(Ua, -1);   // impugnatura / caricatore / calcio sotto la canna
+    vm::Vec3 Ra = v3cross(Fa, Ua);
+    M.len = L;
+    for (auto& r : raw) {
+        WMini::Surf S;
+        std::string sh;
+        for (auto& p : shaders) {   // "surface gun* shader MP40", "surface all shader ..."
+            const std::string& k = p.first;
+            bool m = k == r.name || k == "all" || (!k.empty() && k.back() == '*' && r.name.compare(0, k.size() - 1, k, 0, k.size() - 1) == 0);
+            if (m && sh.empty()) sh = p.second;
+        }
+        if (!sh.empty() && !tex_load(sh, S.tw, S.th, S.pix)) S.tw = S.th = 0;
+        if (S.tw == 0 && r.name != "lens") logf("mohaa: selezione armi: %s pezzo %s senza texture (shader '%s')", tik.c_str(), r.name.c_str(), sh.c_str());
+        for (int k : r.idx) {
+            vm::Vec3 q = v3sub(r.p[k], c), n = r.n[k];
+            S.tri.push_back(WMini::V{dot(q, Fa), dot(q, Ua), dot(q, Ra), dot(n, Fa), dot(n, Ua), dot(n, Ra), r.uv[2 * k], r.uv[2 * k + 1]});
+        }
+        M.surf.push_back(std::move(S));
+    }
+    M.ok = true;
+    logf("mohaa: selezione armi: modello %s (%d pezzi, %d nascosti, lungo %.0f cm)", tik.c_str(), (int)M.surf.size(), (int)hidden.size(), L);
+    return M;
+}
+
+struct WheelItem { std::string name, tik, type; bool active = false; };
+struct Wheel {
+    bool open = false;
+    std::vector<WheelItem> items;
+    vm::Vec3 c, rt, up, n;            // centro e assi del poligono (spazio delle mani, metri)
+    float R = 0.15f;
+    int hot = -1;                      // miniatura sotto la mano
+    bool grip_prev = false, swallow_grip = false;
+    int opened_frame = 0;
+    bool have_ref = false;             // riferimento del visore all'apertura (o all'ultimo aggiornamento)
+    float ref_yaw = 0, ref_pos[3] = {0, 0, 0};
+} WH;
+
+// Il poligono e' nello spazio ricentrato (quello delle mani): un ricentro (secondo ricentro ~1 s dopo il caricamento o
+// la ripartenza dopo la morte) o uno spostamento dei passi veri cambiano quello spazio e il poligono si spostava
+// rispetto alla mano vera (utente 16/12: "appena rinato il poligono appare e dopo un attimo si sposta"). Qui lo si
+// riporta dove era nello spazio del visore.
+void wheel_follow_ref() {
+    float y1, p1[3];
+    if (!st::reference(y1, p1)) return;
+    if (!WH.have_ref) { WH.have_ref = true; WH.ref_yaw = y1; memcpy(WH.ref_pos, p1, sizeof p1); return; }
+    if (y1 == WH.ref_yaw && p1[0] == WH.ref_pos[0] && p1[1] == WH.ref_pos[1] && p1[2] == WH.ref_pos[2]) return;
+    vm::Quat q0 = vm::quat_axis(0, 1, 0, WH.ref_yaw), q1i = vm::quat_axis(0, 1, 0, -y1);
+    vm::Vec3 raw = vm::qrot(q0, WH.c);
+    raw = vm::Vec3{raw.x + WH.ref_pos[0] - p1[0], raw.y + WH.ref_pos[1] - p1[1], raw.z + WH.ref_pos[2] - p1[2]};
+    vm::Vec3 c1 = vm::qrot(q1i, raw);
+    static int n = 0;
+    if (n++ < 40) logf("mohaa: selezione armi: riferimento del visore cambiato (%.1f cm, %.1f gradi): poligono rimesso dov'era",
+                       v3len(v3sub(c1, WH.c)) * 100, (y1 - WH.ref_yaw) * DEG);
+    WH.c = c1;
+    WH.rt = vm::qrot(q1i, vm::qrot(q0, WH.rt));
+    WH.up = vm::qrot(q1i, vm::qrot(q0, WH.up));
+    WH.n = vm::qrot(q1i, vm::qrot(q0, WH.n));
+    WH.ref_yaw = y1;
+    memcpy(WH.ref_pos, p1, sizeof p1);
+}
+
+// copia di una str del gioco (puntatore a strdata con char* in testa) in b; false = non leggibile
+bool game_cstr(const BYTE* e, int off, char* b, int n) {
+    b[0] = 0;
+    __try {
+        const BYTE* sd = *(const BYTE* const*)(e + off);
+        if (!sd) return false;
+        const char* t = *(const char* const*)sd;
+        if (!t) return false;
+        int k = 0;
+        while (k < n - 1 && t[k]) { b[k] = t[k]; k++; }
+        b[k] = 0;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { b[0] = 0; return false; }
+}
+// entita' con proprietario il giocatore (al massimo 64) e arma in mano
+int inv_raw(const BYTE* out[64], const BYTE** act) {
+    HMODULE gm = GetModuleHandleA("gamex86.dll");
+    if (!gm) return -1;
+    const BYTE* gl = (const BYTE*)gm + 0x215718;
+    int m = 0;
+    __try {
+        const BYTE* ge = *(const BYTE* const*)(gl + 0x90);
+        int sz = *(const int*)(gl + 0x94), n = *(const int*)(gl + 0x98);
+        if (!ge || sz != 0x364 || n < 2 || n > 4096) return -1;
+        const BYTE* pl = *(const BYTE* const*)(ge + 0x308);
+        if (!pl) return -1;
+        *act = *(const BYTE* const*)(pl + 0x3E8);
+        for (int i = 1; i < n && m < 64; i++) {
+            const BYTE* e = *(const BYTE* const*)(ge + (size_t)i * sz + 0x308);
+            if (e && *(const BYTE* const*)(e + 0x3F0) == pl) out[m++] = e;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
+    return m;
+}
+// prova (PCVR_TANK_LOG): carro armato di m5l2a. Ogni 90 fotogrammi: arma attiva, VehicleTurretGun (proprietario,
+// mezzo, direzione voluta) e, la prima volta, le entita' vicine che contengono il puntatore del giocatore
+void tank_probe() {
+    static int nf = 0;
+    if (nf++ % 90 != 0) return;
+    HMODULE gm = GetModuleHandleA("gamex86.dll");
+    if (!gm) return;
+    uintptr_t vvt = (uintptr_t)gm + 0x1A27E8;
+    const BYTE* gl = (const BYTE*)gm + 0x215718;
+    static bool scanned = false;
+    __try {
+        const BYTE* ge = *(const BYTE* const*)(gl + 0x90);
+        int sz = *(const int*)(gl + 0x94), n = *(const int*)(gl + 0x98);
+        if (!ge || sz != 0x364 || n <= 1 || n > 4096) return;
+        const BYTE* pl = *(const BYTE* const*)(ge + 0x308);
+        if (!pl) return;
+        const float* po = (const float*)(pl + 0x14);
+        const BYTE* ents[64]; const BYTE* act = nullptr;
+        char an[64] = "", at[64] = "";
+        if (inv_raw(ents, &act) >= 0 && act) { game_cstr(act, 0x408, an, sizeof an); game_cstr(act, 0x4D4, at, sizeof at); }
+        logf("mohaa: (carro) giocatore %p a %.0f %.0f %.0f, angoli %.1f %.1f; arma attiva %p '%s' '%s' (tabella +%X)", pl, po[0], po[1], po[2],
+             ((const float*)(pl + 0x20))[0], ((const float*)(pl + 0x20))[1], act, an, at, act ? (unsigned)(*(const uintptr_t*)act - (uintptr_t)gm) : 0);
+        for (int i = 1; i < n; i++) {
+            const BYTE* e = *(const BYTE* const*)(ge + (size_t)i * sz + 0x308);
+            if (!e) continue;
+            uintptr_t evt = *(const uintptr_t*)e;
+            const float* o = (const float*)(e + 0x14);
+            const float* a = (const float*)(e + 0x20);
+            float dx = o[0] - po[0], dy = o[1] - po[1], dz = o[2] - po[2];
+            float d = sqrtf(dx * dx + dy * dy + dz * dz);
+            if (evt == vvt && d < 600) {
+                logf("mohaa: (carro)   VehicleTurretGun %d %p a %.0f unita': angoli %.1f %.1f %.1f, proprietario %p, mezzo %p, voluta %.1f %.1f, ultima vista %.1f %.1f, limiti %.0f %.0f %.0f %.0f",
+                     i, e, d, a[0], a[1], a[2], *(const void* const*)(e + 0x3F0), *(const void* const*)(e + 0x7AC),
+                     *(const float*)(e + 0x68C), *(const float*)(e + 0x690), *(const float*)(e + 0x698), *(const float*)(e + 0x69C),
+                     *(const float*)(e + 0x6AC), *(const float*)(e + 0x6B0), *(const float*)(e + 0x6B4), *(const float*)(e + 0x6B8));
+            }
+            if (!scanned && d < 600 && e != pl) {
+                MEMORY_BASIC_INFORMATION mi;
+                if (!VirtualQuery(e, &mi, sizeof mi)) continue;
+                size_t lim = (size_t)((const BYTE*)mi.BaseAddress + mi.RegionSize - e);
+                if (lim > 0x1000) lim = 0x1000;
+                char b[300]; int k = 0;
+                for (size_t j = 0; j + 4 <= lim && k < 250; j += 4)
+                    if (*(const BYTE* const*)(e + j) == pl) k += sprintf(b + k, " +%X", (unsigned)j);
+                logf("mohaa: (carro)   entita' %d %p tabella +%X a %.0f unita' (%.0f %.0f %.0f), angoli %.1f %.1f %.1f; giocatore in:%s", i, e,
+                     (unsigned)(evt - (uintptr_t)gm), d, o[0], o[1], o[2], a[0], a[1], a[2], k ? b : " -");
+                if (k) {   // e il giocatore punta a lei?
+                    char c[300]; int q = 0;
+                    for (int j = 0; j < 0x1000 && q < 250; j += 4)
+                        if (*(const BYTE* const*)(pl + j) == e) q += sprintf(c + q, " +%X", j);
+                    logf("mohaa: (carro)     il giocatore la punta in:%s", q ? c : " -");
+                }
+            }
+        }
+        scanned = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { logf("mohaa: (carro) lettura fallita"); }
+}
+// prova (PCVR_WPN_DIFF): byte dell'arma in mano che cambiano da un fotogramma all'altro (cerca colpi nel caricatore
+// e "deve ricaricare")
+void wpn_diff_probe() {
+    static BYTE prev[0x1000];
+    static const BYTE* pw = nullptr;
+    const BYTE* ents[64];
+    const BYTE* act = nullptr;
+    if (inv_raw(ents, &act) < 0 || !act) return;
+    BYTE cur[0x1000] = {};
+    MEMORY_BASIC_INFORMATION mi;
+    if (!VirtualQuery(act, &mi, sizeof mi)) return;
+    size_t lim = (size_t)((const BYTE*)mi.BaseAddress + mi.RegionSize - act);
+    if (lim > sizeof cur) lim = sizeof cur;
+    __try { memcpy(cur, act, lim); } __except (EXCEPTION_EXECUTE_HANDLER) { return; }
+    if (act == pw) {
+        char b[1500]; int k = 0;
+        for (int j = 0x80; j < 0x1000 && k < 1400; j += 4) {
+            int a = *(int*)(prev + j), c = *(int*)(cur + j);
+            if (a != c && a >= -1 && a < 1000 && c >= -1 && c < 1000) k += sprintf(b + k, " %X:%d>%d", j, a, c);
+        }
+        if (k) logf("mohaa: (prova) arma %p cambia:%s", act, b);
+    }
+    memcpy(prev, cur, sizeof cur); pw = act;
+}
+bool read_inventory(std::vector<WheelItem>& out) {
+    const BYTE* ents[64];
+    const BYTE* act = nullptr;
+    int m = inv_raw(ents, &act);
+    if (m < 0) return false;
+    for (int i = 0; i < m; i++) {
+        char b[128];
+        WheelItem it;
+        if (!game_cstr(ents[i], 0x58, b, sizeof(b))) continue;
+        it.tik = lower_s(b);
+        // armi, il binocolo (oggetto dell'inventario, models/items/binoculars.tik: mancava, richiesta dell'utente 15/12)
+        // e i documenti (models/items/papers.tik, papers2.tik: "Papers", InventoryItem; richiesta dell'utente 16/12)
+        if (it.tik.rfind("models/weapons/", 0) != 0 && it.tik != "models/items/binoculars.tik" &&
+            it.tik.rfind("models/items/papers", 0) != 0)
+            continue;
+        game_cstr(ents[i], 0x408, b, sizeof(b)); it.name = b;
+        game_cstr(ents[i], 0x4D4, b, sizeof(b)); it.type = lower_s(b);
+        it.active = ents[i] == act;
+        if (it.name.empty()) continue;
+        // stesso nome due volte (m2l2a: steilhandgranate_start.tik e steilhandgranate.tik, "Stielhandgranate"): la ruota
+        // sceglie col nome (use "..."), quindi una voce sola
+        bool dup = false;
+        for (WheelItem& o : out)
+            if (o.name == it.name) { o.active = o.active || it.active; dup = true; break; }
+        if (!dup) out.push_back(it);
+    }
+    return true;
+}
+
+// arma in mano di tipo "pistol" (Weapon+0x4D4), una lettura per fotogramma
+bool pistol_in_hand_now() {
+    static int frame = -1;
+    static bool r = false;
+    if (frame == g_frame_no) return r;
+    frame = g_frame_no;
+    r = false;
+    const BYTE* ents[64];
+    const BYTE* act = nullptr;
+    if (inv_raw(ents, &act) < 0 || !act) return false;
+    char b[32];
+    if (game_cstr(act, 0x4D4, b, sizeof(b))) r = _stricmp(b, "pistol") == 0;
+    static int was = -1;
+    if ((int)r != was) { logf("mohaa: pistola in mano: %s", r ? "si' (braccio sinistro nascosto)" : "no"); was = r; }
+    return r;
+}
+void wheel_close(const char* why) {
+    if (!WH.open) return;
+    WH.open = false;
+    logf("mohaa: selezione armi chiusa (%s)", why);
+}
+void wheel_toggle() {
+    if (WH.open) return;
+    if (!A.active || !g_hand_ok[1]) return;
+    std::vector<WheelItem> it;
+    if (!read_inventory(it) || it.empty()) { logf("mohaa: selezione armi: nessuna arma trovata"); return; }
+    static const char* order[] = {"pistol", "rifle", "smg", "mg", "shotgun", "heavy", "grenade"};
+    auto rank = [&](const WheelItem& x) { for (int k = 0; k < 7; k++) if (x.type == order[k]) return k; return 7; };
+    std::stable_sort(it.begin(), it.end(), [&](const WheelItem& x, const WheelItem& y) { return rank(x) < rank(y); });
+    // piano perpendicolare alla mano (richiesta dell'utente): normale = avanti della mano, centro poco davanti; su =
+    // la verticale del mondo sul piano (miniature diritte), quella della mano se la mano punta in su o in giu'
+    const st::HandInfo& h = g_hand[1];
+    vm::Quat hqq{h.q[0], h.q[1], h.q[2], h.q[3]};
+    vm::Vec3 hand{h.p[0], h.p[1], h.p[2]};
+    // avanti = la canna (come il laser): l'avanti del controller e' inclinato di ~45 gradi rispetto all'arma e il
+    // poligono usciva storto, miniature viste di taglio (tests\ruota5)
+    vm::Vec3 fwd = v3norm(vm::qrot(hqq, {0, 0, 1}));
+    {
+        vm::Vec3 bo, bd;
+        barrel_ray(bo, bd, nullptr);
+        if (v3len(bd) > 0.5f) fwd = v3norm(bd);
+    }
+    WH.c = v3add(hand, v3scale(fwd, 0.05f));
+    WH.n = v3scale(fwd, -1);                           // verso chi guarda
+    vm::Vec3 wup{0, 1, 0};
+    WH.up = v3sub(wup, v3scale(WH.n, dot(wup, WH.n)));
+    if (v3len(WH.up) < 0.3f) {
+        vm::Vec3 hu = vm::qrot(hqq, {0, 1, 0});
+        WH.up = v3sub(hu, v3scale(WH.n, dot(hu, WH.n)));
+    }
+    WH.up = v3norm(WH.up);
+    WH.rt = v3cross(WH.n, WH.up);   // destra vista da dietro la mano (con up x n era a sinistra: tests\ruota1)
+    WH.items = it;
+    WH.R = it.size() <= 4 ? 0.14f : 0.16f;
+    WH.hot = -1;
+    WH.open = true;
+    WH.opened_frame = g_frame_no;
+    WH.have_ref = st::reference(WH.ref_yaw, WH.ref_pos);
+    std::string list;
+    for (auto& x : it) { if (!list.empty()) list += ", "; list += x.name; if (x.active) list += " (in mano)"; }
+    logf("mohaa: selezione armi aperta: %d armi: %s", (int)it.size(), list.c_str());
+    logf("mohaa: selezione armi: centro %.3f %.3f %.3f, destra %.2f %.2f %.2f, su %.2f %.2f %.2f, raggio %.2f m", WH.c.x, WH.c.y, WH.c.z,
+         WH.rt.x, WH.rt.y, WH.rt.z, WH.up.x, WH.up.y, WH.up.z, WH.R);
+    for (auto& x : it) wmini_get(x.tik);
+}
+vm::Vec3 wheel_vertex(int k) {
+    int n = (int)WH.items.size();
+    float a = 1.5707963f - 6.2831853f * k / (std::max)(1, n);   // il primo in alto, poi in senso orario
+    return v3add(WH.c, v3add(v3scale(WH.rt, cosf(a) * WH.R), v3scale(WH.up, sinf(a) * WH.R)));
+}
+// dagli input (update_controls): mano vicina, presa con l'impugnatura destra. true = impugnatura usata qui
+// dagli input (update_controls): miniatura sotto la mano. L'impugnatura resta al gioco (si sceglie rilasciando la
+// levetta, richiesta dell'utente); false = impugnatura non usata qui
+bool wheel_update(bool grip) {
+    (void)grip;
+    if (!WH.open) return false;
+    if (!A.active || !g_hand_ok[1] || A.frames_2d > 0) { wheel_close("gioco non in 3D"); return false; }
+    wheel_follow_ref();
+    vm::Vec3 hand{g_hand[1].p[0], g_hand[1].p[1], g_hand[1].p[2]};
+    if (v3len(v3sub(hand, WH.c)) > 0.6f) { wheel_close("mano lontana"); return false; }
+    int best = -1;
+    float bd = 0.075f;
+    for (int k = 0; k < (int)WH.items.size(); k++) {
+        float dd = v3len(v3sub(hand, wheel_vertex(k)));
+        if (dd < bd) { bd = dd; best = k; }
+    }
+    WH.hot = best;
+    return false;
+}
+// levetta rilasciata: prende l'arma della miniatura sotto la mano (cerchio giallo), altrimenti chiude e basta
+void wheel_release() {
+    if (!WH.open) return;
+    int k = WH.hot;
+    if (k >= 0 && k < (int)WH.items.size()) {
+        std::string cmd = "use \"" + WH.items[k].name + "\"";
+        eng::cmd(cmd.c_str());
+        logf("mohaa: selezione armi: presa %s (%s)", WH.items[k].name.c_str(), cmd.c_str());
+        wheel_close("levetta rilasciata sull'arma");
+    } else wheel_close("levetta rilasciata lontano dalle armi");
+}
+
+// texture delle miniature sulla scheda video (al primo uso o dopo un device nuovo)
+void wmini_upload(IDirect3DDevice9* dev, WMini& M) {
+    for (auto& S : M.surf) {
+        if (S.tw > 0 && (!S.tex || S.tex_dev != dev)) {
+            if (S.tex) { S.tex->Release(); S.tex = nullptr; }
+            if (SUCCEEDED(dev->CreateTexture(S.tw, S.th, 1, D3DUSAGE_DYNAMIC, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &S.tex, nullptr))) {
+                D3DLOCKED_RECT lr;
+                if (SUCCEEDED(S.tex->LockRect(0, &lr, nullptr, D3DLOCK_DISCARD))) {
+                    for (int y = 0; y < S.th; y++) memcpy((BYTE*)lr.pBits + (size_t)y * lr.Pitch, &S.pix[(size_t)y * S.tw], (size_t)S.tw * 4);
+                    S.tex->UnlockRect(0);
+                }
+                S.tex_dev = dev;
+            }
+        }
+    }
+}
+
+// Miniature preparate prima della prima apertura (utente 16/12: "la prima volta il poligono ci mette un po' ad
+// apparire"): col poligono chiuso, ogni 15 fotogrammi si guarda l'inventario; le miniature mai lette si leggono dai pak
+// in un thread a parte (la prima volta ~0,8 s con l'indice degli shader: sul thread del gioco era uno scatto appena
+// rinati, tests\ruota_presto1), poi le texture si caricano sulla scheda video qui, una miniatura per volta.
+std::atomic<bool> g_wmini_busy{false};
+void wheel_preload(IDirect3DDevice9* dev) {
+    static int tick = 0;
+    if (WH.open || !A.active || ++tick % 15 != 0) return;
+    std::vector<WheelItem> it;
+    if (!read_inventory(it)) return;
+    std::unique_lock<std::recursive_mutex> lk(g_wmini_mtx, std::try_to_lock);
+    if (!lk.owns_lock()) return;   // il thread sta leggendo
+    std::vector<std::string> missing;
+    for (auto& x : it) {
+        auto f = g_wmini.find(x.tik);
+        if (f == g_wmini.end()) { missing.push_back(x.tik); continue; }
+        WMini& M = f->second;
+        bool up = true;
+        for (auto& S : M.surf) if (S.tw > 0 && (!S.tex || S.tex_dev != dev)) up = false;
+        if (!up) { wmini_upload(dev, M); return; }
+    }
+    if (missing.empty() || g_wmini_busy.exchange(true)) return;
+    std::thread([missing] {
+        for (const auto& t : missing) {
+            ULONGLONG t0 = GetTickCount64();
+            wmini_get(t);
+            static int n = 0;
+            if (n++ < 60) logf("mohaa: selezione armi: miniatura di %s preparata prima (%u ms, thread a parte)", t.c_str(), (unsigned)(GetTickCount64() - t0));
+        }
+        g_wmini_busy = false;
+    }).detach();
+}
+
+void draw_wheel(IDirect3DDevice9* dev, int eye, const float view[16], const float proj[16]) {
+    if (!WH.open || eye > 1) return;
+    wheel_follow_ref();
+    float upm = cfg().vr_units_per_meter;
+    struct V { float x, y, z; DWORD col; float tu, tv; };
+    std::vector<V> g_wheel_discs;
+    vm::Vec3 light = v3norm(vm::Vec3{0.3f, 0.9f, -0.4f});
+    IDirect3DStateBlock9* sb = nullptr;
+    if (FAILED(dev->CreateStateBlock(D3DSBT_ALL, &sb))) return;
+    D3DMATRIX I = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    dev->SetTransform(D3DTS_WORLD, &I);
+    dev->SetTransform(D3DTS_VIEW, (const D3DMATRIX*)view);
+    float pj[16];   // come il binocolo: fetta di profondita' davanti a tutto (il poligono sta sopra al mondo)
+    memcpy(pj, proj, sizeof(pj));
+    if (fabsf(pj[10]) > 1e-6f) {
+        float zn = -pj[14] / pj[10] * 0.05f;
+        float d2 = (zn * pj[10] + pj[14]) / (zn * pj[11] + pj[15]);
+        const float slice = 0.02f;
+        for (int i = 0; i < 4; i++) pj[i * 4 + 2] = slice * (pj[i * 4 + 2] - d2 * pj[i * 4 + 3]) / (1 - d2);
+    }
+    dev->SetTransform(D3DTS_PROJECTION, (const D3DMATRIX*)pj);
+    dev->SetVertexShader(nullptr);
+    dev->SetPixelShader(nullptr);
+    dev->SetFVF(D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1);
+    dev->SetTexture(1, nullptr);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
+    dev->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
+    dev->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+    dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+    dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+    dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+    dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP);
+    dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP);
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+    dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CLIPPING, TRUE);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+    dev->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+    // poligono: bordi sottili semitrasparenti, senza profondita'
+    {
+        std::vector<V> v, dv;
+        int n = (int)WH.items.size();
+        auto P = [&](vm::Vec3 p, DWORD c) { p = v3scale(p, upm); return V{p.x, p.y, p.z, c, 0, 0}; };
+        const DWORD ce = D3DCOLOR_ARGB(110, 255, 255, 255);
+        const float w = 0.0025f;
+        for (int k = 0; k < n && n >= 2 && false; k++) {   // linee del poligono tolte (richiesta dell'utente)
+            vm::Vec3 a = wheel_vertex(k), b = wheel_vertex((k + 1) % n);
+            vm::Vec3 s = v3norm(v3cross(v3sub(b, a), WH.n));
+            V p0 = P(v3add(a, v3scale(s, w)), ce), p1 = P(v3add(b, v3scale(s, w)), ce), p2 = P(v3sub(b, v3scale(s, w)), ce),
+              p3 = P(v3sub(a, v3scale(s, w)), ce);
+            v.push_back(p0); v.push_back(p1); v.push_back(p2); v.push_back(p0); v.push_back(p2); v.push_back(p3);
+            if (n == 2) break;
+        }
+        // dischi dietro le miniature (quello sotto la mano piu' chiaro): a parte, sotto
+        for (int k = 0; k < n; k++) {
+            vm::Vec3 cc = v3sub(wheel_vertex(k), v3scale(WH.n, 0.01f));
+            float r = k == WH.hot ? 0.09f : 0.07f;
+            DWORD col = k == WH.hot ? D3DCOLOR_ARGB(150, 255, 220, 120) : (WH.items[k].active ? D3DCOLOR_ARGB(90, 120, 200, 255) : D3DCOLOR_ARGB(70, 0, 0, 0));
+            for (int i = 0; i < 24; i++) {
+                float a0 = 6.2831853f * i / 24, a1 = 6.2831853f * (i + 1) / 24;
+                dv.push_back(P(cc, col));
+                dv.push_back(P(v3add(cc, v3add(v3scale(WH.rt, cosf(a0) * r), v3scale(WH.up, sinf(a0) * r))), col));
+                dv.push_back(P(v3add(cc, v3add(v3scale(WH.rt, cosf(a1) * r), v3scale(WH.up, sinf(a1) * r))), col));
+            }
+        }
+        dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+        dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+        dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+        dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+        dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+        dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+        dev->SetTexture(0, nullptr);
+        dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);
+        dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG2);
+        if (!v.empty()) pcvr::raw_draw_up(dev, D3DPT_TRIANGLELIST, (UINT)(v.size() / 3), v.data(), sizeof(V));
+        // dischi: colore qui (sotto le miniature, senza profondita'); la profondita' piu' vicina la scrivono dopo le
+        // miniature (sotto), perche' il braccio del gioco arriva DOPO questi disegni e copriva le miniature (ruota4)
+        if (!dv.empty()) pcvr::raw_draw_up(dev, D3DPT_TRIANGLELIST, (UINT)(dv.size() / 3), dv.data(), sizeof(V));
+        g_wheel_discs.swap(dv);
+        g_wheel_discs.insert(g_wheel_discs.end(), v.begin(), v.end());   // anche i bordi
+        dev->SetTransform(D3DTS_PROJECTION, (const D3DMATRIX*)pj);
+        dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
+    }
+    // miniature: con la profondita' (si coprono da sole), alpha test per le texture con i buchi (tacca di mira)
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, TRUE);
+    dev->SetRenderState(D3DRS_ALPHAREF, 128);
+    dev->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATEREQUAL);
+    dev->SetRenderState(D3DRS_ZENABLE, TRUE);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+    dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+    float spin = 0;
+    for (int k = 0; k < (int)WH.items.size(); k++) {
+        WMini& M = wmini_get(WH.items[k].tik);
+        if (!M.ok || M.len <= 0) continue;
+        // lunghezza: 7 cm (pistole, granate) .. 13 cm (fucili lunghi); quella sotto la mano 30% piu' grande
+        const std::string& ty = WH.items[k].type;
+        float size = ty == "pistol" || ty == "grenade" ? 0.08f : (std::max)(0.09f, (std::min)(0.13f, M.len * 0.0012f));
+        if (k == WH.hot) size *= 1.3f;
+        float s = size / M.len;
+        vm::Vec3 c = wheel_vertex(k);
+        (void)spin;
+        wmini_upload(dev, M);
+        for (auto& S : M.surf) {
+            std::vector<V> v;
+            v.reserve(S.tri.size());
+            float bright = k == WH.hot ? 1.35f : 1.0f;
+            for (const auto& x : S.tri) {
+                // canna verso destra, su in su, fianco verso la testa
+                // (canna, su, fianco) -> (destra, su, -verso la testa): rotazione vera, niente specchio (destra x su = -n)
+                vm::Vec3 p = v3add(c, v3add(v3scale(WH.rt, x.f * s), v3sub(v3scale(WH.up, x.u * s), v3scale(WH.n, x.r * s))));
+                vm::Vec3 nn = v3add(v3scale(WH.rt, x.nf), v3sub(v3scale(WH.up, x.nu), v3scale(WH.n, x.nr)));
+                float l = (0.5f + 0.5f * fabsf(dot(v3norm(nn), light))) * bright;
+                BYTE cb = (BYTE)(255 * (std::min)(1.0f, l));
+                p = v3scale(p, upm);
+                v.push_back(V{p.x, p.y, p.z, D3DCOLOR_ARGB(255, cb, cb, cb), x.tu, x.tv});
+            }
+            dev->SetTexture(0, S.tex);
+            dev->SetTextureStageState(0, D3DTSS_COLOROP, S.tex ? D3DTOP_MODULATE : D3DTOP_SELECTARG2);
+            dev->SetTextureStageState(0, D3DTSS_ALPHAOP, S.tex ? D3DTOP_SELECTARG1 : D3DTOP_SELECTARG2);
+            if (!v.empty()) pcvr::raw_draw_up(dev, D3DPT_TRIANGLELIST, (UINT)(v.size() / 3), v.data(), sizeof(V));
+        }
+    }
+    // dischi: solo profondita', la piu' vicina, sempre: il braccio del gioco (disegnato dopo) non copre le miniature
+    if (!g_wheel_discs.empty()) {
+        float pd[16];
+        memcpy(pd, pj, sizeof(pd));
+        for (int i = 0; i < 4; i++) pd[i * 4 + 2] = 0.0f;
+        dev->SetTransform(D3DTS_PROJECTION, (const D3DMATRIX*)pd);
+        dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+        dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_ALWAYS);
+        dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+        dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
+        pcvr::raw_draw_up(dev, D3DPT_TRIANGLELIST, (UINT)(g_wheel_discs.size() / 3), g_wheel_discs.data(), sizeof(V));
+        dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+    }
+    sb->Apply();
+    sb->Release();
+}
+
+// Maschera antigas attaccata al visore (richiesta dell'utente 16/12): nel gioco e' gasmask_overlay.tga (512x256, due
+// lenti) stirata a tutto schermo. Qui ogni occhio vede la sua lente centrata davanti a se' (come una maschera vera),
+// fissa rispetto alla testa: quadrato in coordinate dell'occhio (tangenti), proiettato con la proiezione dell'occhio.
+// Lenti rotonde (scala verticale 109/88 rispetto all'orizzontale); fuori dalla texture il bordo (scuro) si
+// allunga (CLAMP). Lenti nella texture: centri x 140 / 372, y 129, meta' larghezza 110 pixel (alfa < 40).
+// Per occhio un'immagine preparata (utente: "devo vedere solo attraverso le due aperture rotonde"; prima, con la
+// texture intera, ogni occhio vedeva anche l'altra lente e oltre il bordo righe stirate, tests\maschera5): la lente
+// dell'occhio, rotonda, con il lato verso il naso preso a specchio da quello esterno (anello chiuso, niente ponte e
+// niente altra lente), fuori dalla texture un colore scuro uniforme (il bordo dell'immagine, allungato da CLAMP).
+struct GasMask {
+    bool tried = false;
+    int sw = 0, sh = 0; std::vector<uint32_t> src;
+    static const int N = 512;          // immagine preparata N x N, +-R raggi della lente
+    std::vector<uint32_t> pix[2];
+    IDirect3DTexture9* tex[2] = {};
+    IDirect3DDevice9* dev = nullptr;
+} GM;
+const float GM_R = 2.5f;
+void gasmask_bake() {
+    // lenti nella texture 512x256: centri x 140 / 372, y 129; raggio 109 in orizzontale, 88 in verticale (alfa < 40)
+    float sx = GM.sw / 512.0f, sy = GM.sh / 256.0f;
+    // colore fuori: media dei pixel quasi opachi della cornice esterna (16 pixel) della texture
+    double acc[4] = {0, 0, 0, 0}; int n = 0;
+    int bw = (int)(16 * sx);
+    for (int y = 0; y < GM.sh; y++)
+    for (int x = 0; x < GM.sw; x++) {
+        if (x >= bw && x < GM.sw - bw && y >= bw && y < GM.sh - bw) continue;
+        uint32_t c = GM.src[(size_t)y * GM.sw + x];
+        if ((c >> 24) < 200) continue;
+        for (int k = 0; k < 4; k++) acc[k] += (c >> (8 * k)) & 255;
+        n++;
+    }
+    uint32_t solid = 0xFF141210;
+    if (n) solid = 0xFF000000u | ((uint32_t)(acc[2] / n) << 16) | ((uint32_t)(acc[1] / n) << 8) | (uint32_t)(acc[0] / n);
+    auto fetch = [&](int x, int y) { return GM.src[(size_t)y * GM.sw + x]; };
+    for (int e = 0; e < 2; e++) {
+        float cx = (e == 0 ? 140.0f : 372.0f) * sx, cy = 129.0f * sy, side = e == 0 ? -1.0f : 1.0f;   // lato esterno
+        std::vector<uint32_t>& o = GM.pix[e];
+        o.assign((size_t)GasMask::N * GasMask::N, solid);
+        for (int j = 0; j < GasMask::N; j++)
+            for (int i = 0; i < GasMask::N; i++) {
+                float u = ((i + 0.5f) / GasMask::N * 2 - 1) * GM_R, v = ((j + 0.5f) / GasMask::N * 2 - 1) * GM_R;
+                float x = cx + side * fabsf(u) * 109.0f * sx, y = cy + v * 88.0f * sy;
+                float edge = (std::min)((std::min)(x, GM.sw - 1 - x), (std::min)(y, GM.sh - 1 - y));
+                if (edge <= 0) continue;
+                int x0 = (int)x, y0 = (int)y;
+                int x1 = (std::min)(x0 + 1, GM.sw - 1), y1 = (std::min)(y0 + 1, GM.sh - 1);
+                float fx = x - x0, fy = y - y0;
+                uint32_t c00 = fetch(x0, y0), c10 = fetch(x1, y0), c01 = fetch(x0, y1), c11 = fetch(x1, y1);
+                float w = (std::min)(1.0f, edge / (40.0f * sx));
+                w = w * w * (3 - 2 * w);   // vicino al bordo della texture: verso il colore uniforme
+                uint32_t r = 0;
+                for (int k = 0; k < 32; k += 8) {
+                    float a = ((c00 >> k) & 255) * (1 - fx) * (1 - fy) + ((c10 >> k) & 255) * fx * (1 - fy) +
+                              ((c01 >> k) & 255) * (1 - fx) * fy + ((c11 >> k) & 255) * fx * fy;
+                    float s = (float)((solid >> k) & 255);
+                    r |= (uint32_t)(std::min)(255.0f, a * w + s * (1 - w) + 0.5f) << k;
+                }
+                o[(size_t)j * GasMask::N + i] = r;
+            }
+    }
+}
+void draw_gasmask(IDirect3DDevice9* dev, int eye, const float proj[16]) {
+    if (C.gasmask_fov <= 0 || g_frame_no - g_gasmask_frame > 2 || eye > 1) return;
+    if (!GM.tried) {
+        GM.tried = true;
+        std::vector<uint8_t> d;
+        if (!pk3::read_file("textures/hud/gasmask_overlay.tga", d) || !tga_decode(d, GM.sw, GM.sh, GM.src) || GM.sw < 64 || GM.sh < 32) {
+            logf("mohaa: maschera antigas: gasmask_overlay.tga non letta");
+            GM.sw = GM.sh = 0;
+        } else {
+            gasmask_bake();
+            logf("mohaa: maschera antigas: texture %dx%d, una lente per occhio attaccata al visore (raggio %.0f gradi)", GM.sw, GM.sh, C.gasmask_fov);
+        }
+    }
+    if (GM.sw <= 0) return;
+    if (GM.dev != dev) {
+        for (auto& x : GM.tex) if (x) { x->Release(); x = nullptr; }
+        GM.dev = dev;
+    }
+    if (!GM.tex[eye]) {
+        if (FAILED(dev->CreateTexture(GasMask::N, GasMask::N, 1, D3DUSAGE_DYNAMIC, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &GM.tex[eye], nullptr))) return;
+        D3DLOCKED_RECT lr;
+        if (SUCCEEDED(GM.tex[eye]->LockRect(0, &lr, nullptr, D3DLOCK_DISCARD))) {
+            for (int y = 0; y < GasMask::N; y++)
+                memcpy((BYTE*)lr.pBits + (size_t)y * lr.Pitch, &GM.pix[eye][(size_t)y * GasMask::N], (size_t)GasMask::N * 4);
+            GM.tex[eye]->UnlockRect(0);
+        }
+    }
+    D3DVIEWPORT9 vp;
+    dev->GetViewport(&vp);
+    float tr = tanf(C.gasmask_fov * RAD);          // raggio della lente (tangente)
+    float zs = proj[11] >= 0 ? 1.0f : -1.0f;       // avanti dell'occhio (+z o -z secondo la proiezione)
+    struct V { float x, y, z, rhw, u, v; };
+    V q[4];
+    const float T = 4.0f;   // quadrato grande (tangenti +-4): fuori dall'immagine il colore uniforme (CLAMP)
+    const float cs[4][2] = {{-T, T}, {T, T}, {-T, -T}, {T, -T}};
+    for (int i = 0; i < 4; i++) {
+        float X = cs[i][0], Y = cs[i][1], Z = zs;
+        float cxp = X * proj[0] + Y * proj[4] + Z * proj[8] + proj[12];
+        float cyp = X * proj[1] + Y * proj[5] + Z * proj[9] + proj[13];
+        float w = X * proj[3] + Y * proj[7] + Z * proj[11] + proj[15];
+        if (w <= 1e-4f) return;
+        q[i].x = vp.X + (cxp / w + 1) * 0.5f * vp.Width - 0.5f;
+        q[i].y = vp.Y + (1 - cyp / w) * 0.5f * vp.Height - 0.5f;
+        q[i].z = 0; q[i].rhw = 1 / w;
+        q[i].u = 0.5f + X / (tr * 2 * GM_R);
+        q[i].v = 0.5f - Y / (tr * 2 * GM_R);
+    }
+    IDirect3DStateBlock9* sb = nullptr;
+    if (FAILED(dev->CreateStateBlock(D3DSBT_ALL, &sb))) return;
+    dev->SetVertexShader(nullptr);
+    dev->SetPixelShader(nullptr);
+    dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+    dev->SetTexture(0, GM.tex[eye]);
+    dev->SetTexture(1, nullptr);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+    dev->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
+    dev->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+    dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+    dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+    dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+    dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+    dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+    dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+    dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+    dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+    dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+    pcvr::raw_draw_up(dev, D3DPT_TRIANGLESTRIP, 2, q, sizeof(V));
+    sb->Apply();
+    sb->Release();
+}
+
+void draw_eye_extras_inner(IDirect3DDevice9* dev, int eye, const float view[16], const float proj[16]);
+void draw_eye_extras(IDirect3DDevice9* dev, int eye, const float view[16], const float proj[16]) {
+    draw_eye_extras_inner(dev, eye, view, proj);
+    draw_gasmask(dev, eye, proj);   // davanti a tutto
+}
+void draw_eye_extras_inner(IDirect3DDevice9* dev, int eye, const float view[16], const float proj[16]) {
+    draw_binoc(dev, eye, view, proj);
+    draw_wheel(dev, eye, view, proj);
+    draw_scope(dev, eye, view, proj);
+    if (eye == 1) { touch_read(); touch_test(dev, view, proj); }
+    draw_mg_zones(dev, view, proj);
+    if (!g_aim_hidden) draw_crosshair(dev, view, proj);
+    if (!laser_on()) { if (eye == 1) L.have_hit = false; return; }
+    // misura del laser sulla profondita' dell'occhio destro; con l'occhio destro nel mirino il raggio della canna e'
+    // tutto dietro al fucile (nessun campione: la mira restava a crosshair_distance) -> si misura sull'altro occhio
+    scope_update();
+    int test_eye = SC.ok && SC.scoped ? 1 - SC.near_eye : 1;
+    if (eye == test_eye) {
+        L.age++;
+        laser_read();
+        laser_test(dev, view, proj);
+        L.st_frames++;
+        L.st_max_age = (std::max)(L.st_max_age, L.age);
+        if (L.st_frames >= 600) {
+            logf("mohaa: laser: %d misure in %d fotogrammi, %d attese, eta' massima %d fotogrammi", L.st_reads, L.st_frames,
+                 L.st_waits, L.st_max_age);
+            L.st_reads = L.st_frames = L.st_waits = L.st_max_age = 0;
+        }
+        // a ogni colpo (grilletto): dove mira il gioco rispetto al laser
+        bool trig = g_hand[1].trigger > 0.5f;
+        if (trig && !L.trig) {
+            ViewAxes va = axes_of(g_view);
+            logf("mohaa: colpo: laser %s%.2f m (misura di %d fotogrammi fa), arma %s, vista disegnata - mira %.2f %.2f gradi, scarto aggiornato %d fotogrammi fa",
+                 L.have_hit ? "" : "non misurato, ", aim_distance(), L.age, g_cur_grip ? g_cur_grip->name : "?",
+                 wrap180(va.yaw - A.tgt_yaw), va.pitch - A.tgt_pitch, g_frame_no - H.off_frame);
+        }
+        L.trig = trig;
+    }
+    // guardando nel mirino il punto del laser (non ingrandito) cadrebbe sul vetro lontano dal centro del reticolo
+    if (!(SC.ok && SC.scoped) && !g_aim_hidden) draw_laser(dev, view, proj);
+}
+
+} // namespace game
