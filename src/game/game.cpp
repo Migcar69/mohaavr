@@ -131,6 +131,7 @@ struct Cfg {
     bool trigger_hold = true;            // mano ferma mentre si preme il grilletto
     bool barrel_rest = true;             // laser e mira sulla canna a riposo (non segue rinculo e ricarica)
     bool no_spread = true;               // niente dispersione dei colpi del giocatore (in memoria, gamex86.dll)
+    bool same_speed = true;              // stessa velocita' in tutte le direzioni (in memoria, gamex86.dll)
     bool grenade_throw = true;           // granata lanciata col braccio: parte dalla mano con la velocita' del gesto
     float melee_swing = 2.5f;            // colpo col calcio della pistola: velocita' della mano (m/s) che lo fa partire; 0 = no
     float grenade_gain = 2.0f;           // velocita' della mano moltiplicata (col controller il braccio va piu' piano)
@@ -222,6 +223,39 @@ bool world_node_cull(bool cull) {
 // che la salta per gli altri (nemici: dispersione 0 qui, la loro precisione e' altrove). Diventa un salto sempre:
 // dispersione 0 per il giocatore con tutte le armi a proiettile. Solo in memoria, controllata a ogni fotogramma.
 // Byte diversi (altra versione): non si tocca.
+// Stessa velocita' in tutte le direzioni ([mohaa] same_speed = 1, richiesta dell'utente 16/12): il gioco muove il
+// soldato rispetto alla sua vista, che in VR e' la mira della mano destra; camminando verso dove guardi con l'arma
+// puntata di lato o indietro per il gioco andavi di lato / indietro, piu' piano (tests\velocita1: avanti 245 unita'/s,
+// di lato 175, indietro 157). Nel movimento del giocatore (gamex86.dll, PM_CmdScale 0x310991A0 e il calcolo della
+// direzione voluta dopo) indietro e' moltiplicato per 0.8 (0x311A3540) e di lato per 0.85 (0x311A353C), due volte
+// (0.64 e 0.72: quello misurato). Le due costanti (usate solo li', 5 volte ciascuna) diventano 1.0. Solo in memoria,
+// controllata a ogni fotogramma (gamex86.dll si ricarica); se i byte sono altri non si tocca.
+bool g_same_speed_on = false;   // le costanti sono a 1.0 adesso (verificato a ogni fotogramma)
+bool same_speed_on() { return g_same_speed_on; }
+int same_speed_patch() {   // 1 = applicata ora, 0 = niente da fare, -1 = codice diverso
+    static int bad_logged = 0;
+    HMODULE g = GetModuleHandleA("gamex86.dll");
+    g_same_speed_on = false;
+    if (!g) return 0;
+    BYTE* a = (BYTE*)g + 0x1A353C;
+    static const BYTE orig[8] = {0x9A, 0x99, 0x59, 0x3F, 0xCD, 0xCC, 0x4C, 0x3F};   // 0.85f, 0.8f
+    static const BYTE one[8] = {0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x80, 0x3F};    // 1.0f, 1.0f
+    __try {
+        if (memcmp(a, one, 8) == 0) { g_same_speed_on = true; return 0; }
+        // il codice che le usa: fmul dword ptr [0.8] in PM_CmdScale (RVA 0x991C1)
+        const BYTE* c = (const BYTE*)g + 0x991C1;
+        DWORD ref = (DWORD)(a + 4);
+        if (memcmp(a, orig, 8) != 0 || c[0] != 0xD8 || c[1] != 0x0D || memcmp(c + 2, &ref, 4) != 0)
+            return bad_logged++ ? 0 : -1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return bad_logged++ ? 0 : -1; }
+    DWORD old;
+    if (!VirtualProtect(a, 8, PAGE_READWRITE, &old)) return -1;
+    memcpy(a, one, 8);
+    VirtualProtect(a, 8, old, &old);
+    g_same_speed_on = true;
+    return 1;
+}
+
 int no_spread_patch() {   // 1 = applicata ora, 0 = niente da fare, -1 = codice diverso
     // a ogni fotogramma: il gioco ricarica gamex86.dll a ogni caricamento (anche del salvataggio rapido), spesso allo
     // stesso indirizzo, e la modifica sparisce (prima si guardava solo se cambiava l'indirizzo: dopo il primo
@@ -964,6 +998,7 @@ void load_cfg() {
     C.sprites = ini("billboards", "1") != "0";
     C.recenter_on_load = ini("recenter_on_load", "1") != "0";
     C.no_spread = ini("no_spread", "1") != "0";
+    C.same_speed = ini("same_speed", "1") != "0";
     C.grenade_throw = ini("grenade_throw", "1") != "0";
     C.shot_from_hand = ini("shot_from_hand", "1") != "0";
     C.grenade_gain = ini_f("mohaa", "grenade_gain", C.grenade_gain);
@@ -1832,6 +1867,31 @@ void update_controls(float dt) {
         K.fwd = f / m;
         K.side = sd / m;
         K.moving = mag;
+        if (C.same_speed && eng::same_speed_on()) {
+            // il gioco ora va alla stessa velocita' in ogni direzione rispetto alla sua vista (la mano): la sua
+            // riduzione (indietro 0.8, di lato 0.85, ciascuna due volte come in PM_CmdScale) si rifa' qui rispetto
+            // alla direzione di riferimento (la testa): indietro e di lato piu' piano come nel gioco, ma la mano non
+            // conta (richiesta dell'utente 16/12). Meno frazione del fotogramma = velocita' proporzionalmente minore.
+            float F = cosf(stick_ang * RAD), S = sinf(stick_ang * RAD);
+            float mx0 = (std::max)(fabsf(F), fabsf(S));
+            F /= mx0; S /= mx0;
+            float fs = F < 0 ? F * 0.8f : F, ss = S * 0.85f;
+            float k = (std::max)(fabsf(fs), fabsf(ss)) * sqrtf(fs * fs + ss * ss) / sqrtf(F * F + S * S);
+            K.fwd *= k;
+            K.side *= k;
+        }
+    }
+    if (getenv("PCVR_SPEED_LOG")) {   // prova: velocita' orizzontale del soldato (unita'/s) e pulsanti mandati al gioco
+        static vm::Vec3 p0{}; static ULONGLONG t0 = 0;
+        ULONGLONG tn = GetTickCount64();
+        if (!t0) { p0 = body_origin_world(); t0 = tn; }
+        else if (tn - t0 >= 500) {
+            vm::Vec3 p1 = body_origin_world();
+            float sp = sqrtf((p1.x - p0.x) * (p1.x - p0.x) + (p1.y - p0.y) * (p1.y - p0.y)) / ((tn - t0) / 1000.0f);
+            logf("mohaa: (prova) velocita' %.0f unita'/s, levetta %.2f, avanti %.2f lato %.2f, mano rispetto alla testa %.0f gradi",
+                 sp, mag, K.fwd, K.side, A.active ? wrap180(A.tgt_yaw - A.body_yaw) : 0.0f);
+            p0 = p1; t0 = tn;
+        }
     }
     if (mg_veh_stick()) { K.fwd = K.side = 0; K.moving = 0; mag = 0; }   // la levetta sinistra gira la .30 della jeep
     // carro armato: la levetta guida il mezzo com'e' (avanti/indietro = marcia, lato = sterzo, comandi del gioco), non
@@ -6497,6 +6557,11 @@ void on_present(IDirect3DDevice9* dev) {
         int r = eng::reload_patch();
         if (r == 1) logf("mohaa: ricarica manuale: Weapon::ShouldReload deviata (gamex86.dll, in memoria)");
         else if (r < 0) logf("mohaa: ricarica manuale NON attiva: codice di gamex86.dll diverso dal previsto");
+    }
+    if (C.same_speed) {
+        int r = eng::same_speed_patch();
+        if (r == 1) logf("mohaa: stessa velocita' in tutte le direzioni (gamex86.dll, in memoria)");
+        else if (r < 0) logf("mohaa: velocita' NON uguagliata: codice di gamex86.dll diverso dal previsto");
     }
     if (C.no_spread) {
         int r = eng::no_spread_patch();
