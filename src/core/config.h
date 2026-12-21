@@ -48,6 +48,7 @@ struct Config {
     int vr_min_3d_draws = 1;             // sotto questo numero di draw 3D il fotogramma va sullo schermo virtuale
     bool vr_background_2d = true;        // i draw 2D prima del primo 3D sono lo sfondo (dietro al mondo)
     float vr_hud_distance = 1.0f, vr_hud_width = 1.0f, vr_hud_down = 0.1f;      // metri
+    bool vr_left_handed = false; // mancini: arma nella mano sinistra (mani, tasti, levette e vibrazioni scambiati)
     int vr_hud_attach = 0;       // pannello HUD: 0 davanti alla testa, 1 sul controller sinistro, 2 sul destro (disegnato negli occhi)
     float vr_hud_hand_width = 0.22f;                    // metri
     float vr_hud_hand_offset[3] = {0.0f, 0.09f, 0.0f};  // centro del pannello nello spazio del controller (x destra, y su, z avanti)

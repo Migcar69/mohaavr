@@ -148,6 +148,7 @@ void load_config(void* module_handle) {
     c.vr_screen_distance  = F("vr", "screen_distance", c.vr_screen_distance);
     c.vr_screen_width     = F("vr", "screen_width", c.vr_screen_width);
     c.vr_mirror           = to_bool(S("vr", "mirror"), c.vr_mirror);
+    c.vr_left_handed      = to_bool(S("vr", "left_handed"), c.vr_left_handed);
     c.vr_gamma            = F("vr", "gamma", c.vr_gamma);
     c.vr_brightness       = F("vr", "brightness", c.vr_brightness);
     c.vr_black_lift       = F("vr", "black_lift", c.vr_black_lift);
@@ -177,6 +178,16 @@ void load_config(void* module_handle) {
         if (v == "off" || v == "0") c.vr_enabled = false;
         else { c.vr_enabled = true; c.vr_backend = v; }
     }
+#ifdef PCVR_AA_ONLY
+    // release di Allied Assault (CMake PCVR_AA_ONLY): con Spearhead / Breakthrough niente VR (gioco normale a monitor),
+    // anche con PCVR_VR: non ancora pronti
+    {
+        char ep[MAX_PATH] = {};
+        GetModuleFileNameA(nullptr, ep, MAX_PATH);
+        std::string en = lower(ep);
+        if (en.find("spearhead") != std::string::npos || en.find("breakthrough") != std::string::npos) c.vr_enabled = false;
+    }
+#endif
 
     c.exit_after_frame    = to_int(S("test", "exit_after_frame"), c.exit_after_frame);
     c.log_every_seconds   = to_int(S("test", "log_every_seconds"), c.log_every_seconds);

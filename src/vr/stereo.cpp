@@ -810,6 +810,16 @@ void on_device_created(IDirect3DDevice9* dev, bool ex, IDirect3D9* d3d, UINT ada
     S.hwnd = hwnd;
     game::init();
     logf("vr: modulo di gioco: %s", game::name());
+    // grafica del gioco ricreata (opzioni video cambiate dal menu: vid_restart). Prima si creava un secondo OpenXR con
+    // il primo ancora aperto: xrCreateInstance -10 (limite) e la VR non tornava piu' (issue 2 e 3 su GitHub, 20/12/2026).
+    // Ora la sessione resta quella di prima; si rifanno solo le texture condivise, col device nuovo.
+    if (S.backend) {
+        release_all();
+        S.backend->forget_shared();
+        S.open = false;
+        logf("vr: grafica del gioco ricreata: backend %s tenuto, texture rifatte", S.backend->name());
+        return;
+    }
     if (c.vr_backend == "openxr") {
         LUID luid = {};
         IDirect3D9Ex* d3dex = nullptr;
@@ -828,6 +838,7 @@ void on_device_created(IDirect3DDevice9* dev, bool ex, IDirect3D9* d3d, UINT ada
 
 void on_reset() {
     release_all();
+    if (S.backend) S.backend->forget_shared();
     S.open = false;
 }
 
@@ -863,11 +874,27 @@ bool head_pose(float q[4], float p[3]) {
 
 bool exit_requested() { return S.backend && S.backend->exit_requested(); }
 
+// mancini ([vr] left_handed): per il gioco la mano 1 ("destra", quella dell'arma) e' il controller sinistro e viceversa;
+// tasti, levette e vibrazioni vanno con la mano. Il tasto Menu resta quello del controller sinistro (sul destro dei
+// Touch non c'e'). L'HUD su un controller usa i controller veri (hand_phys).
+static int phys(int h) { return cfg().vr_left_handed && (h == 0 || h == 1) ? 1 - h : h; }
+static bool hand_phys(int h, HandInfo& out);
+
 void haptic(int hand, float amplitude, float seconds) {
-    if (S.backend) S.backend->haptic(hand, amplitude, seconds);
+    if (S.backend) S.backend->haptic(phys(hand), amplitude, seconds);
 }
 
 bool hand(int h, HandInfo& out) {
+    if (!hand_phys(phys(h), out)) return false;
+    if (phys(h) != h) {
+        HandInfo o;
+        bool m = hand_phys(h, o) && o.menu;   // Menu dal controller sinistro vero
+        out.menu = h == 0 ? (m || out.menu) : false;
+    }
+    return true;
+}
+
+static bool hand_phys(int h, HandInfo& out) {
     out = HandInfo{};
     if (h < 0 || h > 1) return false;
     HandState st;
@@ -1023,7 +1050,7 @@ bool draw_hud_on_hand(IDirect3DDevice9* dev) {
     const Config& c = cfg();
     if (c.vr_hud_attach == 0 || !S.hud_out.tex) return false;
     HandInfo h;
-    if (!hand(c.vr_hud_attach == 1 ? 0 : 1, h) || !h.tracked) return false;
+    if (!hand_phys(c.vr_hud_attach == 1 ? 0 : 1, h) || !h.tracked) return false;
     float upm = c.vr_units_per_meter;
     Quat q{h.q[0], h.q[1], h.q[2], h.q[3]};
     Quat qt = qmul(q, quat_axis(1, 0, 0, c.vr_hud_hand_tilt * 0.0174533f));

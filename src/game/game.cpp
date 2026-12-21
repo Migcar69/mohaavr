@@ -28,6 +28,9 @@
 #include "pk3.h"
 #include <algorithm>
 #include <windows.h>
+#include <wincodec.h>
+#pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "ole32.lib")
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -64,11 +67,13 @@ namespace st = pcvr::stereo;
 
 bool binoc_in_hand();   // binocolo in mano (sotto, fuori dallo spazio anonimo)
 bool binoc_on();        // binocolo disegnato nella mano sinistra in questo fotogramma
+void binoc_adjust_update(float stick_y, float dt);   // taratura degli oculari (sotto)
 void binoc_aim(pcvr::vm::Vec3& o, pcvr::vm::Vec3& d);   // centro e asse del binocolo (corpo, metri)
 // selezione rapida delle armi (definite piu' avanti, fuori dallo spazio anonimo)
 void wheel_toggle();
 void wpn_diff_probe();
 void tank_probe();
+void sh_inv_probe();
 bool pistol_in_hand_now();
 bool wheel_update(bool grip);
 void wheel_close(const char* why);
@@ -124,6 +129,8 @@ struct Cfg {
     bool binoculars = true;              // binocolo: modello del gioco nella mano sinistra, immagine negli oculari
     float gasmask_fov = 30.0f;           // maschera antigas attaccata al visore: raggio di una lente (gradi; a 45 il bordo era fuori dal campo del visore); 0 = pannello HUD come il gioco
     float binoc_scale = 0.0f;            // grandezza del binocolo (1 = come il modello del gioco; 0 = oculari all'IPD)
+    float binoc_ipd_ratio = 1.0f;        // oculari a (IPD del visore x questo): il binocolo non sta sugli occhi
+    bool binoc_adjust = false;           // taratura: binocolo in mano, levetta destra su/giu' = oculari piu' larghi/stretti
     float binoc_pitch = 60.0f;           // binocolo girato in giu' rispetto alla mano (gradi)
     float binoc_hold[3] = {-5.0f, 3.0f, -2.0f};   // punto del modello (cm) che sta nella mano: tubo sinistro
     bool auto_muzzle = true;             // armi non in tabella: bocca della canna imparata dai vertici del modello
@@ -166,6 +173,8 @@ struct Cfg {
     bool aim_hand = true;                // mano | levetta
     float grip[3] = {4.4f, -7.8f, 4.2f}; // armi sconosciute: mano destra nello spazio della vista del gioco (unita' del gioco)
     float grip_pitch = 0;                // gradi: canna del modello inclinata (+ = in su), da togliere
+    bool sh_turret_invert = true;        // Spearhead, arma fissa di un mezzo (cannone di t1l1): alto/basso della mano invertito
+    float weapon_pitch_down = 20;        // gradi: laser e canna di tutte le armi piu' in giu' della posa "aim" (come RealRTCWXR; 0 = come la 0.8)
     float weapon_scale = 1;
     // comandi
     bool controllers = true;
@@ -188,6 +197,69 @@ struct KButton { int down[2]; unsigned downtime, msec; int active, wasPressed; }
 struct CVar { const char* name; char* string; char* reset; char* latched; int flags, modified, modcount; float value; int integer; };
 
 namespace eng {
+// Indirizzi del motore per versione: Allied Assault (MOHAA.exe GOG) e Spearhead (moh_spearhead.exe), trovati con
+// tools\port_sig.py / port_func.py (stesso motore ricompilato: vedi docs/giochi/MOHAA.md, "Spearhead"). Ogni firma
+// si controlla prima dell'uso; con un exe diverso da entrambi le funzioni restano spente.
+struct ExeAddrs {
+    const char* name;
+    uintptr_t cbuf; const char* cbuf_sig;
+    uintptr_t queevent; const char* queevent_sig;
+    uintptr_t va_site1; const char* va_sig1; uintptr_t va_site2; const char* va_sig2; uintptr_t viewangles;
+    uintptr_t km_site[4]; const char* km_sig[4];          // push in_forward, in_back, in_moveright, in_moveleft
+    uintptr_t k_forward, k_back, k_right, k_left;
+    uintptr_t fm_site; const char* fm_sig; uintptr_t frame_msec;
+    uintptr_t nc_site1; const char* nc_sig1; uintptr_t nc_site2; const char* nc_sig2; uintptr_t r_nocull;
+    uintptr_t cu_site1; const char* cu_sig1; uintptr_t cu_site2; const char* cu_sig2; uintptr_t cursor;
+    uintptr_t ter_site1; const char* ter_sig1; uintptr_t ter_site2; const char* ter_sig2; uintptr_t ter_site3; const char* ter_sig3; uintptr_t ter_cull;
+    uintptr_t nodecull_site; const char* nodecull_sig;    // + 8 = i byte cambiati
+    uintptr_t data_lo, data_size;                         // .data/.bss dell'exe
+    uintptr_t vf_known;                                   // backEnd.or.modelMatrix (memoria VF)
+    uintptr_t backend_view;                               // backEnd.viewParms.world.modelMatrix
+    uintptr_t view_origin;                                // tr.viewParms.or.origin
+    uintptr_t frustum, vp_origin;                         // tr.viewParms.frustum, tr.viewParms.or.origin (R_SetupFrustum)
+    uintptr_t fr_site; BYTE fr_orig[5]; uintptr_t fr_var;   // mov eax,[fr_var] subito dopo i 4 piani
+    bool terrain_hook;                                    // (non piu' usato: agganci del terreno in TerAddrs)
+};
+const ExeAddrs AA = {
+    "Allied Assault",
+    0x44BF80, "8B54240456578BFA83C9FF",
+    0x482640, "8B0D448FCC008B152077CC00",
+    0x434276, "D91D180B1001", 0x4342B9, "D91D140B1001", 0x1100B14,
+    {0x4343B0, 0x4343CB, 0x434336, 0x434353}, {"68E06F2F01", "68C0702F01", "68A0702F01", "6840702F01"},
+    0x12F6FE0, 0x12F70C0, 0x12F70A0, 0x12F7040,
+    0x433D36, "8B15D86F2F01", 0x12F6FD8,
+    0x48E527, "68F09A5500", 0x48E541, "A3B46C3E01", 0x13E6CB4,
+    0x434428, "8B0DECFD0F01", 0x434438, "8B15F0FD0F01", 0x10FFDEC,
+    0x4D637D, "6848405600", 0x4D6399, "A3DC762F01", 0x4D37F5, "A1DC762F01", 0x12F76DC,
+    0x4C0198, "8B15D0453101F7DA1BD283E21083C20FE853000000",
+    0x541000, 0xEA716C,
+    0x137F53C, 0x137F394, 0x131474C,
+    0x1314544, 0x13143C4,
+    0x49BC47, {0xA1, 0x80, 0x46, 0x31, 0x01}, 0x1314680,
+    true,
+};
+const ExeAddrs SH = {
+    "Spearhead",
+    0x45A1C0, "8B54240456578BFA83C9FF",
+    0x4939C0, "8B0D04CEE7008B15E0B5E700",
+    0x43FB16, "D91D7C9A3F01", 0x43FB59, "D91D789A3F01", 0x13F9A78,
+    {0x43FC50, 0x43FC6B, 0x43FBD6, 0x43FBF3}, {"68C0FF5E01", "68A0005F01", "6880005F01", "6820005F01"},
+    0x15EFFC0, 0x15F00A0, 0x15F0080, 0x15F0020,
+    0x43F5F6, "8B15B8FF5E01", 0x15EFFB8,
+    0x49FCD1, "68585E5700", 0x49FCE4, "A3D00C6E01", 0x16E0CD0,
+    0x43FCC8, "8B0D508D3F01", 0x43FCD8, "8B15548D3F01", 0x13F8D50,
+    0x4EB26D, "6860085800", 0x4EB289, "A3BC065F01", 0, "", 0x15F06BC,
+    0x4D4A8A, "8B15B4D56001F7DA1BD283E21083C20FE861000000",
+    0x55B000, 0x1187174,
+    0x1678530, 0x167837C, 0x160D734,
+    0x160D528, 0x160D3A4,
+    0x4ADAA5, {0xA1, 0xB0, 0xD4, 0x60, 0x01}, 0x160D4B0,
+    false,
+};
+const ExeAddrs* X = nullptr;   // la versione riconosciuta (nullptr = nessuna)
+uintptr_t g_fr_var = 0, g_fr_ret = 0;   // per fr_head_stub
+bool is_spearhead() { return X == &SH; }
+
 bool ok = false;
 void (*Cbuf_AddText)(const char*) = nullptr;
 void (*Sys_QueEvent)(int time, int type, int value, int value2, int ptrLength, void* ptr) = nullptr;   // SE_KEY 1, SE_MOUSE 3
@@ -206,7 +278,7 @@ CVar** ter_cull = nullptr;   // cvar ter_cull (registrato a 0x4D637D, letto da 0
 // sul processo in esecuzione; l'exe sul disco non cambia. false = byte diversi (altra versione): non si tocca.
 bool world_node_cull(bool cull) {
     if (!nodecull_ok) return false;
-    BYTE* a = (BYTE*)0x4C01A0;
+    BYTE* a = (BYTE*)(X->nodecull_site + 8);
     static const BYTE orig[8] = {0x1B, 0xD2, 0x83, 0xE2, 0x10, 0x83, 0xC2, 0x0F};
     static const BYTE none[8] = {0x31, 0xD2, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
     DWORD old;
@@ -351,41 +423,55 @@ bool bytes_at(uintptr_t a, const char* hex) {
 }
 
 
+bool sig_ok(uintptr_t a, const char* hex) { return a && hex && hex[0] && bytes_at(a, hex); }
+
 void init() {
     HMODULE exe = GetModuleHandleW(nullptr);
     if ((uintptr_t)exe != 0x400000) { logf("mohaa: exe a %p, non a 0x400000: niente accesso al motore", exe); return; }
     __try {
+        // versione: Cbuf_AddText e Sys_QueEvent dove li mette ciascuna
+#ifdef PCVR_AA_ONLY
+        // release di Allied Assault (CMake PCVR_AA_ONLY): Spearhead non ancora pronto, non riconosciuto (e la VR spenta
+        // in config.cpp)
+        for (const ExeAddrs* e : {&AA})
+#else
+        for (const ExeAddrs* e : {&AA, &SH})
+#endif
+            if (sig_ok(e->cbuf, e->cbuf_sig) && sig_ok(e->queevent, e->queevent_sig)) { X = e; break; }
+        if (!X) { logf("mohaa: exe non riconosciuto (ne' Allied Assault ne' Spearhead): niente accesso al motore"); return; }
+        const ExeAddrs& e = *X;
         // Cbuf_AddText(const char*): mov edx,[esp+4]; push esi; push edi; mov edi,edx; or ecx,-1
-        bool cb = bytes_at(0x44BF80, "8B54240456578BFA83C9FF");
+        bool cb = sig_ok(e.cbuf, e.cbuf_sig);
         // CL_AdjustAngles: fstp [cl.viewangles+4] / [cl.viewangles]
-        bool va = bytes_at(0x434276, "D91D180B1001") && bytes_at(0x4342B9, "D91D140B1001");
-        // CL_KeyMove: push in_forward / in_back (0x12F6FE0 / 0x12F70C0), in_moveright / in_moveleft
-        bool km = bytes_at(0x4343B0, "68E06F2F01") && bytes_at(0x4343CB, "68C0702F01") &&
-                  bytes_at(0x434336, "68A0702F01") && bytes_at(0x434353, "6840702F01");
+        bool va = sig_ok(e.va_site1, e.va_sig1) && sig_ok(e.va_site2, e.va_sig2);
+        // CL_KeyMove: push in_forward / in_back, in_moveright / in_moveleft
+        bool km = true;
+        for (int i = 0; i < 4; i++) km = km && sig_ok(e.km_site[i], e.km_sig[i]);
         // CL_KeyState: frame_msec
-        bool fm = bytes_at(0x433D36, "8B15D86F2F01");
+        bool fm = sig_ok(e.fm_site, e.fm_sig);
         // r_nocull = ri.Cvar_Get(...) in R_Register
-        bool nc = bytes_at(0x48E527, "68F09A5500") && bytes_at(0x48E541, "A3B46C3E01");
+        bool nc = sig_ok(e.nc_site1, e.nc_sig1) && sig_ok(e.nc_site2, e.nc_sig2);
         // Sys_QueEvent: mov ecx,[eventHead]; mov edx,[eventTail]
-        bool qe = bytes_at(0x482640, "8B0D448FCC008B152077CC00");
-        // funzione che legge la posizione del mouse del client: mov ecx,[0x10FFDEC] ... mov edx,[0x10FFDF0]
-        bool cu = bytes_at(0x434428, "8B0DECFD0F01") && bytes_at(0x434438, "8B15F0FD0F01");
-        if (cu) cursor = (int*)0x10FFDEC;
-        if (bytes_at(0x4D637D, "6848405600") && bytes_at(0x4D6399, "A3DC762F01") && bytes_at(0x4D37F5, "A1DC762F01"))
-            ter_cull = (CVar**)0x12F76DC;
-        nodecull_ok = bytes_at(0x4C0198, "8B15D0453101F7DA1BD283E21083C20FE853000000");
-        if (cb) Cbuf_AddText = (void (*)(const char*))0x44BF80;
-        if (qe) Sys_QueEvent = (void (*)(int, int, int, int, int, void*))0x482640;
-        if (va) viewangles = (float*)0x1100B14;
+        bool qe = sig_ok(e.queevent, e.queevent_sig);
+        // funzione che legge la posizione del mouse del client: mov ecx,[cursore] ... mov edx,[cursore+4]
+        bool cu = sig_ok(e.cu_site1, e.cu_sig1) && sig_ok(e.cu_site2, e.cu_sig2);
+        if (cu) cursor = (int*)e.cursor;
+        if (sig_ok(e.ter_site1, e.ter_sig1) && sig_ok(e.ter_site2, e.ter_sig2) && (!e.ter_site3 || sig_ok(e.ter_site3, e.ter_sig3)))
+            ter_cull = (CVar**)e.ter_cull;
+        nodecull_ok = sig_ok(e.nodecull_site, e.nodecull_sig);
+        if (cb) Cbuf_AddText = (void (*)(const char*))e.cbuf;
+        if (qe) Sys_QueEvent = (void (*)(int, int, int, int, int, void*))e.queevent;
+        if (va) viewangles = (float*)e.viewangles;
         if (km) {
-            k_forward = (KButton*)0x12F6FE0; k_back = (KButton*)0x12F70C0;
-            k_right = (KButton*)0x12F70A0; k_left = (KButton*)0x12F7040;
+            k_forward = (KButton*)e.k_forward; k_back = (KButton*)e.k_back;
+            k_right = (KButton*)e.k_right; k_left = (KButton*)e.k_left;
         }
-        if (fm) frame_msec = (int*)0x12F6FD8;
-        if (nc) r_nocull = (CVar**)0x13E6CB4;
+        if (fm) frame_msec = (int*)e.frame_msec;
+        if (nc) r_nocull = (CVar**)e.r_nocull;
+        g_fr_var = e.fr_var; g_fr_ret = e.fr_site + 5;
         ok = cb && va;
-        logf("mohaa: motore: Cbuf_AddText %d, Sys_QueEvent %d, cl.viewangles %d, pulsanti di movimento %d, frame_msec %d, r_nocull %d, cursore %d",
-             cb, qe, va, km, fm, nc, cu);
+        logf("mohaa: motore (%s): Cbuf_AddText %d, Sys_QueEvent %d, cl.viewangles %d, pulsanti di movimento %d, frame_msec %d, r_nocull %d, cursore %d, ter_cull %d, nodi %d",
+             e.name, cb, qe, va, km, fm, nc, cu, ter_cull != nullptr, nodecull_ok);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         logf("mohaa: motore non riconosciuto (eccezione leggendo l'exe)");
     }
@@ -430,7 +516,8 @@ bool same12(const float* a, const float* b) { return memcmp(a, b, 12 * sizeof(fl
 
 int scan_floats(const float* want, uintptr_t* out, int max) {
     // .data/.bss dell'exe
-    uintptr_t lo = 0x541000, hi = 0x541000 + 0xEA716D;
+    if (!eng::X) return 0;
+    uintptr_t lo = eng::X->data_lo, hi = eng::X->data_lo + eng::X->data_size + 1;
     int n = 0;
     __try {
         for (uintptr_t a = lo; a + 64 <= hi && n < max; a += 4)
@@ -441,7 +528,8 @@ int scan_floats(const float* want, uintptr_t* out, int max) {
 
 // prove: coppie (a, b) consecutive, come int o come float (bit 0 dell'indirizzo = float)
 int find_pairs(float a, float b, uintptr_t* out, int max) {
-    uintptr_t lo = 0x541000, hi = 0x541000 + 0xEA716D;
+    if (!eng::X) return 0;
+    uintptr_t lo = eng::X->data_lo, hi = eng::X->data_lo + eng::X->data_size + 1;
     int n = 0, ia = (int)a, ib = (int)b;
     __try {
         for (uintptr_t p = lo; p + 8 <= hi && n < max; p += 4) {
@@ -457,7 +545,8 @@ int find_pairs(float a, float b, uintptr_t* out, int max) {
 // prove: istantanea della memoria dei dati e confronto (posti che cambiano di dx, con il successivo di dy)
 std::vector<BYTE> g_snap;
 int diff_scan(const BYTE* old, float dx, float dy, uintptr_t* out, int max) {
-    uintptr_t lo = 0x541000, hi = 0x541000 + 0xEA716D;
+    if (!eng::X) return 0;
+    uintptr_t lo = eng::X->data_lo, hi = eng::X->data_lo + eng::X->data_size + 1;
     int n = 0;
     __try {
         for (uintptr_t p = lo; p + 8 <= hi && n < max; p += 4) {
@@ -471,11 +560,13 @@ int diff_scan(const BYTE* old, float dx, float dy, uintptr_t* out, int max) {
     return n;
 }
 bool copy_region(BYTE* dst) {
-    __try { memcpy(dst, (const void*)0x541000, 0xEA716C); return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    if (!eng::X) return false;
+    __try { memcpy(dst, (const void*)eng::X->data_lo, eng::X->data_size); return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 void static_snap(bool take, float dx, float dy) {
     if (take) {
-        g_snap.resize(0xEA716C);
+        if (!eng::X) return;
+        g_snap.resize(eng::X->data_size);
         logf("mohaa: (prova) istantanea della memoria %s", copy_region(g_snap.data()) ? "presa" : "fallita");
         return;
     }
@@ -489,7 +580,7 @@ void static_snap(bool take, float dx, float dy) {
 
 // Indirizzo trovato in tutte le prove (m1l1, m1l2a, m2l1, m5l1a): backEnd.viewParms.world.modelMatrix. Si prova
 // per primo (confermato dai draw del mondo come i posti trovati con la ricerca).
-const uintptr_t VF_KNOWN = 0x137F53C;
+#define VF_KNOWN (eng::X ? eng::X->vf_known : 0x137F53C)
 
 void vf_seed_known() {
     VF.cand.assign(1, VF_KNOWN);
@@ -552,9 +643,11 @@ struct Aim {
     int no_follow = 0;            // fotogrammi in cui la vista del gioco non segue la mira (telecamera del gioco)
     int tgt_jump = 0;             // fotogrammi di tolleranza dopo un salto della mira voluta
     int frames_2d = 0;            // fotogrammi senza mondo di fila
+    float hand_pitch_dbg = 0;     // (prova) beccheggio voluto dalla mano prima dell'inversione del cannone
 } A;
 bool mg_mounted();   // sulla mitragliatrice fissa (sotto)
 bool tank_on();      // alla guida del carro armato (sotto)
+extern bool g_sh_turret; // Spearhead: seduti su un'arma fissa di un mezzo (cannone antiaereo di t1l1)
 void tank_reset();
 void tank_pos_log();
 void tank_write_aim();
@@ -605,7 +698,8 @@ bool g_have_last_cam = false;
 // 13/12/2026, tests\mgcubi1..4), testa nel mondo, colpo dalla mano e passi veri spostati.
 bool view_origin(vm::Vec3& o) {
     __try {
-        const float* f = (const float*)0x131474C;
+        if (!eng::X) return false;
+        const float* f = (const float*)eng::X->view_origin;
         if (!std::isfinite(f[0]) || !std::isfinite(f[1]) || !std::isfinite(f[2])) return false;
         if (f[0] == 0 && f[1] == 0 && f[2] == 0) return false;
         o = vm::Vec3{f[0], f[1], f[2]};
@@ -639,16 +733,44 @@ bool vf_read_view(vm::Mat4& m) {
 // bianchi spuntavano fuori. Usata solo se nei fotogrammi prima era uguale alla WORLD del BSP (g_bev_ok).
 int g_bev_ok = 0;
 bool bev_read(vm::Mat4& m) {
-    __try { memcpy(m.m, (const void*)0x137F394, sizeof(m.m)); }
+    if (!eng::X) return false;
+    __try { memcpy(m.m, (const void*)eng::X->backend_view, sizeof(m.m)); }
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
     for (int i = 0; i < 16; i++) if (!std::isfinite((&m.m[0][0])[i])) return false;
     return true;
 }
 // vista per il primo draw 3D del fotogramma: backend (se confermato), memoria VF, ripiego
 void view_fallback();
+extern int g_frame_no;
+extern bool g_portal_now;
+// Cielo a portale (Spearhead t1l1): i primi draw sono della miniatura e la vista del backend e' quella del portale
+// (telecamera altrove). Il ripiego era la vista del fotogramma prima: col paracadute che oscilla e la vista del gioco
+// che segue la testa, la miniatura (campi, strada) traballava rispetto al mondo vero (alberi), anche a testa ferma
+// (prova dell'utente 18/12/2026). La vista vera di questo fotogramma ha la stessa rotazione del portale e la
+// telecamera in tr.viewParms.or.origin: la si ricostruisce subito.
+bool g_portal_view = false;
+int g_portal_view_chk = 0;
+bool portal_frame_view(vm::Mat4& m) {
+    vm::Vec3 o;
+    static const bool off = (getenv)("PCVR_NO_PORTAL_VIEW") != nullptr;   // prova: comportamento di prima
+    if (off || !g_portal_now || !bev_read(m) || !view_origin(o)) return false;
+    for (int j = 0; j < 3; j++) m.m[3][j] = -(o.x * m.m[0][j] + o.y * m.m[1][j] + o.z * m.m[2][j]);
+    return view_is_camera(m) == 1;
+}
 void take_frame_view() {
     vm::Mat4 m;
+    if (getenv("PCVR_VIEW_LOG") && g_frame_no % 30 == 0) {   // prova: telecamera vera, backend e memoria al primo draw
+        vm::Vec3 o{}, cb{}, cv{};
+        bool ho = view_origin(o), hb = bev_read(m);
+        if (hb) cb = cam_pos(m);
+        vm::Mat4 v; bool hv = vf_read(v);
+        if (hv) cv = cam_pos(v);
+        logf("mohaa: (prova) primo draw: origine vera %d %.1f %.1f %.1f, backend %d %.1f %.1f %.1f (%d), memoria %d %.1f %.1f %.1f (%d), bev_ok %d",
+             ho, o.x, o.y, o.z, hb, cb.x, cb.y, cb.z, hb ? view_is_camera(m) : -2, hv, cv.x, cv.y, cv.z, hv ? view_is_camera(v) : -2, g_bev_ok);
+    }
+    g_portal_view = false;
     if (g_bev_ok > 0 && bev_read(m) && view_is_camera(m) == 1) { g_view = m; g_have_view = true; g_view_vf = true; return; }
+    if (portal_frame_view(m)) { g_view = m; g_have_view = true; g_view_vf = true; g_portal_view = true; g_portal_view_chk = 0; return; }
     if (g_vf_trusted && vf_read_view(m)) { g_view = m; g_have_view = true; g_view_vf = true; return; }
     view_fallback();
 }
@@ -749,8 +871,24 @@ vm::Mat4 rigid_inverse(const vm::Mat4& m) {
 // ------------------------------------------------------------------------------------------------------------
 // Fotogramma (classificazione dei draw)
 struct Frame {
-    int sky = 0, world = 0, weapon = 0, cross = 0, hud = 0, sprites = 0;
+    int sky = 0, world = 0, weapon = 0, cross = 0, hud = 0, sprites = 0, portal = 0;
 } F, F_last;
+// Cielo a portale (Spearhead t1l1, lancio col paracadute; prova dell'utente 18/12/2026, tests\sh_para1..4): terreno,
+// paracadutisti e aerei lontani sono una scena in miniatura disegnata prima del mondo da un'altra telecamera (7326
+// 7441 7120 mentre il giocatore e' a -4174 5476 1866; si muove circa 1/85 del giocatore), poi il gioco pulisce solo la
+// profondita' e disegna il mondo vero. Con la testa e la distanza fra gli occhi in unita' del mondo vero la miniatura
+// era vicina e si spostava muovendo la testa. Come il cielo: solo la rotazione della testa. I draw 3D prima di una
+// pulizia della profondita' a meta' fotogramma (vista nel fotogramma prima) sono del portale.
+bool g_portal_prev = false, g_portal_now = false;
+// Sotto il giocatore ci sono anche pezzi del terreno vero (scala 1): con la miniatura ferma all'infinito i due
+// scivolavano uno sull'altro muovendo la testa (tests\sh_para6). La miniatura si muove con la testa nella sua scala:
+// rapporto fra lo spostamento della telecamera del portale (vista del backend al primo draw del portale) e quello
+// della telecamera vera (tr.viewParms.or.origin), misurato mentre il giocatore si muove (paracadute: circa 1/81).
+bool g_draw_portal = false;
+float g_portal_scale = 0;   // 0 = non misurata: solo rotazione
+int g_portal_scale_frame = -1;
+vm::Vec3 g_portal_ref_p{}, g_portal_ref_m{};
+bool g_portal_have_ref = false;
 enum class Kind { Other, Sky, World, Weapon, Sprite } g_kind = Kind::Other;
 // entita' traslate disegnate nel fotogramma (modello = WORLD * inversa della vista, senza rotazione): posizione
 // disegnata della piattaforma sotto i piedi (carrozza del treno), per i passi veri; e prova PCVR_CAM_LOG
@@ -824,8 +962,17 @@ uint64_t quad_key(const float (*xyz)[3]) {
 // primo ridisegno) ogni quadrato e' rifatto nel vertex buffer rivolto verso l'occhio, con lo stesso centro e lati.
 struct PartDraw { bool on = false; int n = 0; vm::Mat4 W; } g_part;
 std::unordered_set<uint64_t> g_not_part;
+// Fumo di Spearhead (fumogeno verde nel fienile di t1l1, utente 18/12/2026, tests\sh_fumo1): quadrati gia' nelle
+// coordinate del mondo (WORLD = vista del BSP), rifatti dal gioco a ogni fotogramma sugli assi della sua vista, che
+// segue il visore: il fumo girava col visore. Ammessi anche con WORLD = vista, ma i vertici rifatti cambiano quando la
+// vista gira: gli stessi vertici in due fotogrammi = geometria ferma della mappa (vetri, decalcomanie), mai particelle.
+std::unordered_set<uint64_t> g_wpart_prev, g_wpart_cur;
+int g_wpart_frame = -1;
 uint64_t quad_key(const float (*xyz)[3]);
-bool particle_check(const vm::Mat4& W, const float (*xyz)[3], int n) {
+// tol: coseno minimo fra la normale e l'asse z della telecamera. Nelle coordinate del mondo 0.999999: i quadrati
+// rifatti sugli assi della vista sono di fronte entro 1e-11 (fumo di Spearhead, sbuffi di m6l2a), un pezzo di mappa
+// lo sarebbe solo per caso (tests\aa_orizz2)
+bool particle_check(const vm::Mat4& W, const float (*xyz)[3], int n, float tol = 0.999f) {
     if (n < 4 || n % 4 != 0) return false;
     for (int q = 0; q < n; q += 4) {
         vm::Vec3 c[4];
@@ -846,7 +993,7 @@ bool particle_check(const vm::Mat4& W, const float (*xyz)[3], int n) {
         int a1 = opp == 1 ? 2 : 1, a2 = 6 - opp - a1;
         vm::Vec3 nn = v3cross(v3sub(c[a1], c[0]), v3sub(c[a2], c[0]));
         float ln = v3len(nn);
-        if (ln < 1e-6f || fabsf(nn.z) / ln < 0.999f) return false;
+        if (ln < 1e-6f || fabsf(nn.z) / ln < tol) return false;
     }
     return true;
 }
@@ -1042,6 +1189,8 @@ void load_cfg() {
     C.binoc_scale = (std::max)(0.0f, (std::min)(3.0f, ini_f("mohaa", "binoc_scale", C.binoc_scale)));
     C.gasmask_fov = (std::max)(0.0f, (std::min)(75.0f, ini_f("mohaa", "gasmask_fov", C.gasmask_fov)));
     C.binoc_pitch = ini_f("mohaa", "binoc_pitch", C.binoc_pitch);
+    C.binoc_ipd_ratio = (std::max)(0.5f, (std::min)(2.0f, ini_f("mohaa", "binoc_ipd_ratio", C.binoc_ipd_ratio)));
+    C.binoc_adjust = ini("binoc_adjust", "0") != "0";
     {
         std::string h = ini("binoc_hold", "");
         float a[3];
@@ -1058,6 +1207,8 @@ void load_cfg() {
     {
         std::string g = ini("weapon_grip", "");   // impugnatura delle armi sconosciute
         if (!g.empty()) sscanf_s(g.c_str(), "%f %f %f %f", &C.grip[0], &C.grip[1], &C.grip[2], &C.grip_pitch);
+        C.weapon_pitch_down = ini_f("mohaa", "weapon_pitch_down", C.weapon_pitch_down);
+        C.sh_turret_invert = ini_f("mohaa", "sh_turret_invert", C.sh_turret_invert ? 1.0f : 0.0f) != 0;
     }
     C.weapon_scale = ini_f("mohaa", "weapon_scale", 1.0f);
     C.controllers = ini_raw("comandi", "enabled", "1") != "0";
@@ -1354,7 +1505,8 @@ void read_hands() {
     for (int i = 0; i < 2; i++) g_hand_ok[i] = st::hand(i, g_hand[i]) && g_hand[i].tracked;
     if (g_hand_ok[1] && C.grip_roll != 0) {   // rollio tarato della mano destra (attorno al suo asse in avanti)
         st::HandInfo& h = g_hand[1];
-        vm::Quat q = vm::qmul(vm::Quat{h.q[0], h.q[1], h.q[2], h.q[3]}, vm::quat_axis(0, 0, 1, C.grip_roll * RAD));
+        float roll = cfg().vr_left_handed ? -C.grip_roll : C.grip_roll;   // mancini: l'arma nella sinistra, rollio a specchio
+        vm::Quat q = vm::qmul(vm::Quat{h.q[0], h.q[1], h.q[2], h.q[3]}, vm::quat_axis(0, 0, 1, roll * RAD));
         h.q[0] = q.x; h.q[1] = q.y; h.q[2] = q.z; h.q[3] = q.w;
     }
     grenade_track();
@@ -1503,6 +1655,13 @@ bool g_veh_turret = false;
 int g_recenter_again = 0;        // fotogrammi al secondo ricentro dopo un caricamento
 int g_respawn_wait = 0;           // fotogrammi da aspettare prima di riprendere la mira dopo la ripartenza
 bool g_respawn_recenter = false;  // la prossima inizializzazione del corpo ricentra (ripartenza dopo la morte)
+// Dopo un salto della telecamera il corpo si orienta solo quando la vista del gioco e' ferma (10 fotogrammi con meno di
+// 1,5 gradi di imbardata e beccheggio sotto 75; al massimo 90 fotogrammi). Spearhead t1l1, salvataggio all'inizio del
+// lancio (utente 18/12/2026, tests\sh_lancioC): all'apertura del paracadute la telecamera del copione salta di 77 unita'
+// e per un fotogramma guarda dritta in giu' (imbardata -180, beccheggio 90), poi in 30 fotogrammi gira a -140: il corpo
+// preso subito era a -180 (40 gradi di troppo) fino alla reinizializzazione 4 s dopo.
+int g_cam_settle = 0, g_cam_stable = 0;
+float g_cam_settle_yaw = 0;
 float g_pause_body = 0;           // imbardata del corpo all'entrata in pausa / menu
 bool g_pause_have_body = false;
 void veh_turret_check() {
@@ -1574,6 +1733,103 @@ void veh_turret_check() {
     g_veh_turret = on;
 }
 
+// prova (PCVR_SHTUR_LOG, Spearhead): armi fisse (TurretGun RVA 0x1D8B48, VehicleTurretGun 0x1CFBF0) vicine e dove
+// compare il puntatore al giocatore nel loro oggetto (campo "chi la usa"; in AA Weapon+0x3F0)
+void sh_turret_probe() {
+    static int cnt = 0;
+    if (!getenv("PCVR_SHTUR_LOG") || !eng::is_spearhead() || cnt++ % 90) return;
+    HMODULE gm = GetModuleHandleA("gamex86.dll");
+    if (!gm || !g_have_view) return;
+    const BYTE* gl = (const BYTE*)gm + 0x250370;
+    uintptr_t vt = (uintptr_t)gm + 0x1D8B48, vvt = (uintptr_t)gm + 0x1CFBF0;
+    vm::Vec3 c = cam_pos(g_view);
+    __try {
+        const BYTE* ge = *(const BYTE* const*)(gl + 0x90);
+        int sz = *(const int*)(gl + 0x94), n = *(const int*)(gl + 0x98);
+        if (!ge || sz != 0x364 || n <= 1 || n > 4096) { logf("mohaa: (prova sh) globals: ge %p sz %X n %d", ge, sz, n); return; }
+        const BYTE* pl = *(const BYTE* const*)(ge + 0x308);
+        int shown = 0;
+        for (int i = 1; i < n && shown < 6; i++) {
+            const BYTE* e = *(const BYTE* const*)(ge + (size_t)i * sz + 0x308);
+            if (!e) continue;
+            uintptr_t evt = *(const uintptr_t*)e;
+            if (evt != vt && evt != vvt) continue;
+            const float* o = (const float*)(e + 0x14);
+            float d = sqrtf((o[0]-c.x)*(o[0]-c.x) + (o[1]-c.y)*(o[1]-c.y) + (o[2]-c.z)*(o[2]-c.z));
+            if (d > 600) continue;
+            shown++;
+            char b[300]; int k = 0;
+            int lim = evt == vvt ? 0x964 : 0x85C;
+            for (int j = 0; j < lim && k < 250; j += 4) if (*(const BYTE* const*)(e + j) == pl) k += sprintf(b + k, " +%X", j);
+            const float* an = (const float*)(e + 0x20);
+            logf("mohaa: (prova sh) %s %d a %.0f %.0f %.0f (%.0f unita'), angoli %.1f %.1f, giocatore %p in:%s",
+                 evt == vt ? "TurretGun" : "VehicleTurretGun", i, o[0], o[1], o[2], d, an[0], an[1], pl, k ? b : " (nessuno)");
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { logf("mohaa: (prova sh) eccezione"); }
+}
+
+// Spearhead: seduti su un'arma fissa di un mezzo (Flakvierling 38 di t1l1: VehicleTurretGun su una FixedTurret, gira a
+// 25 gradi/s). Il puntatore al giocatore e' in VehicleTurretGun+0x93C da saliti (tests\sh_tur1). La vista del gioco
+// arriva lenta dietro alla mano: contata come "il gioco comanda", la mira si sospendeva e il corpo ripartiva ogni 2 s
+// (prova dell'utente 18/12/2026: "non si riesce a mirare"). Da saliti la mano continua a girare l'arma e niente passi veri.
+bool g_sh_turret = false;
+void sh_turret_check() {
+    static int idx = -1, scan = 0;
+    bool on = false;
+    HMODULE gm = eng::is_spearhead() ? GetModuleHandleA("gamex86.dll") : nullptr;
+    if (gm) {
+        const BYTE* gl = (const BYTE*)gm + 0x250370;
+        uintptr_t vvt = (uintptr_t)gm + 0x1CFBF0;
+        __try {
+            const BYTE* ge = *(const BYTE* const*)(gl + 0x90);
+            int sz = *(const int*)(gl + 0x94), n = *(const int*)(gl + 0x98);
+            if (ge && sz == 0x364 && n > 1 && n <= 4096) {
+                const BYTE* pl = *(const BYTE* const*)(ge + 0x308);
+                auto mine = [&](int i) {
+                    const BYTE* e = *(const BYTE* const*)(ge + (size_t)i * sz + 0x308);
+                    return e && pl && *(const uintptr_t*)e == vvt && *(const BYTE* const*)(e + 0x93C) == pl;
+                };
+                if (idx > 0 && idx < n && mine(idx)) {
+                    on = true;
+                    if (getenv("PCVR_SHTUR_ANG") && g_frame_no % 15 == 0) {   // prova: angoli dell'arma e vista del gioco
+                        const BYTE* e = *(const BYTE* const*)(ge + (size_t)idx * sz + 0x308);
+                        const float* an = (const float*)(e + 0x20);
+                        logf("mohaa: (prova) cannone: angoli %.1f %.1f %.1f, vista %.1f %.1f, mira %.1f %.1f, mano beccheggio %.1f",
+                             an[0], an[1], an[2], axes_of(g_view).yaw, axes_of(g_view).pitch, A.tgt_yaw, A.tgt_pitch, A.hand_pitch_dbg);
+                    }
+                }
+                else if (idx > 0 || ++scan >= 15) {   // cerca di nuovo (ogni 15 fotogrammi, o subito se l'ha persa)
+                    scan = 0; idx = -1;
+                    for (int i = 1; i < n; i++) if (mine(i)) { idx = i; on = true; break; }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) { on = false; idx = -1; }
+    }
+    if (on != g_sh_turret)
+        logf("mohaa: %s", on ? "seduti su un'arma fissa (Spearhead, entita' VehicleTurretGun): la mano la gira, passi veri spenti"
+                             : "scesi dall'arma fissa (Spearhead): passi veri di nuovo accesi");
+    // salita: come al caricamento del salvataggio fatto da seduti, corpo dritto come l'arma e ricentro (testa sul
+    // sedile), quando la vista del gioco si e' fermata. Prima alla salita con "usa" si restava girati e spostati come a
+    // terra (prova dell'utente 18/12/2026: "se scendo e risalgo non mi posiziona correttamente")
+    if (on && !g_sh_turret && g_have_view) {
+        A.init = false;
+        A.no_follow = 0;   // la salita (vista che salta sul sedile) sospendeva la mira: corpo rimesso solo dopo 2 s (tests\sh_tur6)
+        g_respawn_recenter = true;
+        g_cam_settle = 90; g_cam_stable = 0; g_cam_settle_yaw = axes_of(g_view).yaw;
+        logf("mohaa: arma fissa: corpo e visore rimessi come l'arma quando la vista del gioco si ferma");
+    }
+    // discesa: il gioco sposta la vista dal sedile a terra e la mira si sospendeva per ~2 s (corpo che segue il gioco,
+    // arma storta: "dopo essere sceso dopo circa un secondo il player diventava incontrollabile", prova dell'utente
+    // 18/12/2026). Ora corpo rimesso dalla vista del gioco appena si ferma, senza ricentro (si resta girati come si e')
+    if (!on && g_sh_turret && g_have_view) {
+        A.init = false;
+        A.no_follow = 0;
+        g_cam_settle = 90; g_cam_stable = 0; g_cam_settle_yaw = axes_of(g_view).yaw;
+        logf("mohaa: arma fissa: scesi, corpo rimesso dalla vista del gioco quando si ferma");
+    }
+    g_sh_turret = on;
+}
+
 // prova (PCVR_GROUND_LOG): campi del client del giocatore (playerState) per trovare l'entita' sotto i piedi
 void ground_probe() {
     static int cnt = 0;
@@ -1605,6 +1861,8 @@ void ground_probe() {
 void roomscale(float stick_mag) {
     float hq[4], hp[3];
     ground_probe();
+    sh_turret_probe();
+    sh_turret_check();
     veh_turret_check();
     int glued = player_glued();
     {
@@ -1625,7 +1883,27 @@ void roomscale(float stick_mag) {
         }
         yaw_ent = glued; yaw_prev = g_glue_yaw;
     }
-    bool ok = C.roomscale && A.active && g_have_view && !mg_mounted() && !tank_on() && !g_vehicle && !g_veh_turret && !g_mg_dism && glued < 0 && st::head_pose(hq, hp);
+    // in aria (paracadute di Spearhead t1l1: ~465 unita'/s in giu' per ~27 s; caduta): niente passi veri. Prima la deriva
+    // del paracadute contava come passi nostri: il riferimento del visore si spostava con lei (occhi staccati dal
+    // paracadute) e i comandi di movimento giravano la vista (prova dell'utente 18/12/2026 da nuova partita,
+    // tests\sh_ng3: con la testa spostata di 30 cm la vista girava da -73 a -148 gradi durante la discesa)
+    bool airborne = false;
+    {
+        static vm::Vec3 pz{}; static ULONGLONG pt = 0; static int fast = 0, calm = 0; static bool air = false;
+        vm::Vec3 o = body_origin_world();
+        ULONGLONG now = GetTickCount64();
+        if (pt && now > pt && g_have_view) {
+            float vz = (o.z - pz.z) * 1000.0f / (float)(now - pt);
+            if (fabsf(o.z - pz.z) > 200) fast = calm = 0;            // salto della telecamera (caricamento): non e' caduta
+            else if (fabsf(vz) > 300) { fast++; calm = 0; }           // correndo sulle scale: < 220 unita'/s
+            else if (fabsf(vz) < 50) { calm++; fast = 0; }
+            if (!air && fast >= 5) { air = true; logf("mohaa: in aria (%.0f unita'/s in verticale): passi veri sospesi", vz); }
+            if (air && calm >= 30) { air = false; logf("mohaa: di nuovo a terra: passi veri di nuovo accesi"); }
+        }
+        if (now != pt) { pz = o; pt = now; }
+        airborne = air;
+    }
+    bool ok = C.roomscale && A.active && g_have_view && !airborne && !mg_mounted() && !tank_on() && !g_sh_turret && !g_vehicle && !g_veh_turret && !g_mg_dism && glued < 0 && st::head_pose(hq, hp);
     if (!ok) { RS.have = false; RS.driving = false; RS.ground = -1; RS.have_dpos = false; g_collect_ents = false; return; }
     // spostamento della piattaforma sotto i piedi (barca): non sono passi nostri. Prima veniva compensato come se lo
     // fossero: la testa restava indietro, il soldato camminava all'indietro sulla barca e finiva in acqua (prova
@@ -1737,7 +2015,10 @@ void update_controls(float dt) {
     bool layer = g_layer >= 0 && in[g_layer] && !(g_layer == 2 && two_hands_held());
     // sessione di regolazione del laser: la levetta su/giu' alza/abbassa il laser invece di cambiare arma (le armi
     // restano sul livello alternativo: impugnatura sinistra + levetta su/giu' = fucile / mitra; A/B = granata / pistola)
-    if (C.laser_adjust && !layer && !grenade_in_hand()) {
+    if (C.binoc_adjust && !layer && binoc_on()) {
+        binoc_adjust_update(fabsf(h[1].stick_x) < 0.6f ? h[1].stick_y : 0, dt);
+        in[R_UP] = in[R_DOWN] = false;
+    } else if (C.laser_adjust && !layer && !grenade_in_hand()) {
         laser_adjust_update(fabsf(h[1].stick_x) < 0.6f ? h[1].stick_y : 0, dt);
         in[R_UP] = in[R_DOWN] = false;
     }
@@ -2178,6 +2459,9 @@ void update_aim() {
     }
     A.tgt_yaw = wrap180(A.body_yaw - ty);
     A.tgt_pitch = -tp;
+    A.hand_pitch_dbg = -tp;
+    // cannone antiaereo di Spearhead: alto/basso della mano invertito (richiesta dell'utente 19/12/2026)
+    if (g_sh_turret && C.sh_turret_invert) A.tgt_pitch = -A.tgt_pitch;
     mg_aim(A.tgt_yaw, A.tgt_pitch);   // mitragliatrice fissa: la direzione la danno le mani sulle maniglie
     if (TU.active) {   // "usa" toccando: la vista del gioco verso la punta delle dita della mano destra
         const st::HandInfo& hh = g_hand[1];
@@ -2213,7 +2497,8 @@ void update_aim() {
     // da saliti l'arma si ferma ai limiti del gioco (180 +-50) e la vista con lei mentre le mani vanno oltre: e' il fine
     // corsa, non il gioco che comanda. Contarlo girava e spostava il corpo (corpo reinizializzato a 130/-136 gradi,
     // sessione dell'utente 11/12; tests\mgy*)
-    if (g_mg_grace > 0 || mg_mounted() || tank_on()) err = 0;   // carro: la torretta gira piano, la vista arriva dopo
+    if (g_mg_grace > 0 || mg_mounted() || tank_on() || g_sh_turret) err = 0;   // Spearhead: cannone antiaereo (25 gradi/s)
+   // carro: la torretta gira piano, la vista arriva dopo
     // prova (PCVR_FOLLOW_LOG): scarto fra mira voluta e vista del gioco, da dove arriva la vista (tests\hit*)
     if (getenv("PCVR_FOLLOW_LOG") && err > 5) {
         vm::Vec3 cp = cam_pos(g_view);
@@ -2404,6 +2689,10 @@ std::vector<VrOpt>& vr_opts() {
     o.push_back({L"Crosshair", {L"laser", L"dot", L"game's", L"none"},
                  [] { return C.crosshair == "punto" ? 1 : C.crosshair == "gioco" ? 2 : C.crosshair == "no" ? 3 : 0; },
                  [save](int v) { static const char* k[] = {"laser", "punto", "gioco", "no"}; C.crosshair = k[v]; save("mohaa", "crosshair", k[v]); }});
+    // mancini (richiesta dell'utente 21/12/2026): arma, grilletto e levette nella mano sinistra
+    o.push_back({L"Weapon hand", {L"right", L"left"},
+                 [] { return cfg().vr_left_handed ? 1 : 0; },
+                 [save](int v) { cfg().vr_left_handed = v == 1; save("vr", "left_handed", v ? "1" : "0"); }});
     o.push_back({L"HUD (health, ammo, compass)", {L"panel in front", L"left hand", L"right hand"},
                  [] { return cfg().vr_hud_attach; },
                  [save](int v) { static const char* k[] = {"pannello", "mano_sinistra", "mano_destra"}; cfg().vr_hud_attach = v; save("vr", "hud_attach", k[v]); }});
@@ -2753,14 +3042,39 @@ struct Grip { int sig; float x, y, z, pitch; const char* name; float mx = 0, my 
 // rotazione di lato) la canna era 2,26 gradi piu' in giu' e 4,52 a sinistra (tests\mira_pist1): pitch 6 -> 3,74 e
 // rotazione di lato qui sotto (gradi attorno al "su" della mano, + = verso destra)
 // StG 44 come le pistole: era 0,89 gradi piu' in giu' e 1,45 a sinistra (tests\mira_stg5): pitch 0 -> -0,89
+// M1 Garand e MP40 lasciati come sono (prova dell'utente 18/12/2026: allineati come le pistole non andavano, rimessi
+// come prima). Per allinearli: Garand (834, 1151) pitch -0,71 e lato -2,59, MP40 (1019) lato +0,35 (tests\aa_laser2,
+// sh_laser2: 0,00 gradi dal controller); com'e' ora: Garand 2,59 a destra e 0,71 in giu', MP40 0,35 a sinistra
+// weapon_pitch_down (prova dell'utente 18/12/2026, come RealRTCWXR: posa "aim" 20 gradi piu' in giu' per tutte le
+// armi): laser e canna di ogni arma con laser a weapon_pitch_down gradi sotto l'avanti del controller. Con questa
+// anche Garand e MP40 allineati come le pistole (altrimenti 2,59 a destra e 0,71 in giu' / 0,35 a sinistra).
+// Granate, documenti e binocolo restano come sono. 0 = tutto come prima.
+bool grip_aligned_mode(const Grip* g) {
+    return C.weapon_pitch_down != 0 && !(g && (!strcmp(g->name, "granata") || !strcmp(g->name, "documenti"))) && !binoc_in_hand();
+}
 float grip_yaw(const Grip* g) {
     if (!g) return 0.0f;
     if (g->sig == 629 || g->sig == 646) return GRIP_PISTOL_YAW;
     if (g->sig == 1035) return 1.45f;
+    if (grip_aligned_mode(g)) {
+        if (g->sig == 834 || g->sig == 1151) return -2.59f;
+        if (g->sig == 1019) return 0.35f;
+    }
     return 0.0f;
+}
+float grip_pitch_eff(const Grip* g) {
+    float gp = g ? g->pitch : C.grip_pitch;
+    if (grip_aligned_mode(g)) {
+        if (g && (g->sig == 834 || g->sig == 1151)) gp -= 0.71f;
+        gp += C.weapon_pitch_down;   // + = canna in giu'
+    }
+    return gp;
 }
 std::vector<Grip> g_grips = {
     {834, 4.4f, -7.8f, 4.2f, 0, "M1 Garand", 1.6f, 2.4f, 41.5f, {42.3f, -0.9f, -3.2f}},
+    // Garand di Spearhead: stesso modello (garand.skd uguale), draw da 834 + un pezzo da 317 con la stessa texture
+    // (tests\sh_gar1): firma 1151, prima "sconosciuta" (impugnatura generica, bocca imparata 42,3 -0,9 -3,5)
+    {1151, 4.4f, -7.8f, 4.2f, 0, "M1 Garand", 1.6f, 2.4f, 41.5f, {42.3f, -0.9f, -3.2f}},
     {1019, 5.7f, -11.0f, 12.3f, 0, "mitra (MP40)", -1.0f, 5.3f, 24.1f, {29.4f, -0.85f, -4.5f}},
     // StG 44 (m6, 329 + 706 vertici): contatto della mano del gioco entro 2 unita' 4,65 -8,67 9,68 (tests\mira_stg1)
     // piu' lo scarto medio (0,6 -0,4 -0,6); bocca dai vertici: x 30,1, canna y -1,18..-0,14 z -4,61..-3,59. Prima
@@ -2801,6 +3115,7 @@ bool g_have_wpn_W = false;
 int g_wpn_W_frame = -1000;
 float g_grip_off[3] = {0, 1.0f, 2.5f};   // dalla mano all'origine del raggio del controller (unita')
 int g_weapon_sig = 0, g_weapon_sig_frame = 0;   // firma dell'ultimo fotogramma / di quello in corso
+int g_sig_parts[8] = {}, g_sig_nparts = 0;      // draw che compongono la firma del fotogramma in corso (per il log)
 // Sparando o in alcune animazioni il modello cambia numero di vertici (MP40: 1019, 979, 1017...): la texture
 // dell'arma no. Texture -> impugnatura, imparata quando la firma e' nella tabella (vale per questa partita).
 IDirect3DBaseTexture9* g_weapon_tex_frame = nullptr;
@@ -2875,10 +3190,18 @@ void load_grips() {
 // raggio della canna nello spazio del corpo (metri): origine sull'asse della canna all'altezza della mano, direzione
 // della canna; start = distanza della bocca lungo il raggio
 // arma nello spazio della mano (unita'): come in on_eye, senza la posa del controller
+// mancini ([vr] left_handed): arma e braccia del gioco a specchio (destra <-> sinistra) nello spazio della mano, cosi'
+// l'arma e' un'arma "da mancino" nella sinistra (prima restava quella per la destra, col braccio destro che arrivava da
+// sinistra: prova dell'utente 21/12/2026). Tutto passa di qui: disegno, canna, laser, colpo, cannocchiale.
+vm::Mat4 lh_mirror() {
+    vm::Mat4 m = vm::Mat4::identity();
+    if (cfg().vr_left_handed) m.m[0][0] = -1;
+    return m;
+}
 vm::Mat4 weapon_to_hand() {
     const Grip* gr = g_cur_grip;
     float gx = gr ? gr->x : C.grip[0], gy = gr ? gr->y : C.grip[1], gz = gr ? gr->z : C.grip[2];
-    float gp = gr ? gr->pitch : C.grip_pitch;
+    float gp = grip_pitch_eff(gr);
     float s = C.weapon_scale;
     vm::Mat4 flip = vm::Mat4::identity();
     flip.m[2][2] = -1;
@@ -2887,7 +3210,7 @@ vm::Mat4 weapon_to_hand() {
     g.m[3][0] = -gx * s; g.m[3][1] = -gy * s; g.m[3][2] = -gz * s;
     vm::Mat4 tilt = vm::rotation(vm::quat_axis(0, 1, 0, grip_yaw(gr) * RAD)) * vm::rotation(vm::quat_axis(1, 0, 0, gp * RAD));
     tilt = tilt * vm::translation(vm::Vec3{-g_grip_off[0] * s, -g_grip_off[1] * s, -g_grip_off[2] * s});
-    return flip * g * tilt;
+    return flip * g * tilt * lh_mirror();
 }
 
 
@@ -3085,6 +3408,13 @@ void barrel_ray(vm::Vec3& o, vm::Vec3& d, float* start) {
             vm::Vec3 m = vm::qrot(q, v3scale(pm, 1 / upm));
             o = vm::Vec3{h.p[0] + m.x, h.p[1] + m.y, h.p[2] + m.z};
             d = vm::qrot(q, v3scale(ax, 1 / l));
+            // weapon_pitch_down: direzione esatta dal controller (N gradi in giu', 0 di lato) per tutte le armi; la canna
+            // disegnata e' gia' ruotata su questa, ma la posa di riposo del gioco varia di qualche decimo (MP40: 20,09 in
+            // giu' e 0,25 a destra in tests\sh_laser4); la bocca resta quella disegnata
+            if (grip_aligned_mode(g)) {
+                float a = C.weapon_pitch_down * RAD;
+                d = vm::qrot(q, {0, -sinf(a), cosf(a)});
+            }
             if (lup != 0) {   // "su" dell'arma (nel modello -z), perpendicolare al raggio
                 vm::Vec3 u = vm::qrot(q, vm::Vec3{-M.m[2][0], -M.m[2][1], -M.m[2][2]});
                 u = v3sub(u, v3scale(d, dot(u, d)));
@@ -3106,6 +3436,10 @@ controller_ray:
     vm::Vec3 m = vm::qrot(q, {g ? g->mx * k : 0, g ? g->my * k : 0, 0});
     o = vm::Vec3{h.p[0] + m.x, h.p[1] + m.y, h.p[2] + m.z};
     d = vm::qrot(q, {0, 0, 1});
+    if (grip_aligned_mode(g)) {   // armi senza la canna misurata: stessa inclinazione
+        float a = C.weapon_pitch_down * RAD;
+        d = vm::qrot(q, {0, -sinf(a), cosf(a)});
+    }
     if (lup != 0) o = v3add(o, v3scale(vm::qrot(q, {0, 1, 0}), lup));
     if (start) *start = g && g->mz > 0 ? g->mz * k : 0.2f;
 }
@@ -3288,6 +3622,14 @@ vm::Vec3 body_to_world(const float* v, bool point) {
 // gentity+0x308 (il giocatore e' la 0); TurretGun: tabella virtuale +0x1A93C8, origine +0x14, angoli +0x20, limiti in
 // alto/in basso +0x6AC/+0x6B0, imbardata centrale +0x6B4, massimo scarto +0x6B8, chi la usa +0x3F0 (proprietario
 // dell'arma; +0x70C e +0x6E8 sono altre entita' create alla salita, tests\mg9 / mg10).
+// Spearhead: TurretGun coi campi di AA spostati. Dai costruttori (AA 0x3116F180, SH 0x31199C20: stessi valori -56,
+// -45, 45, 64 scritti) e da setPlayerUsable (AA 0x31170E60 +0x671, SH 0x3119D000 +0x705): fino a +0x688 +0x94; poi
+// Spearhead ha due campi in piu' (+0x720 = -80, +0x724 = 180): voluta +0x68C/+0x690 e ultima vista +0x698/+0x69C a
+// +0x9C; poi un altro in piu' (+0x744): da +0x6A8 (limiti +0x6AC..+0x6B8) a +0xA0. tests\sh_mg1 (limiti letti con +0x94:
+// 0..180 e +-(-20), cubi 1,2 m sotto), sh_mg2 (campi: limiti -20..20, centro 90, +-70). Proprietario dell'arma +0x418
+// (AA +0x3F0, il giocatore ci compare salendo), tabella virtuale RVA 0x1D8B48, globals RVA 0x250370
+inline int TG(int aa) { return !eng::is_spearhead() ? aa : aa < 0x68C ? aa + 0x94 : aa < 0x6A8 ? aa + 0x9C : aa + 0xA0; }
+inline int WOWNER() { return eng::is_spearhead() ? 0x418 : 0x3F0; }
 bool g_vehicle = false;   // (dichiarata anche sopra) su un'arma di un veicolo (camion della prima missione): la vista la comanda il gioco
 struct MGState {
     const BYTE* obj = nullptr;    // TurretGun vicina libera, o quella su cui siamo
@@ -3688,9 +4030,11 @@ void mg_find() {
     MG.veh = false;
     HMODULE gm = GetModuleHandleA("gamex86.dll");
     if (!gm || !g_have_view) return;
-    uintptr_t vt = (uintptr_t)gm + 0x1A93C8;
-    uintptr_t vvt = (uintptr_t)gm + 0x1A27E8;   // VehicleTurretGun
-    const BYTE* gl = (const BYTE*)gm + 0x215718;
+    const bool shg = eng::is_spearhead();
+    uintptr_t vt = (uintptr_t)gm + (shg ? 0x1D8B48 : 0x1A93C8);
+    // VehicleTurretGun: solo AA (in Spearhead il cannone di t1l1 e' g_sh_turret)
+    uintptr_t vvt = shg ? (uintptr_t)1 : (uintptr_t)gm + 0x1A27E8;
+    const BYTE* gl = (const BYTE*)gm + (shg ? 0x250370 : 0x215718);
     vm::Vec3 c = cam_pos(g_view);
     __try {
         const BYTE* ge = *(const BYTE* const*)(gl + 0x90);
@@ -3703,7 +4047,7 @@ void mg_find() {
             const BYTE* e = *(const BYTE* const*)(ge + (size_t)i * sz + 0x308);
             if (!e) continue;
             uintptr_t evt = *(const uintptr_t*)e;
-            const BYTE* owner = (evt == vt || evt == vvt) ? *(const BYTE* const*)(e + 0x3F0) : nullptr;   // proprietario (Weapon)
+            const BYTE* owner = (evt == vt || evt == vvt) ? *(const BYTE* const*)(e + WOWNER()) : nullptr;   // proprietario (Weapon)
             // mitragliatrice di un mezzo (VehicleTurretGun, sottoclasse con gli stessi campi): solo quella su cui il
             // gioco ci ha messo (jeep di m1l3a, prova vt1: +0x68C direzione nel mondo, ferma con la jeep che curva)
             if (evt == vvt) {
@@ -3736,7 +4080,7 @@ void mg_find() {
                          e, owner, p7, p7 ? (void*)*(const uintptr_t*)p7 : nullptr, p7 ? *(const int*)(p7 + 0x44) : -1, p6,
                          p6 ? (void*)*(const uintptr_t*)p6 : nullptr, p6 ? *(const int*)(p6 + 0x44) : -1, MG.player,
                          MG.player ? (void*)*(const uintptr_t*)MG.player : nullptr);
-                    for (int j = 0; j < 0x71c; j += 4)
+                    for (int j = 0; j < (shg ? 0x85C : 0x71c); j += 4)
                         if (*(const BYTE* const*)(e + j) == MG.player) logf("mohaa: (mg)   giocatore a +%X", j);
                     {
                         // il proprietario e' fra le entita'? dove e' rispetto all'arma?
@@ -3758,7 +4102,7 @@ void mg_find() {
             // del livello fa "setplayerusable 0" sulle MG42 dei nemici (bunker, centro). TurretGun "usa" (gamex86
             // 0x31170E10) accetta il giocatore solo con +0x672 e +0x671 (scritto da setPlayerUsable, 0x31170E60) non 0:
             // niente cubi, come nel gioco 2D dove non ci si sale.
-            if (!e[0x671] || !e[0x672]) {
+            if (!e[TG(0x671)] || !e[TG(0x672)]) {
                 static const BYTE* said = nullptr;
                 const float* o = (const float*)(e + 0x14);
                 float dx = o[0] - c.x, dy = o[1] - c.y, dz = o[2] - c.z;
@@ -3778,8 +4122,17 @@ void mg_find() {
         const float* an = (const float*)(best + 0x20);
         MG.piv = vm::Vec3{o[0], o[1], o[2]};
         MG.pitch = wrap180(an[0]); MG.yaw = wrap180(an[1]);   // (il beccheggio arriva anche come 345)
-        MG.p_up = *(const float*)(best + 0x6AC); MG.p_dn = *(const float*)(best + 0x6B0);
-        MG.yaw_c = *(const float*)(best + 0x6B4); MG.yaw_max = *(const float*)(best + 0x6B8);
+        MG.p_up = *(const float*)(best + TG(0x6AC)); MG.p_dn = *(const float*)(best + TG(0x6B0));
+        MG.yaw_c = *(const float*)(best + TG(0x6B4)); MG.yaw_max = *(const float*)(best + TG(0x6B8));
+        if (shg) {
+            static const BYTE* said = nullptr;
+            if (said != best) {
+                said = best;
+                logf("mohaa: mitragliatrice (Spearhead) a %.0f %.0f %.0f: limiti %.1f..%.1f, imbardata centrale %.1f +-%.1f, usabile %d %d, voluta %.1f %.1f",
+                     o[0], o[1], o[2], MG.p_up, MG.p_dn, MG.yaw_c, MG.yaw_max, best[TG(0x671)], best[TG(0x672)],
+                     *(const float*)(best + TG(0x68C)), *(const float*)(best + TG(0x690)));
+            }
+        }
         MG.obj = best;
         if (MG.veh) {
             // .30 della jeep: l'origine dell'arma e' 1,46 m sotto la telecamera (perno quasi sotto le mani: pochi cm
@@ -4089,7 +4442,7 @@ void mg_write_limits(float up, float dn, float ymax) {
     if (!MG.lim_obj) return;
     __try {
         BYTE* e = (BYTE*)MG.lim_obj;
-        *(float*)(e + 0x6AC) = up; *(float*)(e + 0x6B0) = dn; *(float*)(e + 0x6B8) = ymax;
+        *(float*)(e + TG(0x6AC)) = up; *(float*)(e + TG(0x6B0)) = dn; *(float*)(e + TG(0x6B8)) = ymax;
     } __except (EXCEPTION_EXECUTE_HANDLER) { MG.lim_obj = nullptr; }
 }
 void mg_restore_limits() {
@@ -4146,11 +4499,11 @@ void mg_write_aim() {
                 logf("mohaa: (vt) mira %.1f %.1f, vista %.1f %.1f, correzione %.1f %.1f", MG.tgt_yaw, MG.tgt_pitch, va.yaw,
                      va.pitch, cy, cp);
         } else { cp = cy = 0; }
-        *(float*)(e + 0x68C) = MG.tgt_pitch + cp;
-        *(float*)(e + 0x690) = wrap180(MG.tgt_yaw + cy);
+        *(float*)(e + TG(0x68C)) = MG.tgt_pitch + cp;
+        *(float*)(e + TG(0x690)) = wrap180(MG.tgt_yaw + cy);
         MG.wr_p = MG.tgt_pitch + cp; MG.wr_y = wrap180(MG.tgt_yaw + cy);
-        *(float*)(e + 0x698) = q(eng::viewangles[0]);
-        *(float*)(e + 0x69C) = q(eng::viewangles[1]);
+        *(float*)(e + TG(0x698)) = q(eng::viewangles[0]);
+        *(float*)(e + TG(0x69C)) = q(eng::viewangles[1]);
         if (said != MG.obj) { said = MG.obj; logf("mohaa: mitragliatrice: mira scritta direttamente nell'arma (%.1f %.1f)", MG.tgt_yaw, MG.tgt_pitch); }
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
@@ -4172,7 +4525,8 @@ void mg_zones() {
         // cubi sul modello, anche con l'arma inclinata (l'utente: la si prende com'e' e la si porta in piano a mano)
         vm::Vec3 F = MG.f, R = MG.r, U = MG.u;
         for (int i = 0; i < 2; i++) {
-            float s = i == 0 ? -1.0f : 1.0f;
+            // cubo della mano i: la sinistra a sinistra. Mancini: la mano 0 del gioco e' il controller destro
+            float s = (i == 0) != cfg().vr_left_handed ? -1.0f : 1.0f;
             vm::Vec3 w{MG.piv.x + (-F.x * z[0] + R.x * s * z[1] + U.x * z[2]) * upm,
                        MG.piv.y + (-F.y * z[0] + R.y * s * z[1] + U.y * z[2]) * upm,
                        MG.piv.z + (-F.z * z[0] + R.z * s * z[1] + U.z * z[2]) * upm};
@@ -4902,19 +5256,46 @@ bool sh_trace(void* pass, const vm::Vec3& a, vm::Vec3& b) {   // false = parte n
     return true;
 }
 
+// Spearhead (tests\sh_gar2): Weapon::Shoot chiama GetMuzzlePosition come virtuale (vtable+0x18C, RVA 0x192DC6) con
+// gli argomenti (pos, bocca, avanti, destra, su); proprietario dell'arma +0x418, occhi del soldato Player+0x8E8 (in AA
+// +0x6FC/+0x708/+0x714, in SH lo stesso gruppo +0x8DC/+0x8E8/+0x8F4: tests\sh_occhi1), G_Trace RVA 0x11FB50 (uguale)
+void gmp_after(void* w, float* pos, float* fwd, float* right, float* up);
 void __fastcall gmp_hook(void* w, void*, float* pos, float* fwd, float* right, float* up, float* barrel) {
     g_gmp_orig(w, pos, fwd, right, up, barrel);
+    gmp_after(w, pos, fwd, right, up);
+}
+void __fastcall gmp_hook_sh(void* w, void*, float* pos, float* barrel, float* fwd, float* right, float* up) {
+    GmpFn orig = nullptr;
+    __try { orig = *(GmpFn*)(*(BYTE* const*)w + 0x18C); } __except (EXCEPTION_EXECUTE_HANDLER) { return; }
+    orig(w, pos, barrel, fwd, right, up);
+    float p0[3] = {0, 0, 0};
+    bool same = false;
+    __try {
+        if (pos) memcpy(p0, pos, sizeof p0);
+        same = pos && barrel && fabsf(barrel[0] - p0[0]) < 1 && fabsf(barrel[1] - p0[1]) < 1 && fabsf(barrel[2] - p0[2]) < 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    gmp_after(w, pos, fwd, right, up);
+    if (getenv("PCVR_SHOT_LOG")) __try {
+        logf("mohaa: (prova) SH bocca: pos gioco %.1f %.1f %.1f, canna %.1f %.1f %.1f, pos ora %.1f %.1f %.1f, telecamera %.1f %.1f %.1f, uguali %d",
+             p0[0], p0[1], p0[2], barrel ? barrel[0] : 0, barrel ? barrel[1] : 0, barrel ? barrel[2] : 0, pos[0], pos[1], pos[2],
+             cam_pos(g_view).x, cam_pos(g_view).y, cam_pos(g_view).z, same ? 1 : 0);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    if (same) __try { memcpy(barrel, pos, sizeof p0); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+void gmp_after(void* w, float* pos, float* fwd, float* right, float* up) {
     if (!C.shot_from_hand || !pos || !g_gtrace) return;
+    const bool shg = eng::is_spearhead();
     const char* why = nullptr;
     __try {
-        const BYTE* owner = *(const BYTE* const*)((const BYTE*)w + 0x3f0);
+        const BYTE* owner = *(const BYTE* const*)((const BYTE*)w + (shg ? 0x418 : 0x3f0));
+        if (getenv("PCVR_SHOT_LOG")) logf("mohaa: (prova) GetMuzzlePosition: arma %p proprietario %p +44=%d", w, owner, owner ? *(const int*)(owner + 0x44) : -1);
         if (!owner || *(const int*)(owner + 0x44) != 0) return;   // non e' il giocatore
         float hq[4], hp[3];
         if (!A.active || !g_have_view || !g_hand_ok[1]) why = "mira con la mano non attiva";
         else if (!C.aim_hand) why = "mira con la levetta";
         else if (A.head_aim) why = "nessuna arma in mano";
         else if (TU.active) why = "usa toccando";
-        else if (mg_mounted() || g_vehicle || g_veh_turret || g_mg_dism || tank_on()) why = "mitragliatrice o mezzo";
+        else if (mg_mounted() || g_vehicle || g_veh_turret || g_mg_dism || tank_on() || g_sh_turret) why = "mitragliatrice o mezzo";
         else if (grenade_in_hand()) why = "granata";
         else if (!st::head_pose(hq, hp)) why = "testa non tracciata";
         if (why) {
@@ -4929,7 +5310,7 @@ void __fastcall gmp_hook(void* w, void*, float* pos, float* fwd, float* right, f
         float dl = v3len(dir);
         if (dl < 0.5f) return;
         dir = v3scale(dir, 1 / dl);
-        const float* ey = (const float*)(owner + 0x708);
+        const float* ey = (const float*)(owner + (shg ? 0x8E8 : 0x708));
         vm::Vec3 eye{ey[0], ey[1], ey[2]};
         if (v3len(v3sub(eye, cam_pos(g_view))) > 60) return;   // occhi del server lontani dalla telecamera: non si tocca
         vm::Vec3 game_pos{pos[0], pos[1], pos[2]}, game_fwd{fwd ? fwd[0] : 0, fwd ? fwd[1] : 0, fwd ? fwd[2] : 0};
@@ -4961,6 +5342,17 @@ void __fastcall gmp_hook(void* w, void*, float* pos, float* fwd, float* right, f
                 TraceT t{};
                 float s0[3] = {a.x, a.y, a.z}, e0[3] = {e.x, e.y, e.z};
                 g_gtrace(&t, s0, g_vec_zero, g_vec_zero, e0, (void*)owner, 0x46001b9b, 0, "pcvr colpo dalla mano", 0);
+                if (getenv("PCVR_SHOT_LOG")) {   // prova: cosa tocca il colpo
+                    HMODULE gm = GetModuleHandleA("gamex86.dll");
+                    uintptr_t vt = 0; const char* mdl = "";
+                    __try {
+                        const BYTE* ge = (const BYTE*)t.gent;
+                        const BYTE* en = ge ? *(const BYTE* const*)(ge + 0x308) : nullptr;
+                        if (en) { vt = *(const uintptr_t*)en - (uintptr_t)gm; const char* m0 = *(const char* const*)(en + 0x58); if (m0 && !IsBadStringPtrA(m0, 128)) mdl = m0; }
+                    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+                    logf("mohaa: (prova) colpo: tocca entita' %d (tabella RVA 0x%X, modello '%s'), contenuto 0x%X, superficie 0x%X, punto %.0f %.0f %.0f, %s",
+                         t.ent, (unsigned)vt, mdl, t.contents, t.sflags, t.endpos[0], t.endpos[1], t.endpos[2], t.startsolid ? "partito nel solido" : "");
+                }
                 return t.fraction * 8192 / upm;
             };
             vm::Vec3 gb = world_to_body(game_pos), mb = world_to_body(m);
@@ -4973,10 +5365,33 @@ void __fastcall gmp_hook(void* w, void*, float* pos, float* fwd, float* right, f
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 
+const float g_zero3[3] = {0, 0, 0};
+int shot_hook_sh(HMODULE g) {
+    static int bad_logged = 0;
+    BYTE* a = (BYTE*)g + 0x192DC6;
+    __try {
+        if (a[0] == 0xE8 && a + 5 + *(int32_t*)(a + 1) == (BYTE*)&gmp_hook_sh) {   // gia' fatto
+            g_gtrace = (GTraceFn)((BYTE*)g + 0x11FB50); g_vec_zero = g_zero3; return 0;
+        }
+        if (!eng::bytes_at((uintptr_t)a, "FF928C010000") || !eng::bytes_at((uintptr_t)g + 0x11FB50, "8B44241883EC44"))
+            return bad_logged++ ? 0 : -1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return bad_logged++ ? 0 : -1; }
+    g_gtrace = (GTraceFn)((BYTE*)g + 0x11FB50);
+    g_vec_zero = g_zero3;
+    BYTE b[6] = {0xE8, 0, 0, 0, 0, 0x90};
+    *(int32_t*)(b + 1) = (int32_t)((BYTE*)&gmp_hook_sh - (a + 5));
+    DWORD old;
+    if (!VirtualProtect(a, 6, PAGE_EXECUTE_READWRITE, &old)) return -1;
+    memcpy(a, b, 6);
+    VirtualProtect(a, 6, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), a, 6);
+    return 1;
+}
 int shot_hook() {
     static int bad_logged = 0;
     HMODULE g = GetModuleHandleA("gamex86.dll");
     if (!g) return 0;
+    if (eng::is_spearhead()) return shot_hook_sh(g);
     BYTE* a = (BYTE*)g + 0x169734;
     BYTE* target = (BYTE*)g + 0x168920;
     bool done = false;
@@ -5013,6 +5428,12 @@ void hooks_unhook() {
     HMODULE g = GetModuleHandleA("gamex86.dll");
     if (!g) return;
     __try {
+        if (eng::is_spearhead()) {
+            BYTE* a = (BYTE*)g + 0x192DC6;
+            static const BYTE orig[6] = {0xFF, 0x92, 0x8C, 0x01, 0x00, 0x00};
+            if (a[0] == 0xE8 && a + 5 + *(int32_t*)(a + 1) == (BYTE*)&gmp_hook_sh) write_code(a, orig, 6);
+            return;
+        }
         BYTE* a = (BYTE*)g + 0x169734;
         if (a[0] == 0xE8 && a + 5 + *(int32_t*)(a + 1) == (BYTE*)&gmp_hook) {
             BYTE b[4];
@@ -5064,7 +5485,7 @@ void two_hands_apply() {
     TW.last = now;
     float len = g_cur_auto ? g_cur_auto->len : (g_geo.ok ? g_geo.xmax - g_geo.xmin : 0);
     TW.long_wpn = len >= 30 && A.active && g_have_wpn_W && g_frame_no - g_wpn_W_frame <= 2 && !mg_mounted() &&
-                  !tank_on();   // nel carro il modello "arma" e' il portello: niente canna che cade (tests\tank5: mira 46 gradi in giu')
+                  !tank_on() && !g_sh_turret;   // nel carro il modello "arma" e' il portello: niente canna che cade (tests\tank5: mira 46 gradi in giu')
     if (!g_hand_ok[1] || !TW.long_wpn || !C.aim_hand) {
         if (TW.held) logf("mohaa: due mani: lasciata (nessuna arma lunga)");
         TW.held = false; TW.drop = 0; TW.sup = 0;
@@ -5551,17 +5972,28 @@ void init_process() {
 // del gioco, e in alto sul carro, su una mappa quasi tutta terreno, i triangoli finiscono. Si conta la riserva
 // (triangoli liberi a 0x12F76B8) e, se scende sotto un quarto del massimo visto, il piano del dettaglio va indietro
 // (shift unita': tutto il terreno conta piu' lontano, si divide meno); risale piano quando la riserva torna sopra meta'.
+// Indirizzi per versione. Spearhead (18/12/2026): stessa coda della funzione (0x4E8150, fine a 0x4E84D6 / 0x4E84F8),
+// variabili spostate (fsub 256/255 e far 768 uguali); triangoli liberi 0x15F0698 da tools\port_sig.py (0x4D4E32 ->
+// 0x4E9CA2). Il terreno di Spearhead (t1l1, vicino al suolo) perdeva strisce ai bordi girando la testa: il cono era
+// quello della vista del gioco (tests\sh_para10: 190 vertici diversi su 2349 con 30 gradi di imbardata).
+struct TerAddrs { uintptr_t fw, ap, org, far_, k, lp, freet, s1, s2; BYTE o2[7]; };
+const TerAddrs TER_AA = {0xBF3148, 0xBF3154, 0xBF3168, 0xBF3178, 0xBF317C, 0xBF3460, 0x12F76B8, 0x4D37B2, 0x4D37C9,
+                         {0xC7, 0x05, 0x78, 0x31, 0xBF, 0x00, 0xF0}};
+const TerAddrs TER_SH = {0xD98638, 0xD98644, 0xD98658, 0xD98668, 0xD9866C, 0xD98950, 0x15F0698, 0x4E84D1, 0x4E84E8,
+                         {0xC7, 0x05, 0x68, 0x86, 0xD9, 0x00, 0xF0}};
+const TerAddrs* g_ter = nullptr;
+extern "C" uintptr_t g_ter_far_addr = 0;
 struct TerHead { bool ok = false; float f[3]{}; int n = 0; float r = 0, k0 = 0, gf[3]{}, far_ = 0; int free_max = 0, free_min = 1 << 30; float shift = 0; } TERH;
 extern "C" void __cdecl ter_head_apply() {
-    float* fw = (float*)0xBF3148; float* ap = (float*)0xBF3154; float* org = (float*)0xBF3168;
-    float* k = (float*)0xBF317C; float* lp = (float*)0xBF3460;
-    if (!TERH.ok) return;
+    if (!TERH.ok || !g_ter) return;
+    float* fw = (float*)g_ter->fw; float* ap = (float*)g_ter->ap; float* org = (float*)g_ter->org;
+    float* k = (float*)g_ter->k; float* lp = (float*)g_ter->lp;
     // r dal gioco: vertice = origine - f * r - 256 (componente con |f| piu' grande)
     int i = 0;
     for (int j = 1; j < 3; j++) if (fabsf(fw[j]) > fabsf(fw[i])) i = j;
     if (fabsf(fw[i]) < 0.3f) return;
     float r = (org[i] - (i == 2 ? 255.f : 256.f) - ap[i]) / fw[i];
-    TERH.r = r; TERH.k0 = *k; TERH.far_ = *(float*)0xBF3178;
+    TERH.r = r; TERH.k0 = *k; TERH.far_ = *(float*)g_ter->far_;
     for (int j = 0; j < 3; j++) TERH.gf[j] = fw[j];
     if (!std::isfinite(r) || r < 0 || r > 100000) return;
     for (int j = 0; j < 3; j++) fw[j] = TERH.f[j];
@@ -5572,7 +6004,7 @@ extern "C" void __cdecl ter_head_apply() {
     if (*k > kmax) *k = kmax;
     lp[0] = TERH.f[0]; lp[1] = TERH.f[1];
     static const int fake = (getenv)("PCVR_TER_RESERVE") ? atoi((getenv)("PCVR_TER_RESERVE")) : 0;   // prova: riserva finta piu' piccola
-    int fr = *(const int*)0x12F76B8 - fake;
+    int fr = *(const int*)g_ter->freet - fake;
     if (fr > TERH.free_max) TERH.free_max = fr;
     if (fr < TERH.free_min) TERH.free_min = fr;
     if (TERH.free_max > 1000) {
@@ -5596,7 +6028,10 @@ extern "C" __declspec(naked) void ter_head_stub1() {   // al posto di 0x4D37B2: 
 }
 extern "C" __declspec(naked) void ter_head_stub2() {   // al posto di 0x4D37C9: mov [0xBF3178],0x497423F0 e il resto
     __asm {                                             // (0x4D37D3..: fstp st(0); pop esi; add esp,0x10; ret)
-        mov dword ptr ds:[0xBF3178], 0x497423F0
+        push eax
+        mov eax, dword ptr [g_ter_far_addr]
+        mov dword ptr [eax], 0x497423F0
+        pop eax
         fstp st(0)
         pop esi
         add esp, 0x10
@@ -5607,10 +6042,14 @@ extern "C" __declspec(naked) void ter_head_stub2() {   // al posto di 0x4D37C9: 
     }
 }
 int ter_head_patch() {   // 1 = agganciato ora, 0 = gia' fatto, -1 = codice diverso
+    if (!eng::X) return -1;
+    g_ter = eng::is_spearhead() ? &TER_SH : &TER_AA;
+    g_ter_far_addr = g_ter->far_;
     struct Site { uintptr_t a; BYTE orig[7]; int n; void* to; } sites[2] = {
-        {0x4D37B2, {0xDD, 0xD8, 0x83, 0xC4, 0x10, 0xC3}, 6, (void*)&ter_head_stub1},
+        {g_ter->s1, {0xDD, 0xD8, 0x83, 0xC4, 0x10, 0xC3}, 6, (void*)&ter_head_stub1},
         // 0x4D37C9 (10 byte, raggiunto da jle a 0x4D379B); non 0x4D37D3: a 0x4D37D5 saltano 0x4D3470 e 0x4D3695
-        {0x4D37C9, {0xC7, 0x05, 0x78, 0x31, 0xBF, 0x00, 0xF0}, 7, (void*)&ter_head_stub2}};
+        {g_ter->s2, {}, 7, (void*)&ter_head_stub2}};
+    memcpy(sites[1].orig, g_ter->o2, 7);
     int done = 0;
     for (auto& t : sites) {
         BYTE* a = (BYTE*)t.a;
@@ -5638,16 +6077,25 @@ int ter_head_patch() {   // 1 = agganciato ora, 0 = gia' fatto, -1 = codice dive
 void ter_count_log() {
     static const bool tl = (getenv)("PCVR_TER_LOG") != nullptr;   // (getenv): senza la cache (C2712 con __try)
     static int tc = 0;
-    if (!tl || tc++ % 60) return;
+    if (!tl || tc++ % 60 || !eng::X || !g_ter) return;
     __try {
-        const BYTE* w = *(const BYTE* const*)0x1313D80;
-        if (!w) return;
-        int tot = *(const int*)(w + 0x3F0), vis = 0;
-        const BYTE* q = *(const BYTE* const*)(w + 0x3F8);
-        while (q && vis < 100000) { vis++; q = *(const BYTE* const*)(q + 0x90); }
+        int tot = -1, vis = -1;   // zone: solo Allied Assault (campi di tr.world in Spearhead non verificati)
+        if (!eng::is_spearhead()) {
+            const BYTE* w = *(const BYTE* const*)0x1313D80;
+            if (!w) return;
+            tot = *(const int*)(w + 0x3F0); vis = 0;
+            const BYTE* q = *(const BYTE* const*)(w + 0x3F8);
+            while (q && vis < 100000) { vis++; q = *(const BYTE* const*)(q + 0x90); }
+        }
+        if (eng::is_spearhead()) {
+            const BYTE* lk = *(const BYTE* const*)0x15F06D0;
+            logf("mohaa: (prova) terreno di Spearhead: [0x160D4B0] = %d, ter_lock %d, conta %d, lontano %.0f, k %.3f, dir %.2f %.2f %.2f",
+                 *(const int*)0x160D4B0, lk ? *(const int*)(lk + 0x20) : -1, *(const int*)0xD98664, *(const float*)0xD98668,
+                 *(const float*)0xD9866C, ((const float*)0xD98638)[0], ((const float*)0xD98638)[1], ((const float*)0xD98638)[2]);
+        }
         logf("mohaa: (prova) terreno: %d zone su %d passano lo scarto; r %.0f, k del gioco %.3f, lontano %.0f, vista del gioco %.2f %.2f %.2f, testa %.2f %.2f %.2f (%s); triangoli liberi %d (minimo %d, massimo %d), piano del dettaglio indietro di %.0f",
              vis, tot, TERH.r, TERH.k0, TERH.far_, TERH.gf[0], TERH.gf[1], TERH.gf[2], TERH.f[0], TERH.f[1], TERH.f[2], TERH.ok ? "si'" : "no",
-             *(const int*)0x12F76B8, TERH.free_min, TERH.free_max, TERH.shift);
+             *(const int*)g_ter->freet, TERH.free_min, TERH.free_max, TERH.shift);
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 // prova (PCVR_INV_LOG): entita' del giocatore (proprietario +0x3F0 = giocatore) con tabella virtuale e campi del
@@ -5741,8 +6189,8 @@ void fr_head_update() {
     FRH.ok = true;
 }
 extern "C" void __cdecl fr_head_apply() {
-    BYTE* pl = (BYTE*)0x1314544;
-    const float* org = (const float*)0x13143C4;
+    BYTE* pl = (BYTE*)eng::X->frustum;
+    const float* org = (const float*)eng::X->vp_origin;
     if (!FRH.ok) {   // tutto dentro
         for (int i = 0; i < 4; i++) {
             float* n = (float*)(pl + i * 0x14);
@@ -5777,15 +6225,17 @@ extern "C" __declspec(naked) void fr_head_stub() {   // al posto di 0x49BC47: mo
         call fr_head_apply
         popfd
         popad
-        mov eax, dword ptr ds:[0x1314680]
-        push 0x49BC4C
+        mov eax, dword ptr [eng::g_fr_var]
+        mov eax, dword ptr [eax]
+        push dword ptr [eng::g_fr_ret]
         ret
     }
 }
 int fr_head_patch() {   // 1 = agganciato ora, 0 = gia' fatto, -1 = codice diverso
-    BYTE* a = (BYTE*)0x49BC47;
-    static const BYTE orig[5] = {0xA1, 0x80, 0x46, 0x31, 0x01};
-    int32_t rel = (int32_t)((uintptr_t)&fr_head_stub - (0x49BC47 + 5));
+    if (!eng::X) return -1;
+    BYTE* a = (BYTE*)eng::X->fr_site;
+    const BYTE* orig = eng::X->fr_orig;
+    int32_t rel = (int32_t)((uintptr_t)&fr_head_stub - (eng::X->fr_site + 5));
     __try {
         if (a[0] == 0xE9 && *(int32_t*)(a + 1) == rel) return 0;
         if (memcmp(a, orig, 5) != 0) return -1;
@@ -5802,15 +6252,15 @@ int fr_head_patch() {   // 1 = agganciato ora, 0 = gia' fatto, -1 = codice diver
 void unhook() {
     hooks_unhook();
     __try {
-        BYTE* a = (BYTE*)0x49BC47;
-        static const BYTE fr_orig[5] = {0xA1, 0x80, 0x46, 0x31, 0x01};
-        if (a[0] == 0xE9 && *(int32_t*)(a + 1) == (int32_t)((uintptr_t)&fr_head_stub - (0x49BC47 + 5))) write_code(a, fr_orig, 5);
+        if (!eng::X) return;
+        BYTE* a = (BYTE*)eng::X->fr_site;
+        if (a[0] == 0xE9 && *(int32_t*)(a + 1) == (int32_t)((uintptr_t)&fr_head_stub - (eng::X->fr_site + 5))) write_code(a, eng::X->fr_orig, 5);
+        if (!g_ter) return;
         static const BYTE t1[6] = {0xDD, 0xD8, 0x83, 0xC4, 0x10, 0xC3};
-        static const BYTE t2[7] = {0xC7, 0x05, 0x78, 0x31, 0xBF, 0x00, 0xF0};
-        a = (BYTE*)0x4D37B2;
-        if (a[0] == 0xE9 && *(int32_t*)(a + 1) == (int32_t)((uintptr_t)&ter_head_stub1 - (0x4D37B2 + 5))) write_code(a, t1, 6);
-        a = (BYTE*)0x4D37C9;
-        if (a[0] == 0xE9 && *(int32_t*)(a + 1) == (int32_t)((uintptr_t)&ter_head_stub2 - (0x4D37C9 + 5))) write_code(a, t2, 7);
+        a = (BYTE*)g_ter->s1;
+        if (a[0] == 0xE9 && *(int32_t*)(a + 1) == (int32_t)((uintptr_t)&ter_head_stub1 - (g_ter->s1 + 5))) write_code(a, t1, 6);
+        a = (BYTE*)g_ter->s2;
+        if (a[0] == 0xE9 && *(int32_t*)(a + 1) == (int32_t)((uintptr_t)&ter_head_stub2 - (g_ter->s2 + 5))) write_code(a, g_ter->o2, 7);
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 
@@ -5832,11 +6282,16 @@ void init() {
          C.sky_infinite, C.crosshair.c_str(), C.crosshair_distance, C.grip[0], C.grip[1], C.grip[2], C.nocull && !g_fr_head);
 }
 
+int sig_from_active_model();
 void on_frame_begin(IDirect3DDevice9*) {
     g_frame_no++;
     g_cam_ents.clear();
     F_last = F;
     F = Frame{};
+    if (getenv("PCVR_PORTAL_LOG") && g_frame_no % 5 == 0)
+        logf("mohaa: (prova) portale: fotogramma prima %d draw del portale, %d mondo, %d cielo; pulizia %d", F_last.portal, F_last.world, F_last.sky, g_portal_prev);
+    g_portal_now = g_portal_prev;
+    g_portal_prev = false;
     if (g_weapon_sig_frame != g_weapon_sig && g_weapon_sig_frame) {
         const Grip* gr = grip_for(g_weapon_sig_frame);
         static std::vector<int> logged;
@@ -5845,17 +6300,32 @@ void on_frame_begin(IDirect3DDevice9*) {
             int learned = 0;
             for (auto& ts : g_tex_sig) if (ts.first == g_weapon_tex_frame) learned = ts.second;
             const Grip* gl = learned ? grip_for(learned) : nullptr;
-            logf("mohaa: arma in mano: firma %d (%s%s)", g_weapon_sig_frame,
-                 gr ? gr->name : gl ? gl->name : "sconosciuta: impugnatura weapon_grip", !gr && gl ? ", riconosciuta dalla texture" : "");
+            char parts[96] = ""; size_t pl = 0;   // pezzi (vertici dei draw, in ordine): varianti del modello nei log degli utenti
+            for (int i = 0; i < g_sig_nparts && pl + 8 < sizeof parts; i++)
+                pl += (size_t)snprintf(parts + pl, sizeof parts - pl, i ? " + %d" : "%d", g_sig_parts[i]);
+            logf("mohaa: arma in mano: firma %d (%s%s; draw %s)", g_weapon_sig_frame,
+                 gr ? gr->name : gl ? gl->name : "sconosciuta: impugnatura weapon_grip", !gr && gl ? ", riconosciuta dalla texture" : "", parts);
         }
     }
     if (g_weapon_sig_frame) {
         g_weapon_sig = g_weapon_sig_frame;
         const Grip* gr = grip_for(g_weapon_sig);
+        // prova (PCVR_SIG_UNKNOWN=<firma>): quella firma come se non fosse in tabella (varianti del modello di altri
+        // giocatori, che qui non si riproducono: issue 3, Springfield 1147)
+        if (const char* su = getenv("PCVR_SIG_UNKNOWN")) if (atoi(su) == g_weapon_sig) gr = nullptr;
         int learned = 0;
         for (auto& ts : g_tex_sig) if (ts.first == g_weapon_tex_frame) learned = ts.second;
         if (gr && g_weapon_tex_frame && !learned) g_tex_sig.push_back({g_weapon_tex_frame, gr->sig});
         if (!gr && learned) gr = grip_for(learned);
+        if (!gr && g_weapon_tex_frame) {
+            // variante del modello mai vista (MP40 di Spearhead appena preso: 987 per tutta la prova, tests\sh_laser5):
+            // l'arma in mano del gioco dice qual e'; la texture si impara come con le firme della tabella
+            int ms = sig_from_active_model();
+            if (ms && (gr = grip_for(ms)) != nullptr) {
+                g_tex_sig.push_back({g_weapon_tex_frame, ms});
+                logf("mohaa: arma in mano: firma %d riconosciuta dal modello del gioco (%s)", g_weapon_sig, gr->name);
+            }
+        }
         g_cur_grip = gr;
     }
     // geometria dell'arma del fotogramma finito -> bocca imparata (solo armi non in tabella: le altre sono misurate)
@@ -5882,6 +6352,7 @@ void on_frame_begin(IDirect3DDevice9*) {
     }
     if (g_weapon_tex_frame) g_weapon_tex_last = g_weapon_tex_frame;
     g_weapon_sig_frame = 0;
+    g_sig_nparts = 0;
     g_weapon_tex_frame = nullptr;
     VF.frame_worlds.clear();
     g_have_view = false;
@@ -5904,6 +6375,7 @@ void on_frame_begin(IDirect3DDevice9*) {
 int g_gasmask_frame = -100;   // ultimo fotogramma in cui il gioco ha disegnato la maschera antigas
 Target classify(const DrawInfo& d) {
     g_kind = Kind::Other;
+    g_draw_portal = false;
     g_part.on = false;   // (prima solo piu' avanti: restava acceso dal draw prima nei draw usciti presto, tests\omaha_bianco1)
     D3DVIEWPORT9 vp;
     d.dev->GetViewport(&vp);
@@ -5917,7 +6389,24 @@ Target classify(const DrawInfo& d) {
             bw = (int)sd.Width; bh = (int)sd.Height;
             rt->Release();
         }
-        if (is_crosshair_vp(vp, bw, bh)) {
+        // Spearhead: il mirino e' un quadrato 16x16 al centro col riquadro a tutto schermo (tests\sh_gar6, draw 491:
+        // 392..408 x 292..308 su 800x600), non un riquadro piccolo come in AA
+        bool sh_cross = false;
+        if (d.verts == 4 && vp.Width >= (DWORD)bw * 3 / 4 && vp.Height >= (DWORD)bh * 3 / 4) {
+            const float (*xyz)[3] = nullptr;
+            int n = pcvr::gl_last_positions(&xyz);
+            if (n == 4 && xyz) {
+                float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
+                for (int k = 0; k < 4; k++) {
+                    x0 = (std::min)(x0, xyz[k][0]); x1 = (std::max)(x1, xyz[k][0]);
+                    y0 = (std::min)(y0, xyz[k][1]); y1 = (std::max)(y1, xyz[k][1]);
+                }
+                float w = x1 - x0, h = y1 - y0;
+                sh_cross = w >= 4 && w <= 64 && h >= 4 && h <= 64 && fabsf(w - h) < 1 &&
+                           fabsf((x0 + x1) * 0.5f - vp.Width * 0.5f) < 3 && fabsf((y0 + y1) * 0.5f - vp.Height * 0.5f) < 3;
+            }
+        }
+        if (sh_cross || is_crosshair_vp(vp, bw, bh)) {
             F.cross++;
             if (C.crosshair == "no" || ((C.crosshair == "punto" || C.crosshair == "laser") && A.active)) return Target::Skip;
             return Target::Hud;
@@ -5969,6 +6458,35 @@ Target classify(const DrawInfo& d) {
         if (C.sky_infinite) g_kind = Kind::Sky;
         return Target::Eyes;
     }
+    if (g_portal_now && vp.MaxZ > 0.31f) {
+        if (g_portal_scale_frame != g_frame_no) {   // una volta per fotogramma: scala della miniatura
+            g_portal_scale_frame = g_frame_no;
+            vm::Mat4 b;
+            vm::Vec3 mc;
+            if (bev_read(b) && view_origin(mc)) {
+                vm::Vec3 pc = cam_pos(b);
+                if (!g_portal_have_ref) { g_portal_ref_p = pc; g_portal_ref_m = mc; g_portal_have_ref = true; }
+                float dm = v3len(v3sub(mc, g_portal_ref_m)), dp = v3len(v3sub(pc, g_portal_ref_p));
+                if (dm > 2000 || dp > 2000) { g_portal_ref_p = pc; g_portal_ref_m = mc; }   // salto: si ricomincia
+                else if (dm > 64) {
+                    float sc = dp / dm;
+                    if (sc < 0.5f) {
+                        float old = g_portal_scale;
+                        g_portal_scale = old > 0 ? old * 0.7f + sc * 0.3f : sc;
+                        static int said = 0;
+                        if (said++ < 4 || getenv("PCVR_PORTAL_LOG"))
+                            logf("mohaa: cielo a portale: scala della miniatura %.4f (1/%.0f; misura %.4f)", g_portal_scale,
+                                 g_portal_scale > 0 ? 1 / g_portal_scale : 0.0f, sc);
+                    }
+                    g_portal_ref_p = pc; g_portal_ref_m = mc;
+                }
+            }
+        }
+        F.portal++;
+        g_kind = Kind::Sky;
+        g_draw_portal = true;
+        return Target::Eyes;
+    }
     if (vp.MaxZ <= 0.31f) {
         F.weapon++;
         g_kind = Kind::Weapon;
@@ -5987,7 +6505,10 @@ Target classify(const DrawInfo& d) {
             if (f.y < -sinf(C.sleeve_hide * RAD)) return Target::Skip;
         }
         // firma dell'arma: draw grandi (le fiammate dello sparo, 4-24 vertici, non contano), mani e maniche escluse
-        if (d.verts >= 100 && d.verts != 720 && d.verts != 722 && d.verts != 216) {
+        // braccia a ogni dettaglio: 720/722, 644 col preset basso, 748 con r_lodscale 1.1 e r_lodviewmodelcap 1 (issue 3:
+        // contate come arma e disegnate per prime, la loro posizione diventava quella dell'arma: bocca 38 -10 25 e niente
+        // mirino; tests\aa_snip_lod4/6)
+        if (d.verts >= 100 && d.verts != 720 && d.verts != 722 && d.verts != 216 && d.verts != 644 && d.verts != 748) {
             // ricarica del Garand: il caricatore (295/263 vertici, altra texture) si disegna PRIMA del fucile; con la sua
             // trasformazione e la sua texture il fucile finiva fuori posto e l'arma non era riconosciuta (firma 1129/1097:
             // due mani lasciate e riprese storte, prova dell'utente; tests\rcg2). Se arriva un draw con una texture gia'
@@ -6016,6 +6537,7 @@ Target classify(const DrawInfo& d) {
                     logf("mohaa: (prova) arma: posizione %.2f %.2f %.2f", g_wpn_W.m[3][0], g_wpn_W.m[3][1], g_wpn_W.m[3][2]);
             }
             g_weapon_sig_frame += (int)d.verts;
+            if (g_sig_nparts < 8) g_sig_parts[g_sig_nparts++] = (int)d.verts;
             if (getenv("PCVR_WPN_LOG") && g_frame_no % 30 == 0 && d.dev) {
                 IDirect3DBaseTexture9* t = nullptr;
                 d.dev->GetTexture(0, &t);
@@ -6048,6 +6570,17 @@ Target classify(const DrawInfo& d) {
         }
     }
     mg_fix_tracer(d);
+    if (g_portal_view && g_portal_view_chk < 1) {   // vista ricostruita dal portale = vista vera del BSP?
+        vm::Mat4 m;
+        if (vf_read_view(m) && same12(&m.m[0][0], &W.m[0][0])) {
+            g_portal_view_chk = 1;
+            float dmax = 0;
+            for (int i = 0; i < 4; i++) for (int j = 0; j < 3; j++) dmax = (std::max)(dmax, fabsf(m.m[i][j] - g_view.m[i][j]));
+            static int said = 0;
+            if (said++ < 5 || (dmax > 0.5f && said < 40))
+                logf("mohaa: cielo a portale: vista ricostruita all'inizio del fotogramma, differenza dalla vista del BSP %.4f", dmax);
+        }
+    }
     bev_check(W);
     // vista del fotogramma: dalla memoria del renderer (se trovata), altrimenti quella dell'ultimo fotogramma
     if (!g_have_view) {
@@ -6074,13 +6607,21 @@ Target classify(const DrawInfo& d) {
     // suo rollio: col girare attorno a un lato dei billboard veniva storta)
     DWORD p_blend = 0, p_zw = 1;
     if (d.dev) { d.dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &p_blend); d.dev->GetRenderState(D3DRS_ZWRITEENABLE, &p_zw); }
-    if (C.sprites && pcvr::gl_last_positions && p_blend && !p_zw && d.verts >= 4 && d.verts <= 4096 && g_have_view &&
-        !same12(&g_view.m[0][0], &W.m[0][0])) {
+    if (C.sprites && pcvr::gl_last_positions && p_blend && !p_zw && d.verts >= 4 && d.verts <= 4096 && g_have_view) {
+        bool in_world = same12(&g_view.m[0][0], &W.m[0][0]);
         const float (*xyz)[3] = nullptr;
         int n = pcvr::gl_last_positions(&xyz);
         uint64_t k = n >= 4 ? quad_key(xyz) ^ (uint64_t)n : 0;
+        if (in_world) {
+            if (g_wpart_frame != g_frame_no) { g_wpart_prev.swap(g_wpart_cur); g_wpart_cur.clear(); g_wpart_frame = g_frame_no; }
+            if (g_wpart_cur.size() < 8192) g_wpart_cur.insert(k);
+            if (g_wpart_prev.count(k)) {   // vertici uguali al fotogramma prima: geometria ferma
+                if (g_not_part.size() > 8192) g_not_part.clear();
+                g_not_part.insert(k);
+            }
+        }
         bool known_no = !getenv("PCVR_PART_NOCACHE") && g_not_part.count(k) != 0;
-        bool ok = !known_no && n == (int)d.verts && particle_check(W, xyz, n);
+        bool ok = !known_no && n == (int)d.verts && particle_check(W, xyz, n, in_world ? 0.999999f : 0.999f);
         if (getenv("PCVR_PART_LOG") && g_frame_no % 200 == 0 && d.verts <= 64 && n >= 4) {
             vm::Vec3 c[4];
             for (int i = 0; i < 4; i++) {
@@ -6112,7 +6653,8 @@ Target classify(const DrawInfo& d) {
             g_part.on = true; g_part.n = n; g_part.W = W;
             F.sprites++;
             static int said = 0;
-            if (said++ < 5) logf("mohaa: particelle rivolte alla telecamera del gioco (%d quadrati): girate verso gli occhi", n / 4);
+            if (said++ < 5) logf("mohaa: particelle rivolte alla telecamera del gioco (%d quadrati%s): girate verso gli occhi", n / 4,
+                                 in_world ? ", nelle coordinate del mondo" : "");
             static int tot = 0;
             if (++tot % 5000 == 0) logf("mohaa: particelle girate verso gli occhi: %d draw finora", tot);
         }
@@ -6145,6 +6687,8 @@ Target classify(const DrawInfo& d) {
 // - Maniche dietro il taglio: lungo l = destra della telecamera c'e' un vuoto di 6-9 unita' fra il braccio sinistro e
 //   il destro: ct a meta' fra il suo inizio e il bordo sinistro della mano destra.
 // Passata 0 (mano vera): w.p <= cs e l.p >= ct; 1 (fucile): w.p >= cs; 2 (fucile, braccio sinistro): w.p <= cs, l.p <= ct.
+bool g_lh_cull_set = false;   // mancini: verso dei triangoli dell'arma cambiato (da rimettere in after_eyes)
+DWORD g_lh_cull_save = 0;
 struct ArmSplit {
     bool on = false;          // draw corrente diviso (deciso in eye_passes)
     bool set = false;         // piani cambiati: da rimettere in after_eyes
@@ -6383,7 +6927,9 @@ void on_eye(const DrawInfo& d, const EyeInfo& e) {
     vm::Mat4 gv = vm::Mat4::from(&g_draw_view._11);
     if (g_kind == Kind::Sky) {
         vm::Mat4 E = vm::Mat4::from(e.eye_view);
-        E.m[3][0] = E.m[3][1] = E.m[3][2] = 0;   // solo la rotazione della testa
+        // solo la rotazione della testa (cielo a portale: la testa nella scala della miniatura)
+        float ts = g_draw_portal ? g_portal_scale : 0.0f;
+        E.m[3][0] *= ts; E.m[3][1] *= ts; E.m[3][2] *= ts;
         vm::Mat4 v = gv * flip * E;
         d.dev->SetTransform(D3DTS_VIEW, (const D3DMATRIX*)v.m);
     }
@@ -6417,15 +6963,16 @@ void on_eye(const DrawInfo& d, const EyeInfo& e) {
         b0.m[3][0] = b0.m[3][1] = b0.m[3][2] = 0;
         vm::Mat4 v = gv * flip * b0 * rigid_inverse(bf) * vm::Mat4::from(e.eye_view);
         d.dev->SetTransform(D3DTS_VIEW, (const D3DMATRIX*)v.m);
-    } else if (g_kind == Kind::Weapon && A.active && g_hand_ok[1] && g_have_view && !mg_mounted() && !tank_on()) {
-        // (sulla mitragliatrice fissa il modello resta dove lo mette il gioco: sull'arma, non nella mano)
+    } else if (g_kind == Kind::Weapon && A.active && g_hand_ok[1] && g_have_view && !mg_mounted() && !tank_on() && !g_sh_turret) {
+        // (sulla mitragliatrice fissa il modello resta dove lo mette il gioco: sull'arma, non nella mano; anche sul cannone
+        // antiaereo di Spearhead: nella mano girava attorno all'impugnatura, "il cannone ruota attorno all'asse sbagliato")
         // arma nella mano destra: telecamera del gioco -> impugnatura all'origine -> posa del controller (spazio del
         // corpo) -> occhio (eye_view comprende body_transform: la si toglie)
         float upm = cfg().vr_units_per_meter;
         const st::HandInfo& h = g_hand[1];
         const Grip* gr = g_cur_grip;
         float gx = gr ? gr->x : C.grip[0], gy = gr ? gr->y : C.grip[1], gz = gr ? gr->z : C.grip[2];
-        float gp = gr ? gr->pitch : C.grip_pitch;
+        float gp = grip_pitch_eff(gr);
         vm::Mat4 g = vm::Mat4::identity();
         float s = C.weapon_scale;
         g.m[0][0] = g.m[1][1] = g.m[2][2] = s;
@@ -6442,12 +6989,19 @@ void on_eye(const DrawInfo& d, const EyeInfo& e) {
         }
         vm::Mat4 hand = vm::pose_matrix(hq, vm::Vec3{h.p[0] * upm, h.p[1] * upm, h.p[2] * upm});
         vm::Mat4 bi = rigid_inverse(body_full(g_view));
-        vm::Mat4 v = gv * flip * g * tilt * hand * bi * vm::Mat4::from(e.eye_view);
+        vm::Mat4 v = gv * flip * g * tilt * lh_mirror() * hand * bi * vm::Mat4::from(e.eye_view);
         d.dev->SetTransform(D3DTS_VIEW, (const D3DMATRIX*)v.m);
+        if (cfg().vr_left_handed && !g_lh_cull_set) {   // a specchio i triangoli girano al contrario
+            d.dev->GetRenderState(D3DRS_CULLMODE, &g_lh_cull_save);
+            if (g_lh_cull_save != D3DCULL_NONE)
+                d.dev->SetRenderState(D3DRS_CULLMODE, g_lh_cull_save == D3DCULL_CW ? D3DCULL_CCW : D3DCULL_CW);
+            g_lh_cull_set = true;
+        }
     }
 }
 
 void after_eyes(const DrawInfo& d) {
+    if (g_lh_cull_set) { d.dev->SetRenderState(D3DRS_CULLMODE, g_lh_cull_save); g_lh_cull_set = false; }
     if (AS.set) {
         d.dev->SetRenderState(D3DRS_CLIPPLANEENABLE, AS.en_save);
         for (int i = 0; i < 2; i++) d.dev->SetClipPlane(i, AS.pl_save[i]);
@@ -6466,6 +7020,15 @@ bool body_transform(float m[16]) {
     // il gioco comanda la vista (scala presa dall'alto, telecamere): l'orizzonte resta dritto, si segue solo la sua
     // imbardata (prima la correzione si spegneva e il mondo restava inclinato come la vista del gioco)
     if (!A.active && A.init && (A.no_follow >= 45 || g_vehicle)) A.body_yaw = axes_of(g_view).yaw;
+    // dopo un caricamento il corpo aspetta ~20 fotogrammi la vista confermata, dopo un salto della telecamera che la
+    // vista si fermi: intanto l'orizzonte dritto con la sola imbardata del gioco. Prima si vedeva la telecamera del
+    // gioco com'era: all'inizio del lancio di t1l1 inclinata di 41 gradi in giu' (utente 18/12/2026: "paracadutisti
+    // ruotati nei primissimi istanti", tests\sh_lancioF). Non nell'attesa dopo la morte (telecamera della morte).
+    else if (!A.active && !A.init && g_respawn_wait == 0 && C.aim_hand && C.controllers) {
+        ViewAxes ax = axes_of(g_view);
+        if (fabsf(ax.pitch) > 85) return false;   // imbardata senza senso (telecamera dritta in giu')
+        A.body_yaw = ax.yaw;
+    }
     else if (!A.active) return false;
     vm::Mat4 b = body_full(g_view);
     memcpy(m, &b.m[0][0], sizeof(float) * 16);
@@ -6510,11 +7073,13 @@ void on_present(IDirect3DDevice9* dev) {
         ViewAxes a = axes_of(g_view);
         const CamEnt* best = nullptr;
         for (auto& e : g_cam_ents) if (!best || e.n > best->n) best = &e;
-        if (n++ < 3000)
+        static const int every = getenv("PCVR_CAM_LOG_EVERY") ? atoi(getenv("PCVR_CAM_LOG_EVERY")) : 1;   // prova: un fotogramma ogni N
+        if (every > 0 && g_frame_no % every == 0 && n++ < 3000)
             logf("mohaa: (cam) telecamera %.2f %.2f %.2f vista %.2f %.2f corpo %.2f %.2f %.2f piattaforma %d %.2f %.2f %.2f disegnata %d %.3f %.3f %.3f", c.x, c.y, c.z,
                  a.yaw, a.pitch, o.x, o.y, o.z, on ? gn : -1, gp.x, gp.y, gp.z, best ? best->n : 0, best ? best->p.x : 0, best ? best->p.y : 0, best ? best->p.z : 0);
     }
     if (getenv("PCVR_TANK_LOG")) tank_probe();
+    if (getenv("PCVR_SHINV_LOG")) sh_inv_probe();
     tank_find();
     if (getenv("PCVR_SPAWN_LOG") && g_frame_no % 3 == 0) {
         float o[4];
@@ -6696,8 +7261,20 @@ void on_present(IDirect3DDevice9* dev) {
         bool jump = g_have_view && prev_frame == g_frame_no - 1 && v3len(v3sub(c, prev_cam)) > 64;
         prev_frame = g_have_view ? g_frame_no : -10;
         prev_cam = c;
-        if (jump) logf("mohaa: telecamera spostata di colpo (ripartenza dopo la morte?): mira di nuovo attiva subito");
+        if (jump) logf("mohaa: telecamera spostata di colpo (ripartenza dopo la morte?): mira di nuovo attiva quando la vista del gioco si ferma");
+        if (jump) { g_cam_settle = 90; g_cam_stable = 0; g_cam_settle_yaw = axes_of(g_view).yaw; g_respawn_recenter = true; }
         if (++retry > 180 || jump) { retry = 0; A.no_follow = 0; A.init = false; }
+    }
+    if (g_cam_settle > 0 && is3d && g_have_view) {
+        ViewAxes ax = axes_of(g_view);
+        if (fabsf(ax.pitch) < 75 && fabsf(wrap180(ax.yaw - g_cam_settle_yaw)) < 1.5f) g_cam_stable++;
+        else g_cam_stable = 0;
+        g_cam_settle_yaw = ax.yaw;
+        if (--g_cam_settle == 0 || g_cam_stable >= 10) {
+            logf("mohaa: vista del gioco %s dopo il salto della telecamera (imbardata %.1f, beccheggio %.1f)",
+                 g_cam_stable >= 10 ? "ferma" : "ancora in movimento dopo 90 fotogrammi", ax.yaw, ax.pitch);
+            g_cam_settle = 0;
+        }
     }
 
     if (g_fr_head) set_nocull(0);   // scarto dalla testa: r_nocull 0 (anche gli oggetti si scartano con i piani nuovi)
@@ -6741,7 +7318,8 @@ void on_present(IDirect3DDevice9* dev) {
     // essere un modello: salvataggio davanti alla scala del training, 105.6 gradi contro -29.4). Ripiego dopo 2 s.
     {
         static int wait = 0;
-        bool want = C.aim_hand && C.controllers && eng::ok && is3d && g_have_mode && !A.init && A.no_follow < 45 && g_respawn_wait == 0;
+        bool want = C.aim_hand && C.controllers && eng::ok && is3d && g_have_mode && !A.init && A.no_follow < 45 && g_respawn_wait == 0 &&
+                    g_cam_settle == 0;
         if (!want) wait = 0;
         else if ((VF.addr && g_have_mode) || ++wait > 180) {
             // vista in memoria se corrisponde ai draw del mondo, altrimenti la matrice piu' frequente; prima che la
@@ -6840,7 +7418,15 @@ void on_present(IDirect3DDevice9* dev) {
     }
 }
 
-void on_clear(DWORD) {}
+void on_clear(DWORD flags) {
+    if (!(flags & D3DCLEAR_ZBUFFER) || F.world + F.portal == 0) return;
+    static int said = 0;
+    if (!g_portal_prev && !F_last.portal && said++ < 6)
+        logf("mohaa: cielo a portale: profondita' pulita dopo %d draw 3D del fotogramma: quei draw come il cielo (solo rotazione della testa)",
+             F.world + F.portal);
+    g_portal_prev = true;
+    g_portal_now = false;
+}
 
 float vignette() { return (std::max)(C.vignette_move * K.moving, C.vignette_turn * K.turning); }
 
@@ -7011,29 +7597,32 @@ void script_command(const char* cmdline) {
         logf("mohaa: (prova) comando '%s'", rest.c_str());
     } else if (_stricmp(w, "turret") == 0) {   // GAME turret: oggetti TurretGun (tabella virtuale) e i loro campi
         HMODULE gm = GetModuleHandleA("gamex86.dll");
-        uintptr_t vt = gm ? (uintptr_t)gm + 0x1A93C8 : 0;
+        const bool shg = eng::is_spearhead();
+        const size_t TSZ = shg ? 0x85C : 0x71c;
+        uintptr_t vt = gm ? (uintptr_t)gm + (shg ? 0x1D8B48 : 0x1A93C8) : 0;
         MEMORY_BASIC_INFORMATION mbi;
         int n = 0;
         for (uintptr_t a = 0x10000; vt && a < 0x7FFF0000 && VirtualQuery((void*)a, &mbi, sizeof mbi); a = (uintptr_t)mbi.BaseAddress + mbi.RegionSize) {
             if (mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE || !(mbi.Protect & PAGE_READWRITE) || (mbi.Protect & PAGE_GUARD)) continue;
             const BYTE* b = (const BYTE*)mbi.BaseAddress;
-            for (size_t i = 0; i + 0x71c <= mbi.RegionSize; i += 4) {
+            for (size_t i = 0; i + TSZ <= mbi.RegionSize; i += 4) {
                 if (*(const uintptr_t*)(b + i) != vt) continue;
                 const BYTE* o = b + i;
                 if (*(const int*)(o + 0x44) <= 0 || *(const int*)(o + 0x44) > 1024) continue;
                 logf("mohaa: (prova) TurretGun %p a %.0f %.0f %.0f, usabile dal giocatore +671 %d +672 %d", o,
-                     *(const float*)(o + 0x14), *(const float*)(o + 0x18), *(const float*)(o + 0x1C), o[0x671], o[0x672]);
+                     *(const float*)(o + 0x14), *(const float*)(o + 0x18), *(const float*)(o + 0x1C), o[TG(0x671)], o[TG(0x672)]);
                 if (getenv("PCVR_TURRET_SHORT")) { n++; continue; }
                 {
-                    const BYTE* gl = (const BYTE*)gm + 0x215718;
+                    const BYTE* gl = (const BYTE*)gm + (shg ? 0x250370 : 0x215718);
                     logf("mohaa: (prova)   globals +8C..+A4: %X %X %X %X %X %X %X", *(const uint32_t*)(gl + 0x8c),
                          *(const uint32_t*)(gl + 0x90), *(const uint32_t*)(gl + 0x94), *(const uint32_t*)(gl + 0x98),
                          *(const uint32_t*)(gl + 0x9c), *(const uint32_t*)(gl + 0xa0), *(const uint32_t*)(gl + 0xa4));
-                    const BYTE* ed = *(const BYTE* const*)(o + 0x4c);
+                    // (in Spearhead +0x4C non e' l'edict: leggendolo il gioco si chiudeva, tests\sh_mg2)
+                    const BYTE* ed = shg ? nullptr : *(const BYTE* const*)(o + 0x4c);
                     for (int j = 0; ed && j < 0x364; j += 4)
                         if (*(const uintptr_t*)(ed + j) == (uintptr_t)o) logf("mohaa: (prova)   edict %p: entity a +%X", ed, j);
                 }
-                for (int r = 0; r < 0x71c; r += 32) {
+                for (int r = 0; r < (int)TSZ; r += 32) {
                     char l[400]; int k = 0;
                     for (int j = 0; j < 32; j += 4) {
                         uint32_t u = *(const uint32_t*)(o + r + j);
@@ -7540,15 +8129,17 @@ bool binoc_in_hand() {
     if (!C.binoculars || g_noweapon < 10) return false;
     HMODULE gm = GetModuleHandleA("gamex86.dll");
     if (!gm) return false;
-    const BYTE* gl = (const BYTE*)gm + 0x215718;
+    // Spearhead: globals 0x250370, arma in mano Player+0x40C, binocolo tabella RVA 0x1D6C20 (tests\sh_inv1)
+    const bool shg = eng::is_spearhead();
+    const BYTE* gl = (const BYTE*)gm + (shg ? 0x250370 : 0x215718);
     __try {
         const BYTE* ge = *(const BYTE* const*)(gl + 0x90);
         int sz = *(const int*)(gl + 0x94);
         if (!ge || sz != 0x364) return false;
         const BYTE* pl = *(const BYTE* const*)(ge + 0x308);
         if (!pl) return false;
-        const BYTE* w = *(const BYTE* const*)(pl + 0x3E8);
-        return w && *(const uintptr_t*)w == (uintptr_t)gm + 0x1A4958;
+        const BYTE* w = *(const BYTE* const*)(pl + (shg ? 0x40C : 0x3E8));
+        return w && *(const uintptr_t*)w == (uintptr_t)gm + (shg ? 0x1D6C20 : 0x1A4958);
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
@@ -7573,7 +8164,7 @@ struct Binoc {
 float binoc_scale_now() {
     if (C.binoc_scale > 0) return C.binoc_scale;
     float ipd = BN.ipd_u > 0 ? BN.ipd_u : 0.064f * cfg().vr_units_per_meter;
-    return ipd / (7.71f * 0.52f);
+    return ipd / (7.71f * 0.52f) * C.binoc_ipd_ratio;
 }
 // girato in giu' di binoc_pitch gradi attorno all'asse destra/sinistra della mano: con la mano quasi in verticale il
 // binocolo sta orizzontale
@@ -7586,7 +8177,11 @@ vm::Vec3 binoc_point(float x, float y, float z) {
     float upm = cfg().vr_units_per_meter;
     const st::HandInfo& h = g_hand[0];
     vm::Quat q{h.q[0], h.q[1], h.q[2], h.q[3]};
-    vm::Vec3 a = binoc_tilt({(x - C.binoc_hold[0]) * s / upm, (y - C.binoc_hold[1]) * s / upm, (z - C.binoc_hold[2]) * s / upm});
+    // mancini: binocolo nella mano destra, tenuto per il tubo destro (a sinistra della mano, palmo verso sinistra), come
+    // nella sinistra lo si tiene per il tubo sinistro (richiesta dell'utente 21/12/2026). Il modello e' quasi simmetrico
+    // attorno a x 0,15: basta prendere il punto della mano a specchio, senza specchiare il modello
+    float hx = cfg().vr_left_handed ? 0.3f - C.binoc_hold[0] : C.binoc_hold[0];
+    vm::Vec3 a = binoc_tilt({(x - hx) * s / upm, (y - C.binoc_hold[1]) * s / upm, (z - C.binoc_hold[2]) * s / upm});
     vm::Vec3 m = vm::qrot(q, a);
     return vm::Vec3{h.p[0] + m.x, h.p[1] + m.y, h.p[2] + m.z};
 }
@@ -7597,7 +8192,7 @@ void binoc_update() {
     bool on = A.active && g_hand_ok[0] && binoc_in_hand();
     if (on) binoc_load();
     on = on && BM.ok;
-    if (on != BN.on) logf("mohaa: binocolo %s", on ? "nella mano sinistra: modello e oculari" : "via");
+    if (on != BN.on) logf("mohaa: binocolo %s", on ? (cfg().vr_left_handed ? "nella mano destra (mancino): modello e oculari" : "nella mano sinistra: modello e oculari") : "via");
     BN.on = on;
     BN.tan_half = 0;
     if (!on) return;
@@ -7628,6 +8223,26 @@ void binoc_update() {
 }
 
 bool binoc_on() { binoc_update(); return BN.on; }
+
+// taratura (binoc_adjust = 1): levetta destra su/giu' = oculari piu' larghi/stretti rispetto all'IPD del visore, finche'
+// le due crocette si sovrappongono (richiesta dell'utente 21/12/2026: il binocolo non sta proprio sugli occhi). Lasciata
+// la levetta il rapporto va in pcvr.ini e nel log, con i mm.
+void binoc_adjust_update(float stick_y, float dt) {
+    static bool dirty = false;
+    if (fabsf(stick_y) > 0.2f) {
+        C.binoc_ipd_ratio += stick_y * fabsf(stick_y) * 0.10f * dt;   // al massimo 10% al secondo
+        C.binoc_ipd_ratio = (std::max)(0.5f, (std::min)(2.0f, C.binoc_ipd_ratio));
+        dirty = true;
+    } else if (dirty) {
+        dirty = false;
+        char v[32];
+        sprintf(v, "%.3f", C.binoc_ipd_ratio);
+        WritePrivateProfileStringA("mohaa", "binoc_ipd_ratio", v, cfg().ini_path.c_str());
+        float ipd_mm = BN.ipd_u / cfg().vr_units_per_meter * 1000;
+        logf("mohaa: taratura del binocolo: oculari a %.1f mm con IPD del visore %.1f mm (rapporto %s, scritto in pcvr.ini)",
+             ipd_mm * C.binoc_ipd_ratio, ipd_mm, v);
+    }
+}
 void binoc_aim(vm::Vec3& o, vm::Vec3& d) { o = BN.mid; d = BN.ax; }
 
 bool binoc_extra_view(ExtraView& v) {
@@ -7896,12 +8511,38 @@ void shader_map_load() {
     }
     logf("mohaa: selezione armi: %d shader in %d file", (int)g_shader_map.size(), (int)files.size());
 }
+// .jpg dai pak con il decoder di Windows (WIC), in A8R8G8B8 dall'alto come tga_decode. Le texture nuove di Spearhead
+// sono citate negli shader come .tga ma nei pak ci sono solo .jpg/.dds (il gioco ripiega da solo sul .jpg): Webley e
+// fumogeno M18 restavano senza texture nella selezione rapida (tests\sh_ruota_ta1)
+bool jpg_decode(const std::vector<uint8_t>& d, int& w, int& h, std::vector<uint32_t>& out) {
+    if (d.size() < 4 || d[0] != 0xFF || d[1] != 0xD8) return false;
+    HRESULT ci = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool ok = false;
+    IWICImagingFactory* f = nullptr; IWICStream* st = nullptr; IWICBitmapDecoder* dec = nullptr;
+    IWICBitmapFrameDecode* fr = nullptr; IWICFormatConverter* cv = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f))) &&
+        SUCCEEDED(f->CreateStream(&st)) && SUCCEEDED(st->InitializeFromMemory((BYTE*)d.data(), (DWORD)d.size())) &&
+        SUCCEEDED(f->CreateDecoderFromStream(st, nullptr, WICDecodeMetadataCacheOnDemand, &dec)) &&
+        SUCCEEDED(dec->GetFrame(0, &fr)) && SUCCEEDED(f->CreateFormatConverter(&cv)) &&
+        SUCCEEDED(cv->Initialize(fr, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom))) {
+        UINT uw = 0, uh = 0;
+        if (SUCCEEDED(cv->GetSize(&uw, &uh)) && uw > 0 && uh > 0 && uw <= 4096 && uh <= 4096) {
+            out.assign((size_t)uw * uh, 0);
+            if (SUCCEEDED(cv->CopyPixels(nullptr, uw * 4, (UINT)(out.size() * 4), (BYTE*)out.data()))) { w = (int)uw; h = (int)uh; ok = true; }
+        }
+    }
+    if (cv) cv->Release(); if (fr) fr->Release(); if (dec) dec->Release(); if (st) st->Release(); if (f) f->Release();
+    if (SUCCEEDED(ci)) CoUninitialize();
+    return ok;
+}
 bool tex_load(const std::string& shader, int& w, int& h, std::vector<uint32_t>& pix) {
     shader_map_load();
     std::string t = g_shader_map.count(lower_s(shader)) ? g_shader_map[lower_s(shader)] : "";
     std::vector<uint8_t> d;
     std::string base = t.empty() ? "" : t.substr(0, t.find_last_of('.'));
-    if (base.empty() || !pk3::read_file((base + ".tga").c_str(), d) || !tga_decode(d, w, h, pix)) return false;
+    if (base.empty()) return false;
+    if (!(pk3::read_file((base + ".tga").c_str(), d) && tga_decode(d, w, h, pix)) &&
+        !(pk3::read_file((base + ".jpg").c_str(), d) && jpg_decode(d, w, h, pix))) return false;
     while ((w > 256 || h > 256) && w >= 2 && h >= 2) {   // riduzione 2x (media di 4 punti)
         int nw = w / 2, nh = h / 2;
         std::vector<uint32_t> o((size_t)nw * nh);
@@ -8170,11 +8811,102 @@ bool game_cstr(const BYTE* e, int off, char* b, int n) {
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) { b[0] = 0; return false; }
 }
+// prova (PCVR_SHINV_LOG, Spearhead): armi del giocatore. Per ogni entita' con modello (+0x58) models/weapons/ o
+// models/items/: dove compare il puntatore al giocatore e le str leggibili; nel giocatore, dove compare ciascuna
+bool sh_printable(const char* b) { int n = 0; for (; b[n]; n++) if (b[n] < 32 || b[n] > 126) return false; return n >= 2 && n < 60; }
+bool sh_inv_frame() {
+    char fr[16]; sprintf(fr, "%d", g_frame_no);
+    std::string lst = std::string(",") + getenv("PCVR_SHINV_LOG") + ",";
+    return lst.find(std::string(",") + fr + ",") != std::string::npos;
+}
+void sh_inv_probe() {
+    static int cnt = 0;
+    (void)cnt;
+    if (!eng::is_spearhead()) return;
+    if (!sh_inv_frame()) return;   // ai fotogrammi indicati (es. 1900,2300)
+    HMODULE gm = GetModuleHandleA("gamex86.dll");
+    if (!gm) return;
+    const BYTE* gl = (const BYTE*)gm + 0x250370;
+    const BYTE* ge = nullptr; int sz = 0, n = 0; const BYTE* pl = nullptr;
+    __try {
+        ge = *(const BYTE* const*)(gl + 0x90); sz = *(const int*)(gl + 0x94); n = *(const int*)(gl + 0x98);
+        if (!ge || sz != 0x364 || n < 2 || n > 4096) return;
+        pl = *(const BYTE* const*)(ge + 0x308);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return; }
+    if (!pl) return;
+    {   // occhi del soldato (AA Player+0x708): vettori nel giocatore vicini alla telecamera del gioco
+        vm::Vec3 c = cam_pos(g_view);
+        char q[600]; int qk = 0;
+        for (int j = 0; j < 0x1400 && qk < 560; j += 4) {
+            float f[3];
+            __try { memcpy(f, pl + j, sizeof f); } __except (EXCEPTION_EXECUTE_HANDLER) { break; }
+            if (fabsf(f[0] - c.x) < 3 && fabsf(f[1] - c.y) < 3 && fabsf(f[2] - c.z) < 12)
+                qk += sprintf(q + qk, " +%X=%.1f %.1f %.1f", j, f[0], f[1], f[2]);
+        }
+        logf("mohaa: (prova sh) telecamera %.1f %.1f %.1f; nel giocatore vicino:%s", c.x, c.y, c.z, qk ? q : " -");
+    }
+    for (int i = 1; i < n; i++) {
+        const BYTE* e = nullptr;
+        __try { e = *(const BYTE* const*)(ge + (size_t)i * sz + 0x308); } __except (EXCEPTION_EXECUTE_HANDLER) { continue; }
+        if (!e) continue;
+        char m[128];
+        if (!game_cstr(e, 0x58, m, sizeof m)) continue;
+        if (_strnicmp(m, "models/weapons/", 15) && _strnicmp(m, "models/items/", 13)) continue;
+        char b[900]; int k = 0;
+        for (int j = 0; j < 0x900 && k < 850; j += 4) {
+            const BYTE* v = nullptr;
+            __try { v = *(const BYTE* const*)(e + j); } __except (EXCEPTION_EXECUTE_HANDLER) { break; }
+            if (v == pl) { k += sprintf(b + k, " +%X=GIOCATORE", j); continue; }
+            char t[64];
+            if (j != 0x58 && game_cstr(e, j, t, sizeof t) && sh_printable(t)) k += sprintf(b + k, " +%X='%s'", j, t);
+        }
+        char q[200]; int qk = 0;
+        for (int j = 0; j < 0x1400 && qk < 180; j += 4) {
+            const BYTE* v = nullptr;
+            __try { v = *(const BYTE* const*)(pl + j); } __except (EXCEPTION_EXECUTE_HANDLER) { break; }
+            if (v == e) qk += sprintf(q + qk, " +%X", j);
+        }
+        logf("mohaa: (prova sh) entita' %d %s tabella +%X:%s; nel giocatore a:%s", i, m, (unsigned)(*(const uintptr_t*)e - (uintptr_t)gm),
+             b, qk ? q : " -");
+    }
+}
+
+// Campi dell'inventario nei due gamex86. Spearhead (tests\sh_inv1, sh_inv3: cambiando arma con use): globals RVA
+// 0x250370, proprietario Item+0x418, nome +0x430, tipo +0x528, arma in mano Player+0x40C (+0x464 = l'arma di prima);
+// modello +0x58 come in AA. Prima in Spearhead la selezione rapida diceva "nessuna arma trovata".
+struct InvOffs { uintptr_t globals; int owner, name, type, active; };
+const InvOffs INV_AA = {0x215718, 0x3F0, 0x408, 0x4D4, 0x3E8};
+const InvOffs INV_SH = {0x250370, 0x418, 0x430, 0x528, 0x40C};
+const InvOffs& inv_offs() { return eng::is_spearhead() ? INV_SH : INV_AA; }
+int inv_raw(const BYTE* out[64], const BYTE** act);
+// firma della tabella dal modello dell'arma in mano nel gioco (per varianti del modello non ancora viste); al massimo
+// una lettura ogni 15 fotogrammi
+int sig_from_active_model() {
+    static int last = -100, cached = 0;
+    if (g_frame_no - last < 15) return cached;
+    last = g_frame_no; cached = 0;
+    const BYTE* ents[64]; const BYTE* act = nullptr;
+    if (inv_raw(ents, &act) < 0 || !act) return 0;
+    char m[128];
+    if (!game_cstr(act, 0x58, m, sizeof m)) return 0;
+    // nomi che iniziano cosi' (le granate hanno varianti _sp, _start). Con meno dettaglio nelle opzioni del gioco i
+    // modelli hanno altri vertici: Springfield 1147 invece di 1080 (issue 3 su GitHub, Quest 3 con Virtual Desktop:
+    // cannocchiale mai attivo, "won't zoom"), Thompson 967 invece di 797
+    static const struct { const char* model; int sig; } K[] = {
+        {"models/weapons/mp40.tik", 1019}, {"models/weapons/m1_garand.tik", 834}, {"models/weapons/colt45.tik", 629},
+        {"models/weapons/springfield.tik", 1080}, {"models/weapons/kar98sniper.tik", 1315},
+        {"models/weapons/thompsonsmg.tik", 797}, {"models/weapons/mp44.tik", 1035},
+        {"models/weapons/silencedpistol.tik", 646}, {"models/weapons/m2frag_grenade", 549},
+        {"models/weapons/steilhandgranate", 238}};
+    for (auto& k : K) if (!_strnicmp(m, k.model, strlen(k.model))) { cached = k.sig; break; }
+    return cached;
+}
 // entita' con proprietario il giocatore (al massimo 64) e arma in mano
 int inv_raw(const BYTE* out[64], const BYTE** act) {
     HMODULE gm = GetModuleHandleA("gamex86.dll");
     if (!gm) return -1;
-    const BYTE* gl = (const BYTE*)gm + 0x215718;
+    const InvOffs& io = inv_offs();
+    const BYTE* gl = (const BYTE*)gm + io.globals;
     int m = 0;
     __try {
         const BYTE* ge = *(const BYTE* const*)(gl + 0x90);
@@ -8182,10 +8914,10 @@ int inv_raw(const BYTE* out[64], const BYTE** act) {
         if (!ge || sz != 0x364 || n < 2 || n > 4096) return -1;
         const BYTE* pl = *(const BYTE* const*)(ge + 0x308);
         if (!pl) return -1;
-        *act = *(const BYTE* const*)(pl + 0x3E8);
+        *act = *(const BYTE* const*)(pl + io.active);
         for (int i = 1; i < n && m < 64; i++) {
             const BYTE* e = *(const BYTE* const*)(ge + (size_t)i * sz + 0x308);
-            if (e && *(const BYTE* const*)(e + 0x3F0) == pl) out[m++] = e;
+            if (e && *(const BYTE* const*)(e + io.owner) == pl) out[m++] = e;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
     return m;
@@ -8286,8 +9018,8 @@ bool read_inventory(std::vector<WheelItem>& out) {
         if (it.tik.rfind("models/weapons/", 0) != 0 && it.tik != "models/items/binoculars.tik" &&
             it.tik.rfind("models/items/papers", 0) != 0)
             continue;
-        game_cstr(ents[i], 0x408, b, sizeof(b)); it.name = b;
-        game_cstr(ents[i], 0x4D4, b, sizeof(b)); it.type = lower_s(b);
+        game_cstr(ents[i], inv_offs().name, b, sizeof(b)); it.name = b;
+        game_cstr(ents[i], inv_offs().type, b, sizeof(b)); it.type = lower_s(b);
         it.active = ents[i] == act;
         if (it.name.empty()) continue;
         // stesso nome due volte (m2l2a: steilhandgranate_start.tik e steilhandgranate.tik, "Stielhandgranate"): la ruota
@@ -8311,7 +9043,7 @@ bool pistol_in_hand_now() {
     const BYTE* act = nullptr;
     if (inv_raw(ents, &act) < 0 || !act) return false;
     char b[32];
-    if (game_cstr(act, 0x4D4, b, sizeof(b))) r = _stricmp(b, "pistol") == 0;
+    if (game_cstr(act, inv_offs().type, b, sizeof(b))) r = _stricmp(b, "pistol") == 0;
     static int was = -1;
     if ((int)r != was) { logf("mohaa: pistola in mano: %s", r ? "si' (braccio sinistro nascosto)" : "no"); was = r; }
     return r;

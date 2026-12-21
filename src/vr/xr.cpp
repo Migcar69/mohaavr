@@ -59,6 +59,77 @@ float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
 }
 )";
 
+// Dove il caricatore OpenXR cerca il runtime, scritto nel log prima di xrCreateInstance: la variabile
+// XR_RUNTIME_JSON (se c'e' vince lei), la chiave ActiveRuntime vista da un processo a 32 bit
+// (HKLM\SOFTWARE\WOW6432Node\Khronos\OpenXR\1, diversa da quella a 64 bit che mostra SteamVR), se il file
+// .json esiste e se esiste la dll che indica (library_path). Serve a capire l'errore -51 (RUNTIME_UNAVAILABLE).
+bool file_exists(const std::string& p) {
+    DWORD a = GetFileAttributesA(p.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+void log_runtime_manifest(const std::string& json) {
+    bool ok = file_exists(json);
+    logf("openxr: file del runtime %s: %s", json.c_str(), ok ? "esiste" : "NON ESISTE");
+    if (!ok) return;
+    HANDLE f = CreateFileA(json.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) { logf("openxr: file del runtime non leggibile (errore %lu)", GetLastError()); return; }
+    char buf[8192] = {};
+    DWORD n = 0;
+    ReadFile(f, buf, sizeof(buf) - 1, &n, nullptr);
+    CloseHandle(f);
+    std::string s(buf, n);
+    size_t k = s.find("\"library_path\"");
+    size_t q1 = k == std::string::npos ? k : s.find('"', s.find(':', k) + 1);
+    size_t q2 = q1 == std::string::npos ? q1 : s.find('"', q1 + 1);
+    if (q2 == std::string::npos) { logf("openxr: library_path non trovato nel file del runtime"); return; }
+    std::string lib;
+    for (size_t i = q1 + 1; i < q2; i++) {   // toglie l'escape JSON delle barre
+        if (s[i] == '\\' && i + 1 < q2 && (s[i + 1] == '\\' || s[i + 1] == '/')) i++;
+        lib += s[i];
+    }
+    std::string full = lib;
+    bool absolute = lib.size() > 1 && (lib[1] == ':' || (lib[0] == '\\' && lib[1] == '\\'));
+    if (!absolute) {
+        size_t sl = json.find_last_of("\\/");
+        full = (sl == std::string::npos ? std::string() : json.substr(0, sl + 1)) + lib;
+    }
+    logf("openxr: dll del runtime %s: %s", full.c_str(), file_exists(full) ? "esiste" : "NON ESISTE");
+}
+
+void log_runtime_search() {
+    char env[MAX_PATH * 2] = {};
+    DWORD n = GetEnvironmentVariableA("XR_RUNTIME_JSON", env, sizeof(env));
+    if (n > 0 && n < sizeof(env)) {
+        logf("openxr: variabile XR_RUNTIME_JSON = %s (il caricatore usa questa, non il registro)", env);
+        log_runtime_manifest(env);
+        return;
+    }
+    logf("openxr: variabile XR_RUNTIME_JSON assente (normale)");
+    HKEY h;
+    const char* key = "SOFTWARE\\Khronos\\OpenXR\\1";
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, key, 0, KEY_READ | KEY_WOW64_32KEY, &h) != ERROR_SUCCESS) {
+        logf("openxr: chiave HKLM\\SOFTWARE\\WOW6432Node\\Khronos\\OpenXR\\1 assente: nessun runtime OpenXR per i "
+             "programmi a 32 bit (in SteamVR: Impostazioni > OpenXR > imposta SteamVR come runtime OpenXR)");
+        return;
+    }
+    char val[MAX_PATH * 2] = {};
+    DWORD sz = sizeof(val) - 1, type = 0;
+    LONG r = RegQueryValueExA(h, "ActiveRuntime", nullptr, &type, (BYTE*)val, &sz);
+    RegCloseKey(h);
+    if (r != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) {
+        logf("openxr: valore ActiveRuntime assente nella chiave a 32 bit (WOW6432Node\\Khronos\\OpenXR\\1)");
+        return;
+    }
+    std::string path = val;
+    if (type == REG_EXPAND_SZ) {
+        char ex[MAX_PATH * 2] = {};
+        if (ExpandEnvironmentStringsA(val, ex, sizeof(ex))) path = ex;
+    }
+    logf("openxr: runtime per i programmi a 32 bit (WOW6432Node\\Khronos\\OpenXR\\1 ActiveRuntime) = %s", path.c_str());
+    log_runtime_manifest(path);
+}
+
 struct Chain {
     XrSwapchain sc = XR_NULL_HANDLE;
     int w = 0, h = 0;
@@ -137,7 +208,12 @@ public:
         ci.applicationInfo.applicationVersion = 1;
         strcpy(ci.applicationInfo.engineName, "PCVRMODTOOL");
         ci.applicationInfo.apiVersion = XR_API_VERSION_1_0;
-        if (!check(p_xrCreateInstance(&ci, &inst), "xrCreateInstance")) return false;
+        log_runtime_search();
+        XrResult cr = p_xrCreateInstance(&ci, &inst);
+        if (cr == XR_ERROR_RUNTIME_UNAVAILABLE)
+            logf("openxr: -51 = XR_ERROR_RUNTIME_UNAVAILABLE: nessun runtime OpenXR a 32 bit caricabile (vedi le righe "
+                 "sopra: variabile, chiave del registro, file .json e dll)");
+        if (!check(cr, "xrCreateInstance")) return false;
 #define LOAD(f) p_xrGetInstanceProcAddr(inst, #f, (PFN_xrVoidFunction*)&p_##f);
         XR_FUNCS(LOAD)
 #undef LOAD
@@ -428,6 +504,11 @@ public:
         c.w = w;
         c.h = h;
         return true;
+    }
+
+    void forget_shared() override {
+        for (auto& kv : shared) if (kv.second) kv.second->Release();
+        shared.clear();
     }
 
     ID3D11ShaderResourceView* open_shared(HANDLE h) {

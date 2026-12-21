@@ -6,8 +6,20 @@ every frame in true stereoscopic 3D for the headset. Look wherever you like, aim
 rifles with both hands, throw grenades with your arm, steer mounted guns with your hands, look through the sniper
 scope and the binoculars, walk around your room. Missions, enemies, damage and rules are the original game's.
 
-**Version 0.8**: the whole single-player campaign can be played from start to finish, but some things are still
+**Version 0.8.1**: the whole single-player campaign can be played from start to finish, but some things are still
 rough. Feedback is welcome in the [Issues](../../issues).
+
+### What's new in 0.8.1
+
+- **No more VR freeze or crash after changing video settings** in the game menu (the game restarts its renderer:
+  the VR session is now kept).
+- **Weapons recognised with any detail setting**: with some model detail values (`r_lodscale`,
+  `r_lodviewmodelcap`) the game draws different models and the mod did not recognise the weapon (sniper scope with
+  no image, wrong barrel position).
+- **Left-handed mode**: VR options, *Weapon hand: left* (or `[vr] left_handed = 1`). The weapon goes in the left
+  hand, mirrored, with buttons, sticks and vibration swapped; the binoculars go in the right hand.
+- **Weapons aim 20° lower** relative to the controller, which feels more natural with most controllers (as in other
+  VR mods). To go back to 0.8: `[mohaa] weapon_pitch_down = 0`.
 
 > A fan project, not affiliated with or endorsed by Electronic Arts. "Medal of Honor" is a trademark of its
 > respective owners. This repository does **not** contain the game or any part of it.
@@ -64,7 +76,7 @@ tests the frame rate was the same. To remove it, delete `main\zzzz_2xp1.pk3`.
 | Grenades | hold the trigger, make the throwing gesture with your arm and release the trigger: the grenade leaves your hand at your hand's speed |
 | Pistol | a sharp swing of the right hand hits with the pistol butt |
 | Sniper rifle | bring the scope to your eye: inside it the scene is magnified, the red dot is where the shot lands |
-| Binoculars | in your left hand; either trigger uses them, each eyepiece has its own image |
+| Binoculars | in your free hand (the left one, or the right one in left-handed mode); either trigger uses them, each eyepiece has its own image |
 | Mounted guns | two yellow cubes appear by the handles: put your hands in them and squeeze both grips to take the gun; steer it with your hands, open both hands to let go |
 | Tank | right hand: turret and cannon; left stick: drive and turn the tank. The controller buzzes when the cannon has reloaded |
 | Left stick | walk and strafe towards where you look (pushed a little: walk, quietly; fully: run) |
@@ -92,6 +104,7 @@ Hold the left stick click together with the left grip. Changes are saved in `pcv
 
 | Option | Choices |
 |---|---|
+| Weapon hand | right / left (left-handed mode: everything is mirrored) |
 | Right stick turning | snap 30° / snap 45° / smooth / off |
 | Crosshair | laser / dot / the game's / none |
 | HUD (health, ammo, compass) | panel in front / on the left hand / on the right hand |
@@ -108,11 +121,13 @@ Hold the left stick click together with the left grip. Changes are saved in `pcv
 Some other settings in `pcvr.ini`: `[vr] hud_distance`, `hud_width`, `hud_down` (HUD panel, metres),
 `[vr] screen_distance`, `screen_width` (virtual screen), `[mohaa] weapon_scale`, `[mohaa] melee_swing` (hand speed in
 m/s for the pistol whip, 0 = off), `[mohaa] gasmask_fov` (size of the gas mask lenses), `[mohaa] aim_deadzone`
-(degrees of hand tremor ignored while aiming, 0 = off), `[comandi] run_threshold` (how far the stick must go to run).
+(degrees of hand tremor ignored while aiming, 0 = off), `[mohaa] weapon_pitch_down` (how many degrees the weapons
+point down from the controller, default 20), `[comandi] run_threshold` (how far the stick must go to run).
 
-## Known limits of version 0.8
+## Known limits of version 0.8.1
 
 - Only tested with PS VR2 through SteamVR.
+- In left-handed mode the game's arm model is mirrored too.
 - The game runs in a window on the desktop, which also shows the 3D world (handy for recording videos).
 - Air bubbles in the water of Omaha Beach look out of place in VR (more with the 2x Remaster pack than without).
 

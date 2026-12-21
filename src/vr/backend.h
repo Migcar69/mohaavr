@@ -51,6 +51,8 @@ public:
     // vibrazione del controller (0 sinistro, 1 destro): intensita' 0..1, durata in secondi
     virtual void haptic(int hand, float amplitude, float seconds) { (void)hand; (void)amplitude; (void)seconds; }
     virtual void shutdown() {}
+    // le texture condivise di prima non valgono piu' (device D3D9 ricreato o resettato): da riaprire
+    virtual void forget_shared() {}
     // il runtime ha chiesto di chiudere l'app (SteamVR chiuso: sessione EXITING / LOSS_PENDING)
     virtual bool exit_requested() const { return false; }
     // il runtime ha cambiato il riferimento (ricentro di SteamVR / del sistema): true una volta per ogni cambio

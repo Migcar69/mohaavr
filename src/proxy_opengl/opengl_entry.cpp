@@ -19,6 +19,11 @@ int pcvr_gl_last_positions(const float (**xyz)[3]);   // QindieGL, d3d_array.cpp
 
 void pcvr_gl_init(HANDLE h) {
     g_self = (HMODULE)h;
+    // la DLL resta caricata fino all'uscita: con vid_restart (opzioni video cambiate dal menu) il gioco la scaricava e
+    // ricaricava, e sessione VR, texture degli occhi e device restavano aperti: memoria video esaurita e crash
+    // (tests\tank10, aa_vidrestart2) o OpenXR che non ripartiva. Ora il gioco ricrea solo il contesto/device.
+    HMODULE pin = nullptr;
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, (LPCSTR)&pcvr_gl_init, &pin);
     pcvr::gl_last_positions = pcvr_gl_last_positions;
     pcvr::init(g_self);
     g_ini = pcvr::cfg().ini_path;

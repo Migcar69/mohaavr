@@ -195,24 +195,41 @@ bool inflate(const uint8_t* src, size_t n, std::vector<uint8_t>& out, size_t exp
 
 std::recursive_mutex g_pk3_mtx;   // letture anche dal thread delle miniature della selezione armi (tabelle statiche di inflate)
 
-bool read_file(const char* name, std::vector<uint8_t>& out) {
-    std::lock_guard<std::recursive_mutex> lk(g_pk3_mtx);
+// pak in ordine di precedenza (il primo vince), percorsi completi. Come il gioco: main\, poi la cartella
+// dell'espansione sopra (Spearhead: mainta\, Breakthrough: maintt\); in ogni cartella vince l'ultimo in ordine
+// alfabetico. Prima solo main\: le armi nuove di Spearhead (Webley, Enfield, Sten...) stanno in mainta\ e la
+// selezione rapida le mostrava senza miniatura ("modello ... non letto", prova dell'utente 19/12/2026)
+std::vector<std::string> pak_paths() {
     char exe[MAX_PATH] = {};
     GetModuleFileNameA(nullptr, exe, MAX_PATH);
-    std::string dir(exe);
-    dir = dir.substr(0, dir.find_last_of("\\/") + 1) + "main\\";
-    std::vector<std::string> paks;
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA((dir + "*.pk3").c_str(), &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        do paks.push_back(fd.cFileName); while (FindNextFileA(h, &fd));
-        FindClose(h);
+    std::string base(exe), ename = lower(base.substr(base.find_last_of("\\/") + 1));
+    base = base.substr(0, base.find_last_of("\\/") + 1);
+    std::vector<std::string> dirs;
+    if (ename.find("spearhead") != std::string::npos) dirs.push_back("mainta\\");
+    else if (ename.find("breakthrough") != std::string::npos) dirs.push_back("maintt\\");
+    dirs.push_back("main\\");
+    std::vector<std::string> all;
+    for (const auto& d : dirs) {
+        std::vector<std::string> paks;
+        WIN32_FIND_DATAA fd;
+        HANDLE h = FindFirstFileA((base + d + "*.pk3").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do paks.push_back(fd.cFileName); while (FindNextFileA(h, &fd));
+            FindClose(h);
+        }
+        std::sort(paks.begin(), paks.end(), [](const std::string& a, const std::string& b) { return lower(a) > lower(b); });
+        for (const auto& p : paks) all.push_back(base + d + p);
     }
-    std::sort(paks.begin(), paks.end(), [](const std::string& a, const std::string& b) { return lower(a) > lower(b); });
+    return all;
+}
+
+bool read_file(const char* name, std::vector<uint8_t>& out) {
+    std::lock_guard<std::recursive_mutex> lk(g_pk3_mtx);
+    static std::vector<std::string> paks = pak_paths();
     std::string want = lower(name);
     for (const auto& p : paks) {
         bool found = false;
-        if (from_pak(dir + p, want, out, found)) return true;
+        if (from_pak(p, want, out, found)) return true;
         if (found) { pcvr::logf("pk3: %s in %s non leggibile", name, p.c_str()); return false; }
     }
     return false;
@@ -221,16 +238,9 @@ bool read_file(const char* name, std::vector<uint8_t>& out) {
 // nomi dei file nei pak che iniziano con prefix e finiscono con ext (minuscoli, senza ripetizioni)
 void list_files(const char* prefix, const char* ext, std::vector<std::string>& out) {
     std::lock_guard<std::recursive_mutex> lk(g_pk3_mtx);
-    char exe[MAX_PATH] = {};
-    GetModuleFileNameA(nullptr, exe, MAX_PATH);
-    std::string dir(exe);
-    dir = dir.substr(0, dir.find_last_of("\\/") + 1) + "main\\";
     std::string pre = lower(prefix), ex = lower(ext);
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA((dir + "*.pk3").c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) return;
-    do {
-        FILE* f = fopen((dir + fd.cFileName).c_str(), "rb");
+    for (const auto& pak : pak_paths()) {
+        FILE* f = fopen(pak.c_str(), "rb");
         if (!f) continue;
         fseek(f, 0, SEEK_END);
         long size = ftell(f);
@@ -262,8 +272,7 @@ void list_files(const char* prefix, const char* ext, std::vector<std::string>& o
                 }
         }
         fclose(f);
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
+    }
 }
 
 } }

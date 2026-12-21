@@ -1,4 +1,4 @@
-// Lettura di un file dai pak del gioco (main\*.pk3, zip): i pak si cercano dall'ultimo in ordine alfabetico al primo
+// Lettura di un file dai pak del gioco (main\*.pk3, zip; in Spearhead prima mainta\*.pk3): i pak si cercano dall'ultimo in ordine alfabetico al primo
 // (come il gioco: i pak dopo sostituiscono quelli prima). Solo lettura, a runtime: la mod non contiene file del gioco.
 #pragma once
 #include <cstdint>
