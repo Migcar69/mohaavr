@@ -875,8 +875,10 @@ bool head_pose(float q[4], float p[3]) {
 bool exit_requested() { return S.backend && S.backend->exit_requested(); }
 
 // mancini ([vr] left_handed): per il gioco la mano 1 ("destra", quella dell'arma) e' il controller sinistro e viceversa;
-// tasti, levette e vibrazioni vanno con la mano. Il tasto Menu resta quello del controller sinistro (sul destro dei
-// Touch non c'e'). L'HUD su un controller usa i controller veri (hand_phys).
+// grilletto, impugnatura e vibrazioni vanno con la mano. Levette (con il loro click) e A/B/X/Y vanno con la mano solo se
+// chiesto (left_handed_swap_sticks / _buttons, opzioni separate: di solito i mancini vogliono solo l'arma a sinistra).
+// Il tasto Menu resta quello del controller sinistro (sul destro dei Touch non c'e'). L'HUD su un controller usa i
+// controller veri (hand_phys).
 static int phys(int h) { return cfg().vr_left_handed && (h == 0 || h == 1) ? 1 - h : h; }
 static bool hand_phys(int h, HandInfo& out);
 
@@ -888,8 +890,11 @@ bool hand(int h, HandInfo& out) {
     if (!hand_phys(phys(h), out)) return false;
     if (phys(h) != h) {
         HandInfo o;
-        bool m = hand_phys(h, o) && o.menu;   // Menu dal controller sinistro vero
+        bool have = hand_phys(h, o);
+        bool m = have && o.menu;   // Menu dal controller sinistro vero
         out.menu = h == 0 ? (m || out.menu) : false;
+        if (have && !cfg().vr_lh_swap_sticks) { out.stick_x = o.stick_x; out.stick_y = o.stick_y; out.stick_click = o.stick_click; }
+        if (have && !cfg().vr_lh_swap_buttons) { out.primary = o.primary; out.secondary = o.secondary; }
     }
     return true;
 }

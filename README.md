@@ -6,8 +6,18 @@ every frame in true stereoscopic 3D for the headset. Look wherever you like, aim
 rifles with both hands, throw grenades with your arm, steer mounted guns with your hands, look through the sniper
 scope and the binoculars, walk around your room. Missions, enemies, damage and rules are the original game's.
 
-**Version 0.8.1**: the whole single-player campaign can be played from start to finish, but some things are still
+**Version 0.8.2**: the whole single-player campaign can be played from start to finish, but some things are still
 rough. Feedback is welcome in the [Issues](../../issues).
+
+### What's new in 0.8.2
+
+- **Left-handed mode, separate options**: *Weapon hand: left* now swaps only the weapon (triggers, grips, vibration,
+  mirrored weapon and arms). The sticks stay as for right-handed players (left stick walks, right stick turns) and so
+  do the A/B/X/Y buttons, unless you choose otherwise in the VR options: *Left-handed: sticks* (`[vr]
+  left_handed_swap_sticks = 1`) and *Left-handed: A/B/X/Y buttons* (`[vr] left_handed_swap_buttons = 1`).
+- **Weapons lined up with the laser**: since 0.8.1 the laser points 20° lower, but the weapon models were not turned
+  with it; several weapons (Walther P38, BAR, Bazooka, Kar98, Springfield, Thompson...) drew their barrel up to a few
+  degrees off the laser. Now every barrel lies on the laser.
 
 ### What's new in 0.8.1
 
@@ -17,7 +27,7 @@ rough. Feedback is welcome in the [Issues](../../issues).
   `r_lodviewmodelcap`) the game draws different models and the mod did not recognise the weapon (sniper scope with
   no image, wrong barrel position).
 - **Left-handed mode**: VR options, *Weapon hand: left* (or `[vr] left_handed = 1`). The weapon goes in the left
-  hand, mirrored, with buttons, sticks and vibration swapped; the binoculars go in the right hand.
+  hand, mirrored; the binoculars go in the right hand.
 - **Weapons aim 20° lower** relative to the controller, which feels more natural with most controllers (as in other
   VR mods). To go back to 0.8: `[mohaa] weapon_pitch_down = 0`.
 
@@ -104,7 +114,9 @@ Hold the left stick click together with the left grip. Changes are saved in `pcv
 
 | Option | Choices |
 |---|---|
-| Weapon hand | right / left (left-handed mode: everything is mirrored) |
+| Weapon hand | right / left (left-handed mode: weapon, triggers, grips and vibration mirrored) |
+| Left-handed: sticks | move left, turn right / swapped |
+| Left-handed: A/B/X/Y buttons | not swapped / swapped |
 | Right stick turning | snap 30° / snap 45° / smooth / off |
 | Crosshair | laser / dot / the game's / none |
 | HUD (health, ammo, compass) | panel in front / on the left hand / on the right hand |
@@ -124,7 +136,7 @@ m/s for the pistol whip, 0 = off), `[mohaa] gasmask_fov` (size of the gas mask l
 (degrees of hand tremor ignored while aiming, 0 = off), `[mohaa] weapon_pitch_down` (how many degrees the weapons
 point down from the controller, default 20), `[comandi] run_threshold` (how far the stick must go to run).
 
-## Known limits of version 0.8.1
+## Known limits of version 0.8.2
 
 - Only tested with PS VR2 through SteamVR.
 - In left-handed mode the game's arm model is mirrored too.
