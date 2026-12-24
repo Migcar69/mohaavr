@@ -44,6 +44,12 @@ struct State {
     // solo il viewport; a fine fotogramma le due meta' vanno in eye[0] / eye[1] (quelle lette dal visore)
     Target2D both;
     IDirect3DSurface9* both_ds = nullptr;
+    // occhi lasciati montati fra un draw 3D e l'altro ([vr] keep_eye_target): il device ha "both" come target ma per
+    // il gioco e' ancora il backbuffer (lazy_rt / lazy_ds: quelli veri, da rimettere con end_lazy prima di Clear,
+    // Present, draw 2D, letture del gioco). Toglie due cambi di render target per draw (lavoro del driver).
+    bool lazy = false;
+    IDirect3DSurface9* lazy_rt = nullptr;
+    IDirect3DSurface9* lazy_ds = nullptr;
     // viste in piu' (game::extra_view: mirino di un'arma, binocolo...): fino a due, ognuna una texture quadrata con
     // la sua profondita' (stesso lato e campo)
     Target2D xv[2];
@@ -128,18 +134,59 @@ bool ensure_resources(IDirect3DDevice9* dev) {
     return ok;
 }
 
-// Disegna con un altro render target / depth / viewport e poi rimette tutto com'era
+static int g_lazy_restores = 0, g_lazy_drops = 0;   // prova (PCVR_PROF_LOG)
+static bool keep_eyes_on() {
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("PCVR_KEEP_EYES"); on = e ? atoi(e) : (cfg().vr_keep_eye_target ? 1 : 0); }
+    return on == 1;
+}
+static void drop_lazy() {
+    if (S.lazy_rt) S.lazy_rt->Release();
+    if (S.lazy_ds) S.lazy_ds->Release();
+    S.lazy_rt = S.lazy_ds = nullptr;
+    S.lazy = false;
+}
+// rimette il target vero del gioco se c'erano gli occhi lasciati montati (viewport del gioco invariato)
+void lazy_restore(IDirect3DDevice9* dev) {
+    if (!S.lazy || !dev) return;
+    IDirect3DSurface9* cur = nullptr;
+    dev->GetRenderTarget(0, &cur);
+    if (cur == S.both.surf) {
+        D3DVIEWPORT9 vp;
+        dev->GetViewport(&vp);
+        dev->SetRenderTarget(0, S.lazy_rt);
+        dev->SetDepthStencilSurface(S.lazy_ds);
+        dev->SetViewport(&vp);
+    }
+    if (cur) cur->Release();
+    g_lazy_restores++;
+    drop_lazy();
+}
+
+// Disegna con un altro render target / depth / viewport e poi rimette tutto com'era. keep (draw degli occhi): alla
+// fine restano montati gli occhi (S.lazy) col viewport del gioco
 struct TargetScope {
     IDirect3DDevice9* dev;
     IDirect3DSurface9* rt = nullptr;
     IDirect3DSurface9* ds = nullptr;
     D3DVIEWPORT9 vp;
+    bool keep = false;
     TargetScope(IDirect3DDevice9* d) : dev(d) {
         dev->GetRenderTarget(0, &rt);
         dev->GetDepthStencilSurface(&ds);
         dev->GetViewport(&vp);
     }
     ~TargetScope() {
+        if (keep && S.both.surf && (S.lazy ? rt == S.both.surf : rt == S.backbuffer)) {
+            IDirect3DSurface9* cur = nullptr;
+            dev->GetRenderTarget(0, &cur);
+            if (cur != S.both.surf) { dev->SetRenderTarget(0, S.both.surf); dev->SetDepthStencilSurface(S.both_ds); }
+            if (cur) cur->Release();
+            dev->SetViewport(&vp);
+            if (S.lazy) { if (rt) rt->Release(); if (ds) ds->Release(); }
+            else { S.lazy = true; S.lazy_rt = rt; S.lazy_ds = ds; }   // i riferimenti passano a S
+            return;
+        }
         dev->SetRenderTarget(0, rt);
         dev->SetDepthStencilSurface(ds);
         dev->SetViewport(&vp);
@@ -252,7 +299,14 @@ void begin_extra_view(IDirect3DDevice9* dev) {
     S.xv_n = n;
 }
 
-void begin_frame(IDirect3DDevice9* dev) {
+// prova (PCVR_PROF_LOG, lamiere che tremolano a 42 fps, utente 22/12): dove va il tempo di un fotogramma
+static double prof_ms() { static LARGE_INTEGER f{}; LARGE_INTEGER c; if (!f.QuadPart) QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c); return c.QuadPart * 1000.0 / f.QuadPart; }
+static struct { double pre = 0, after = 0, hud = 0, inner = 0, draw = 0, eyes = 0, classify = 0, present = 0, begin = 0, last = 0, total = 0; int frames = 0, draws = 0; } PR;
+static bool prof_on() { static int on = -1; if (on < 0) on = getenv("PCVR_PROF_LOG") ? 1 : 0; return on == 1; }
+struct ProfScope { double* acc; double t0; ProfScope(double* a) : acc(prof_on() ? a : nullptr), t0(acc ? prof_ms() : 0) {} ~ProfScope() { if (acc) *acc += prof_ms() - t0; } };
+static void begin_frame_impl(IDirect3DDevice9* dev);
+void begin_frame(IDirect3DDevice9* dev) { ProfScope ps(&PR.begin); begin_frame_impl(dev); }
+static void begin_frame_impl(IDirect3DDevice9* dev) {
     S.open = true;
     S.active = false;
     S.draw_index = S.draws3d = S.bg_draws = 0;
@@ -314,7 +368,8 @@ void begin_frame(IDirect3DDevice9* dev) {
 bool is_backbuffer_target(IDirect3DDevice9* dev) {
     IDirect3DSurface9* rt = nullptr;
     dev->GetRenderTarget(0, &rt);
-    bool r = rt && rt == S.backbuffer;
+    if (S.lazy && rt != S.both.surf) { g_lazy_drops++; drop_lazy(); }   // qualcuno ha cambiato target: gli occhi non sono piu' montati
+    bool r = rt && (rt == S.backbuffer || (S.lazy && rt == S.both.surf));
     if (rt) rt->Release();
     return r;
 }
@@ -837,6 +892,7 @@ void on_device_created(IDirect3DDevice9* dev, bool ex, IDirect3D9* d3d, UINT ada
 }
 
 void on_reset() {
+    drop_lazy();
     release_all();
     if (S.backend) S.backend->forget_shared();
     S.open = false;
@@ -949,6 +1005,7 @@ IDirect3DTexture9* extra_view_texture(int i) { return S.active && i >= 0 && i < 
 
 void on_clear(IDirect3DDevice9* dev, DWORD count, const D3DRECT*, DWORD flags, D3DCOLOR color, float z, DWORD stencil) {
     if (!S.backend) return;
+    lazy_restore(dev);   // il Clear vero del gioco va nel backbuffer
     if (!S.open) begin_frame(dev);
     if (!S.active || !is_backbuffer_target(dev) || count != 0) return;
     game::on_clear(flags);
@@ -956,10 +1013,32 @@ void on_clear(IDirect3DDevice9* dev, DWORD count, const D3DRECT*, DWORD flags, D
     if (flags & D3DCLEAR_TARGET) clear_target(dev, S.bg.surf, nullptr, D3DCLEAR_TARGET, color, 1.0f, 0);
 }
 
+static bool on_draw_impl(IDirect3DDevice9* dev, const capture::DrawCall& dc, const std::function<HRESULT()>& redraw);
 bool on_draw(IDirect3DDevice9* dev, const capture::DrawCall& dc, const std::function<HRESULT()>& redraw) {
+    ProfScope ps(&PR.draw);
+    if (prof_on()) PR.draws++;
+    return on_draw_impl(dev, dc, redraw);
+}
+static bool on_draw_impl(IDirect3DDevice9* dev, const capture::DrawCall& dc, const std::function<HRESULT()>& redraw) {
     if (!S.backend) return false;
     if (!S.open) begin_frame(dev);
     if (!S.active || !is_backbuffer_target(dev)) return false;
+    double pre_t0 = prof_on() ? prof_ms() : 0;
+    static const bool filter_log = getenv("PCVR_FILTER_LOG") != nullptr;
+    if (filter_log) {   // prova (lamiere che tremolano, utente 22/12): filtri delle texture dei draw
+        static std::map<unsigned, int> hist; static int nd = 0;
+        DWORD mn = 0, mp = 0, an = 0, mg = 0; float lb = 0;
+        dev->GetSamplerState(0, D3DSAMP_MINFILTER, &mn); dev->GetSamplerState(0, D3DSAMP_MIPFILTER, &mp);
+        dev->GetSamplerState(0, D3DSAMP_MAXANISOTROPY, &an); dev->GetSamplerState(0, D3DSAMP_MAGFILTER, &mg);
+        DWORD lbd = 0; dev->GetSamplerState(0, D3DSAMP_MIPMAPLODBIAS, &lbd); memcpy(&lb, &lbd, 4);
+        hist[(mn << 24) | (mp << 16) | (mg << 8) | (an & 0xFF)]++;
+        if (++nd % 20000 == 0) {
+            std::string t;
+            for (auto& kv : hist) { char b[64]; snprintf(b, sizeof b, " min%u mip%u mag%u aniso%u: %d;", kv.first >> 24, (kv.first >> 16) & 0xFF, (kv.first >> 8) & 0xFF, kv.first & 0xFF, kv.second); t += b; }
+            logf("vr: (prova) filtri delle texture (stadio 0, lod bias %.2f):%s", lb, t.c_str());
+            hist.clear();
+        }
+    }
 
     game::DrawInfo di{};
     di.dev = dev;
@@ -994,7 +1073,10 @@ bool on_draw(IDirect3DDevice9* dev, const capture::DrawCall& dc, const std::func
         }
     }
 
-    game::Target t = game::classify(di);
+    if (prof_on()) PR.pre += prof_ms() - pre_t0;
+    if (!di.perspective) lazy_restore(dev);   // 2D: classify e i pannelli guardano il target vero
+    game::Target t;
+    { ProfScope pc(&PR.classify); t = game::classify(di); }
     if (t == game::Target::Auto) {
         if (di.perspective || pret3d) t = game::Target::Eyes;
         else if (cfg().vr_background_2d && (S.draws3d == 0 || writes_depth(dev))) t = game::Target::Background;
@@ -1009,9 +1091,13 @@ bool on_draw(IDirect3DDevice9* dev, const capture::DrawCall& dc, const std::func
     }
     bool eyes = t == game::Target::Eyes || t == game::Target::EyesNear;
 
+    ProfScope pa(&PR.after);
+    if (!eyes) lazy_restore(dev);
     D3DVIEWPORT9 vp;
     dev->GetViewport(&vp);
     TargetScope scope(dev);
+    scope.keep = eyes && keep_eyes_on();
+    ProfScope pin(&PR.inner);
     switch (t) {
     case game::Target::Eyes:
     case game::Target::EyesNear: {
@@ -1024,6 +1110,7 @@ bool on_draw(IDirect3DDevice9* dev, const capture::DrawCall& dc, const std::func
             for (int e = 0; e < 2; e++) S.eye_total[e] = body * S.eye_view[e];
             for (int i = 0; i < 2; i++) S.xv_total[i] = body * S.xv_view[i];
         }
+        ProfScope pe(&PR.eyes);
         if (di.pretransformed && cfg().vr_pret && !di.shader) draw_eyes_pret(dev, di, redraw, vp, near_obj);
         else if (di.perspective && !di.shader) draw_eyes_fixed(dev, di, redraw, vp, near_obj);
         else if (di.perspective) draw_eyes_shader(dev, di, di.wvp_register, redraw, vp, near_obj);
@@ -1042,6 +1129,7 @@ bool on_draw(IDirect3DDevice9* dev, const capture::DrawCall& dc, const std::func
         S.bg_draws++;
         break;
     default:  // Hud
+        ProfScope ph(&PR.hud);
         set_target(dev, S.hud.surf, nullptr, vp, S.hud.w, S.hud.h);
         hud_draw(dev, redraw);
         break;
@@ -1120,7 +1208,25 @@ bool draw_hud_on_hand(IDirect3DDevice9* dev) {
     return true;
 }
 
+static void on_present_impl(IDirect3DDevice9* dev);
 void on_present(IDirect3DDevice9* dev) {
+    if (prof_on()) {
+        double t = prof_ms();
+        if (PR.last > 0) PR.total += t - PR.last;
+        PR.last = t;
+        if (++PR.frames >= 300) {
+            double k = 1.0 / PR.frames;
+            logf("vr: (prova) tempi per fotogramma: totale %.2f ms; draw %.2f (prima %.2f, classifica %.2f, occhi %.2f, hud %.2f, target salva/rimetti %.2f; %d draw; occhi smontati %d, persi %d), invio %.2f, inizio %.2f, resto (gioco) %.2f",
+                 PR.total * k, PR.draw * k, PR.pre * k, PR.classify * k, PR.eyes * k, PR.hud * k, (PR.after - PR.inner) * k, (int)(PR.draws * k), (int)(g_lazy_restores * k), (int)(g_lazy_drops * k), PR.present * k, PR.begin * k,
+                 (PR.total - PR.draw - PR.present - PR.begin) * k);
+            double l = PR.last; PR = {}; PR.last = l; g_lazy_restores = g_lazy_drops = 0;
+        }
+    }
+    ProfScope ps(&PR.present);
+    on_present_impl(dev);
+}
+static void on_present_impl(IDirect3DDevice9* dev) {
+    lazy_restore(dev);
     if (!S.backend) return;
     if (!S.open) begin_frame(dev);
     S.open = false;
@@ -1248,3 +1354,7 @@ void on_present(IDirect3DDevice9* dev) {
 }
 
 } // namespace pcvr::stereo
+
+namespace pcvr::stereo { void end_lazy(IDirect3DDevice9* dev) { lazy_restore(dev); } }
+// QindieGL (glReadPixels, glCopyTexSubImage): legge il render target corrente, deve essere quello vero del gioco
+extern "C" void pcvr_end_lazy_rt() { pcvr::stereo::end_lazy(pcvr::stereo::S.dev); }

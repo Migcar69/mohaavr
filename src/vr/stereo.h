@@ -23,7 +23,9 @@ void on_reset();                         // prima del Reset del device: libera l
 void on_clear(IDirect3DDevice9* dev, DWORD count, const D3DRECT* rects, DWORD flags, D3DCOLOR color, float z, DWORD stencil);
 // true = il draw e' andato negli occhi (con [vr] mirror = 0 il draw originale nella finestra si salta)
 bool on_draw(IDirect3DDevice9* dev, const capture::DrawCall& dc, const std::function<HRESULT()>& redraw);
-void on_present(IDirect3DDevice9* dev);  // prima del Present vero: consegna il fotogramma al visore
+void on_present(IDirect3DDevice9* dev);
+// rimette il render target vero del gioco se la VR aveva lasciato montati gli occhi ([vr] keep_eye_target)
+void end_lazy(IDirect3DDevice9* dev);  // prima del Present vero: consegna il fotogramma al visore
 void request_dump(const std::string& path_prefix);  // salva occhi/HUD/schermo del prossimo fotogramma (BMP)
 void recenter();
 // sposta il riferimento in orizzontale (metri, spazio ricentrato): testa e mani risultano spostate di -(dx, dz)

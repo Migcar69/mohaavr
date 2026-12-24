@@ -177,6 +177,7 @@ HRESULT STDMETHODCALLTYPE hk_Reset(IDirect3DDevice9* d, D3DPRESENT_PARAMETERS* p
 }
 
 HRESULT STDMETHODCALLTYPE hk_Present(IDirect3DDevice9* d, const RECT* src, const RECT* dst, HWND wnd, const RGNDATA* dirty) {
+    stereo::end_lazy(d);
     game::before_present(d);    // il modulo puo' ancora disegnare nel fotogramma (puntatore dei menu...)
     if (capture::active() && stereo::enabled()) stereo::request_dump(capture::dir() + "\\vr");
     capture::on_present(d);
@@ -229,6 +230,7 @@ HRESULT STDMETHODCALLTYPE hk_BeginScene(IDirect3DDevice9* d) {
 }
 
 HRESULT STDMETHODCALLTYPE hk_Clear(IDirect3DDevice9* d, DWORD n, const D3DRECT* r, DWORD f, D3DCOLOR c, float z, DWORD s) {
+    stereo::end_lazy(d);
     capture::on_clear(d, n, r, f, c, z, s);
     stereo::on_clear(d, n, r, f, c, z, s);
     return o_Clear(d, n, r, f, c, z, s);
@@ -240,13 +242,14 @@ HRESULT do_draw(IDirect3DDevice9* d, const capture::DrawCall& dc, F original) {
     g_draws_frame++;
     bool cap = capture::active();
     if (!cap && !stereo::enabled()) return original();
-    if (cap) capture::on_draw(d, dc);
+    if (cap) { stereo::end_lazy(d); capture::on_draw(d, dc); }
     bool in_eyes = stereo::enabled() && stereo::on_draw(d, dc, original);
     // specchio sul desktop spento: il mondo 3D va solo negli occhi (meno lavoro per la CPU); in cattura si disegna.
     // Finche' i draw 3D non superano vr_min_3d_draws il fotogramma puo' ancora finire sullo schermo virtuale, che e'
     // la copia del backbuffer: quei draw vanno anche li' (Undying: il testo del diario passa per 3D, 5 draw; senza,
     // nel visore il libro era vuoto e sul monitor il testo c'era solo nei fotogrammi catturati)
     if (in_eyes && !cfg().vr_mirror && !cap && stereo::frame_draws3d() > cfg().vr_min_3d_draws) return D3D_OK;
+    stereo::end_lazy(d);   // il draw nella finestra va nel backbuffer vero
     HRESULT hr = original();
     if (cap) capture::after_draw(d);
     return hr;

@@ -25,6 +25,7 @@
 #include "d3d_object.hpp"
 #include "d3d_texture.hpp"
 #include "d3d_pixels.hpp"
+extern "C" void pcvr_end_lazy_rt();   // pcvr: occhi lasciati montati -> target vero del gioco
 
 //==================================================================================
 // Texturing
@@ -412,6 +413,7 @@ HRESULT D3DTextureObject :: CopyTextureSubLevel( GLint cubeface, GLint level, GL
 		return E_FAIL;
 	}
 
+	pcvr_end_lazy_rt();
 	hr = D3DGlobal.pDevice->GetRenderTarget( 0, &lpRenderTarget );
 	if (FAILED(hr)) {
 		D3DGlobal.lastError = hr;

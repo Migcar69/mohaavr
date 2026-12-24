@@ -6,8 +6,17 @@ every frame in true stereoscopic 3D for the headset. Look wherever you like, aim
 rifles with both hands, throw grenades with your arm, steer mounted guns with your hands, look through the sniper
 scope and the binoculars, walk around your room. Missions, enemies, damage and rules are the original game's.
 
-**Version 0.8.2**: the whole single-player campaign can be played from start to finish, but some things are still
+**Version 0.8.3**: the whole single-player campaign can be played from start to finish, but some things are still
 rough. Feedback is welcome in the [Issues](../../issues).
+
+### What's new in 0.8.3
+
+- **Weapon no longer upside down or tilted with a high Model detail** (thanks for the report in the Issues): with
+  Model detail on *Higher* or *Highest* the game draws more detailed arms, and the mod could take them for the
+  weapon, so the weapon was drawn tilted by about 55° (the pistol hung down like a rifle). Now the mod asks the game
+  which model it is drawing instead of counting its vertices, at every detail setting.
+- **Walking with the weapon pointed down** no longer stops the soldier or makes him walk backward.
+- Slightly less CPU time per frame (faster vertex conversion in QindieGL).
 
 ### What's new in 0.8.2
 
@@ -136,7 +145,7 @@ m/s for the pistol whip, 0 = off), `[mohaa] gasmask_fov` (size of the gas mask l
 (degrees of hand tremor ignored while aiming, 0 = off), `[mohaa] weapon_pitch_down` (how many degrees the weapons
 point down from the controller, default 20), `[comandi] run_threshold` (how far the stick must go to run).
 
-## Known limits of version 0.8.2
+## Known limits of version 0.8.3
 
 - Only tested with PS VR2 through SteamVR.
 - In left-handed mode the game's arm model is mirrored too.

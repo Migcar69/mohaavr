@@ -149,6 +149,7 @@ void load_config(void* module_handle) {
     c.vr_screen_width     = F("vr", "screen_width", c.vr_screen_width);
     c.vr_mirror           = to_bool(S("vr", "mirror"), c.vr_mirror);
     c.vr_left_handed      = to_bool(S("vr", "left_handed"), c.vr_left_handed);
+    c.vr_keep_eye_target  = to_bool(S("vr", "keep_eye_target"), c.vr_keep_eye_target);
     c.vr_lh_swap_sticks   = to_bool(S("vr", "left_handed_swap_sticks"), c.vr_lh_swap_sticks);
     c.vr_lh_swap_buttons  = to_bool(S("vr", "left_handed_swap_buttons"), c.vr_lh_swap_buttons);
     c.vr_gamma            = F("vr", "gamma", c.vr_gamma);

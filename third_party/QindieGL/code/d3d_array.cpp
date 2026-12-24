@@ -285,6 +285,115 @@ int pcvr_gl_last_positions( const float (**xyz)[3] )
 	return g_pcvr_va_count < PCVR_VA_MAX ? g_pcvr_va_count : PCVR_VA_MAX;	// PCVR: solo quelle copiate
 }
 
+// PCVR: un array e' "compilato" (glLockArrays) per tutto [first, last], oppure per nessun elemento: altrimenti il ciclo
+// originale (sceglie elemento per elemento)
+static inline int pcvr_compiled( const D3DVAInfo &va, int first, int last )
+{
+	if (first >= va._internal.compiledFirst && last <= va._internal.compiledLast) return 1;
+	if (last < va._internal.compiledFirst || first > va._internal.compiledLast) return 0;
+	return -1;
+}
+static inline const GLubyte *pcvr_elem( const D3DVAInfo &va, int index, int elemSize )
+{
+	return va.data + index * (va.stride ? va.stride : elemSize);
+}
+
+template<int NV> static void pcvr_fast_loop( int first, int count, bool hasNormal, int nc, int vc, bool colorArray, int cc,
+                                             const int *tmode, int nt, bool fix, float fx, float fy, DWORD curColor, GLfloat *out );
+
+static bool pcvr_fast_fill( int first, int last, int count, int numVertexCoords, int fvf, GLfloat *out )
+{
+	static const bool off = getenv("PCVR_QGL_SLOWFILL") != nullptr;	// prova: sempre il ciclo originale
+	if (off) return false;
+	const auto &CVA = D3DState.ClientVertexArrayState;
+	const auto &CV = D3DGlobal.compiledVertexArray;
+	if (fvf & D3DFVF_SPECULAR) return false;
+	// posizioni
+	int vc = pcvr_compiled( CVA.vertexInfo, first, last );
+	if (vc < 0 || (!vc && (CVA.vertexInfo.elementType != GL_FLOAT || CVA.vertexInfo.elementCount != numVertexCoords))) return false;
+	// normali
+	const bool hasNormal = (fvf & D3DFVF_NORMAL) != 0;
+	int nc = 0;
+	if (hasNormal) {
+		nc = pcvr_compiled( CVA.normalInfo, first, last );
+		if (nc < 0 || (!nc && (CVA.normalInfo.elementType != GL_FLOAT || CVA.normalInfo.elementCount != 3))) return false;
+	}
+	// colori
+	const bool colorArray = (CVA.vertexArrayEnable & VA_ENABLE_COLOR_BIT) != 0;
+	int cc = 0;
+	if (colorArray) {
+		cc = pcvr_compiled( CVA.colorInfo, first, last );
+		if (cc < 0 || (!cc && CVA.colorInfo.elementType != GL_UNSIGNED_BYTE)) return false;
+	}
+	// texture: per stadio attivo, 0 = niente da scrivere, 1 = compilate, 2 = array float
+	int tmode[8];
+	int nt = 0;
+	for (int j = 0; j < D3DGlobal.maxActiveTMU && j < 8; ++j) {
+		if (!D3DState.EnableState.textureEnabled[j]) continue;
+		if (D3DState.EnableState.texGenEnabled[j]) return false;
+		int m = 0;
+		if (CVA.vertexArrayEnable & (1 << (VA_TEXTURE_BIT_SHIFT + j))) {
+			int c = pcvr_compiled( CVA.texCoordInfo[j], first, last );
+			if (c < 0) return false;
+			if (c) m = 1;
+			else {
+				if (CVA.texCoordInfo[j].elementType != GL_FLOAT || CVA.texCoordInfo[j].elementCount < 1 || CVA.texCoordInfo[j].elementCount > 4) return false;
+				m = 2;
+			}
+		}
+		tmode[nt++] = m | (j << 4);
+	}
+	const bool fix = D3DState.TransformState.texcoordFixEnabled != 0;
+	const float fx = D3DState.TransformState.texcoordFix[0], fy = D3DState.TransformState.texcoordFix[1];
+	const DWORD curColor = D3DState.CurrentState.currentColor;
+	if (numVertexCoords == 3) pcvr_fast_loop<3>( first, count, hasNormal, nc, vc, colorArray, cc, tmode, nt, fix, fx, fy, curColor, out );
+	else pcvr_fast_loop<4>( first, count, hasNormal, nc, vc, colorArray, cc, tmode, nt, fix, fx, fy, curColor, out );
+	return true;
+}
+
+template<int NV> static void pcvr_fast_loop( int first, int count, bool hasNormal, int nc, int vc, bool colorArray, int cc,
+                                             const int *tmode, int nt, bool fix, float fx, float fy, DWORD curColor, GLfloat *out )
+{
+	const auto &CVA = D3DState.ClientVertexArrayState;
+	const auto &CV = D3DGlobal.compiledVertexArray;
+	const int numVertexCoords = NV;
+	const int ce = CVA.colorInfo.elementCount;
+	for (int i = 0; i < count; ++i) {
+		const int e = first + i;
+		float v[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+		if (vc) memcpy( v, CV.compiledVertexData + e * numVertexCoords, sizeof(GLfloat) * numVertexCoords );
+		else memcpy( v, pcvr_elem( CVA.vertexInfo, e, sizeof(GLfloat) * numVertexCoords ), sizeof(GLfloat) * numVertexCoords );
+		if (i < PCVR_VA_MAX) memcpy( g_pcvr_va_xyz[i], v, sizeof(GLfloat) * 3 );
+		memcpy( out, v, sizeof(GLfloat) * numVertexCoords );
+		out += numVertexCoords;
+		if (hasNormal) {
+			if (nc) memcpy( out, CV.compiledNormalData + e * 3, sizeof(GLfloat) * 3 );
+			else memcpy( out, pcvr_elem( CVA.normalInfo, e, sizeof(GLfloat) * 3 ), sizeof(GLfloat) * 3 );
+			out += 3;
+		}
+		if (!colorArray) *(DWORD*)out = curColor;
+		else if (cc) *(DWORD*)out = CV.compiledColorData[e];
+		else {
+			GLubyte c[4] = { 255, 255, 255, 255 };
+			memcpy( c, pcvr_elem( CVA.colorInfo, e, ce ), ce );
+			*(DWORD*)out = D3DCOLOR_ARGB( c[3], c[0], c[1], c[2] );
+		}
+		++out;
+		for (int k = 0; k < nt; ++k) {
+			const int m = tmode[k] & 0xF, j = tmode[k] >> 4;
+			if (m == 1) memcpy( out, CV.compiledTexCoordData[j] + e * 4, sizeof(float) * 4 );
+			else if (m == 2) {
+				const D3DVAInfo &t = CVA.texCoordInfo[j];
+				float tc[4] = { 0, 0, 0, 1 };
+				memcpy( tc, pcvr_elem( t, e, sizeof(GLfloat) * t.elementCount ), sizeof(GLfloat) * t.elementCount );
+				if (fix) { tc[0] += fx; tc[1] += fy; }
+				memcpy( out, tc, sizeof(tc) );
+			}
+			out += 4;
+		}
+	}
+}
+
 void D3DVABuffer :: Lock( GLint first, GLint last )
 {
 	float defaultNormal[3] = { 0, 0, 1 };
@@ -343,6 +452,23 @@ void D3DVABuffer :: Lock( GLint first, GLint last )
 	}
 	
 	//Fill vertex buffer with data
+	// PCVR: via veloce (controlli una volta per draw invece che per vertice; prova dell'utente 22/12/2026, t1l3:
+	// ~11% del tempo del fotogramma qui). Stesso risultato del ciclo originale, che resta per i casi rari.
+	static const bool pcvr_check = getenv("PCVR_QGL_CHECK") != nullptr;	// prova: confronta via veloce e ciclo originale
+	static GLfloat *pcvr_tmp = nullptr;
+	static size_t pcvr_tmp_n = 0;
+	GLfloat *pcvr_start = pLockedVertices;
+	bool pcvr_checking = false;
+	if (pcvr_check) {
+		size_t nf = (size_t)count * m_vertexSize;
+		if (nf > pcvr_tmp_n) { free( pcvr_tmp ); pcvr_tmp = (GLfloat*)malloc( nf * sizeof(GLfloat) ); pcvr_tmp_n = nf; }
+		memset( pcvr_tmp, 0, nf * sizeof(GLfloat) );
+		memset( pLockedVertices, 0, nf * sizeof(GLfloat) );
+		pcvr_checking = pcvr_fast_fill( first, last, count, numVertexCoords, fvf, pcvr_tmp );
+	} else if (pcvr_fast_fill( first, last, count, numVertexCoords, fvf, pLockedVertices )) {
+		m_pVertexBuffer[m_swapFrame]->Unlock();
+		goto pcvr_filled;
+	}
 	for (int i = 0; i < count; ++i) {
 		const int elemIndex = first + i;
 		vertexData[2] = 0.0f;
@@ -426,8 +552,24 @@ void D3DVABuffer :: Lock( GLint first, GLint last )
 		}
 	}
 
+	if (pcvr_checking) {
+		static int checked = 0, bad = 0, slow = 0;
+		size_t nf = (size_t)count * m_vertexSize;
+		if (memcmp( pcvr_tmp, pcvr_start, nf * sizeof(GLfloat) ) != 0) {
+			size_t k = 0;
+			while (k < nf && memcmp( pcvr_tmp + k, pcvr_start + k, 4 ) == 0) ++k;
+			if (bad++ < 20) logPrintf( "PCVR check: via veloce diversa (draw %d, vertici %d, float %d di %d: %g contro %g, fvf 0x%X)\n",
+			                           checked, count, (int)k, (int)nf, pcvr_tmp[k], pcvr_start[k], fvf );
+		}
+		if (++checked % 20000 == 0) logPrintf( "PCVR check: %d riempimenti confrontati, %d diversi\n", checked, bad );
+		(void)slow;
+	} else if (pcvr_check) {
+		static int slow_n = 0;
+		if (++slow_n % 2000 == 1) logPrintf( "PCVR check: %d riempimenti col ciclo originale (fvf 0x%X)\n", slow_n, fvf );
+	}
 	//Unlock vertex buffer
 	m_pVertexBuffer[m_swapFrame]->Unlock();
+pcvr_filled:
 
 	//Set stream source
 	hr = D3DGlobal.pDevice->SetStreamSource( 0, m_pVertexBuffer[m_swapFrame], 0, m_vertexSize * sizeof(GLfloat) );
@@ -524,6 +666,41 @@ void D3DVABuffer :: SetIndices( GLenum mode, GLuint start, GLuint end, GLsizei c
 		minVertexIndex = UINT_MAX;
 		maxVertexIndex = 0;
 
+		// PCVR: via veloce senza GL_QUADS (un controllo per draw invece che per indice)
+		static const bool pcvr_slow_idx = getenv("PCVR_QGL_SLOWFILL") != nullptr;
+		if (mode != GL_QUADS && !pcvr_slow_idx) {
+			const bool mm = !m_lockCount && !bValidRange;
+			GLuint lo = UINT_MAX, hi = 0;
+			if (m_indexSize == 4) {
+				GLuint *d = (GLuint*)pLockedIndices;
+				for (GLsizei i = 0; i < count; ++i) d[i] = (GLuint)indices[i];
+			} else {
+				GLushort *d = (GLushort*)pLockedIndices;
+				for (GLsizei i = 0; i < count; ++i) d[i] = (GLushort)indices[i];
+			}
+			if (mm) for (GLsizei i = 0; i < count; ++i) { GLuint v = (GLuint)indices[i]; if (v < lo) lo = v; if (v > hi) hi = v; }
+			if (mm) { minVertexIndex = lo; maxVertexIndex = hi; }
+			if ( mode == GL_LINE_LOOP ) SetIndex<T>(pLockedIndices, (GLuint)count, indices[0]);
+			static const bool pcvr_check_idx = getenv("PCVR_QGL_CHECK") != nullptr;
+			if (pcvr_check_idx) {	// prova: stessi indici del ciclo originale
+				static int n_idx = 0, bad_idx = 0;
+				const GLsizei total = count + (mode == GL_LINE_LOOP ? 1 : 0);
+				for (GLsizei i = 0; i < total; ++i) {
+					GLuint want = (GLuint)indices[i < count ? i : 0];
+					GLuint got = m_indexSize == 4 ? ((GLuint*)pLockedIndices)[i] : ((GLushort*)pLockedIndices)[i];
+					if (m_indexSize != 4) want &= 0xFFFF;
+					if (want != got) { if (bad_idx++ < 20) logPrintf( "PCVR check: indice %d diverso (%u contro %u)\n", (int)i, got, want ); break; }
+				}
+				if (mm) {
+					GLuint l2 = UINT_MAX, h2 = 0;
+					for (GLsizei i = 0; i < count; ++i) { if (indices[i] < l2) l2 = indices[i]; if (indices[i] > h2) h2 = indices[i]; }
+					if (l2 != minVertexIndex || h2 != maxVertexIndex) if (bad_idx++ < 20) logPrintf( "PCVR check: min/max indici diversi\n" );
+				}
+				if (++n_idx % 20000 == 0) logPrintf( "PCVR check: %d copie di indici confrontate, %d diverse\n", n_idx, bad_idx );
+			}
+			goto pcvr_indices_done;
+		}
+
 		GLuint dstIndex = 0;
 		for (GLsizei i = 0; i < count; ++i) {
 			if ((mode == GL_QUADS) && ((i % 4) == 3)) {
@@ -547,6 +724,7 @@ void D3DVABuffer :: SetIndices( GLenum mode, GLuint start, GLuint end, GLsizei c
 			SetIndex<T>(pLockedIndices, dstIndex, indices[0]);
 		}
 	}
+pcvr_indices_done:
 
 	//Unlock index buffer
 	m_pIndexBuffer[currentIndexBuffer][m_swapFrame]->Unlock();

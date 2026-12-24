@@ -49,6 +49,7 @@ struct Config {
     bool vr_background_2d = true;        // i draw 2D prima del primo 3D sono lo sfondo (dietro al mondo)
     float vr_hud_distance = 1.0f, vr_hud_width = 1.0f, vr_hud_down = 0.1f;      // metri
     bool vr_left_handed = false; // mancini: arma nella mano sinistra (mani, grilletti, impugnature e vibrazioni scambiati)
+    bool vr_keep_eye_target = false; // occhi lasciati montati fra i draw 3D (meno cambi di render target)
     bool vr_lh_swap_sticks = false;  // mancini: scambia anche le levette (no = sinistra cammina, destra gira)
     bool vr_lh_swap_buttons = false; // mancini: scambia anche A/B/X/Y (no = restano ai controller veri)
     int vr_hud_attach = 0;       // pannello HUD: 0 davanti alla testa, 1 sul controller sinistro, 2 sul destro (disegnato negli occhi)

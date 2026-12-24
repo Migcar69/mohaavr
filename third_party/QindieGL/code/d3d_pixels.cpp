@@ -23,6 +23,7 @@
 #include "d3d_state.hpp"
 #include "d3d_utils.hpp"
 #include "d3d_pixels.hpp"
+extern "C" void pcvr_end_lazy_rt();   // pcvr: occhi lasciati montati -> target vero del gioco
 
 //==================================================================================
 // Pixel operations
@@ -1219,6 +1220,7 @@ OPENGL_API void WINAPI glReadPixels( GLint x, GLint y, GLsizei width, GLsizei he
 	} else {
 		D3DSURFACE_DESC desc;
 
+		pcvr_end_lazy_rt();
 		hr = D3DGlobal.pDevice->GetRenderTarget( 0, &lpRenderTarget );
 		if(FAILED(hr)) {
 			D3DGlobal.lastError = hr;
