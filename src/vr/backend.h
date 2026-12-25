@@ -34,6 +34,7 @@ struct HandState {
     vm::Quat q; vm::Vec3 p;       // posa di mira: z avanti lungo il raggio
     float stick_x = 0, stick_y = 0, trigger = 0, squeeze = 0;   // levetta -1..1 (y su), grilletto e impugnatura 0..1
     bool primary = false, secondary = false, stick_click = false, menu = false;   // A/X (Croce/Quadrato), B/Y, levetta, menu
+    bool grip_ok = false; vm::Vec3 gp;   // posa "grip" (palmo) rispetto alla posa di mira, nel suo spazio (z avanti)
 };
 
 class Backend {

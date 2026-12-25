@@ -76,6 +76,11 @@ void tank_probe();
 void sh_inv_probe();
 void ent_probe(const DrawInfo& d);   // (prova) entita' del draw, PCVR_ENT_PROBE
 int fp_entity_kind();                 // entita' del draw in prima persona: 1 braccia, 2 arma, 0 non letta
+void bone_probe();                    // ossa delle braccia in prima persona: prova (PCVR_BONE_PROBE) e IK ([mohaa] arm_ik)
+void arms_draw_seen(const DrawInfo& d); // draw delle braccia: trasformazione del modello (per l'IK del fotogramma dopo)
+int g_fp_weapon_frame = -100;          // ultimo fotogramma con un'arma vera attaccata alle braccia (entita' figlia, fp_entity_kind 2)
+int g_arms_ik_any = -1;               // fotogramma in cui l'IK ha piegato le braccia (spalle sul corpo: manica non nascosta)
+int g_arm_ik_frame = -1;              // fotogramma in cui il braccio sinistro e' stato piegato verso il controller
 void inv_names_probe();
 bool pistol_in_hand_now();
 bool wheel_update(bool grip);
@@ -156,6 +161,13 @@ struct Cfg {
     int trigger_hold_ms = 60;            // dopo lo sparo la mira resta ferma al massimo tanto (prima 300: il laser si
                                          // bloccava sul punto del colpo, prova dell'utente)
     bool arm_split = false;              // a due mani il braccio destro disegnato resta con la mano vera, il resto col fucile
+    bool ctrl_marker = false;            // (prova) crocetta sul controller destro: assi x rosso, y verde, z blu (avanti)
+    bool arms_orig_tex = true;           // mani e maniche con le texture originali anche coi pack di texture (zzzz_2xp1)
+    bool arm_ik = true;                  // braccia del gioco piegate verso i controller (ossa riscritte); opzioni VR "Arms"
+    bool arm_shoulder = true;            // arm_ik: spalle ferme sul corpo (0 = dove le mette il modello, rigide con l'arma)
+    float arm_shoulder_w = 0.18f;        // spalle: metri di lato dalla testa,
+    float arm_shoulder_drop = 0.22f;     //   sotto la testa,
+    float arm_shoulder_back = 0.06f;     //   dietro la testa
     bool weapon_bob = false;             // oscillazione dell'arma camminando (vm_sway_*, vm_offset_vel_*): false = tolta
     float sleeve_hide = 25.0f;           // arma puntata in giu' di piu' di tanti gradi: manica nascosta (0 = mai)
     bool laser_adjust = false;           // sessione di regolazione: levetta destra su/giu' = laser piu' su/giu' (parallelo)
@@ -1161,6 +1173,13 @@ void load_cfg() {
     C.grenade_gain = ini_f("mohaa", "grenade_gain", C.grenade_gain);
     C.sleeve_hide = ini_f("mohaa", "sleeve_hide", C.sleeve_hide);
     C.arm_split = ini("arm_split", "0") != "0";
+    C.arm_ik = ini("arm_ik", "1") != "0" || getenv("PCVR_ARM_IK");
+    C.arms_orig_tex = ini("arms_orig_tex", "1") != "0";
+    C.ctrl_marker = ini("controller_marker", "0") != "0" || getenv("PCVR_CTRL_MARKER");
+    C.arm_shoulder = ini("arm_shoulder", "1") != "0";
+    C.arm_shoulder_w = ini_f("mohaa", "arm_shoulder_w", C.arm_shoulder_w);
+    C.arm_shoulder_drop = ini_f("mohaa", "arm_shoulder_drop", C.arm_shoulder_drop);
+    C.arm_shoulder_back = ini_f("mohaa", "arm_shoulder_back", C.arm_shoulder_back);
     C.aim_hide_hold = ini_f("mohaa", "aim_hide_hold", C.aim_hide_hold);
     C.grip_roll = ini_f("mohaa", "grip_roll", C.grip_roll);
     C.trigger_hold_ms = (int)ini_f("mohaa", "trigger_hold_ms", (float)C.trigger_hold_ms);
@@ -1281,7 +1300,8 @@ struct TouchUse {
 
 bool mg_near_any();
 bool mg_veh_stick();
-void opt_ingame(bool lstick, bool lgrip);
+void opt_ingame(bool lstick);
+bool opt_combo_used();   // la pressione lunga della levetta sinistra ha gia' aperto / chiuso le opzioni
 int g_body_inits = 0;        // volte che il corpo e' stato inizializzato (caricamenti, livelli)
 bool g_veh_reset = false;
 bool g_pause_keep = false;    // pausa sulla .30 della jeep: al ritorno il corpo riprende g_pause_rel (gradi dalla jeep)
@@ -2103,11 +2123,11 @@ void update_controls(float dt) {
         }
         K.grip_prev[g] = raw_grip[g];
     }
-    // levetta sinistra premuta + impugnatura sinistra tenute: opzioni VR (il click della levetta non fa la sua azione)
+    // levetta sinistra tenuta premuta: opzioni VR (richiesta dell'utente 24/12; prima con l'impugnatura sinistra, e la
+    // pressione lunga da sola spegneva laser e puntino: ora solo dalle opzioni, voce Crosshair). Il click non fa la sua azione
     {
-        bool lg = g_hand_ok[0] && h[0].squeeze > 0.5f;
-        if (in[L_STICK] && lg) K.lstick_long = true;
-        opt_ingame(in[L_STICK], lg);
+        opt_ingame(in[L_STICK]);
+        if (opt_combo_used()) K.lstick_long = true;
     }
     for (int i = 0; i < N_IN; i++) {
         if (i == g_layer) { K.prev[i] = in[i]; continue; }
@@ -2136,16 +2156,10 @@ void update_controls(float dt) {
                 }
                 K.rstick_hold = 0; K.recentered_this_hold = false;
             }
-        } else if (i == L_STICK && !alt && C.aim_hide_hold > 0) {
-            // levetta sinistra: click = la sua azione (passo/corsa) al rilascio; tenuta aim_hide_hold secondi = laser e
-            // puntino rosso spenti / di nuovo accesi (richiesta dell'utente)
+        } else if (i == L_STICK && !alt) {
+            // levetta sinistra: click = la sua azione al rilascio; tenuta OPT_HOLD secondi = opzioni VR (sopra)
             if (in[i]) {
                 K.lstick_hold += dt;
-                if (K.lstick_hold >= C.aim_hide_hold && !K.lstick_long) {
-                    K.lstick_long = true;
-                    g_aim_hidden = !g_aim_hidden;
-                    logf("mohaa: levetta sinistra tenuta: laser e puntino %s", g_aim_hidden ? "spenti" : "accesi");
-                }
             } else {
                 if (K.prev[i] && !K.lstick_long) {
                     do_action(a, i, alt, true, true, false);
@@ -2154,7 +2168,7 @@ void update_controls(float dt) {
                 K.lstick_hold = 0; K.lstick_long = false;
             }
         } else if (i == L_STICK && alt) {
-            // con l'impugnatura sinistra: l'azione alternativa al rilascio (tenuta = opzioni VR, sopra)
+            // con l'impugnatura sinistra: l'azione alternativa al rilascio (tenuta = opzioni VR anche qui, sopra)
             if (!in[i]) {
                 if (K.prev[i] && !K.lstick_long) {
                     do_action(a, i, alt, true, true, false);
@@ -2681,10 +2695,10 @@ bool menu_ray(const st::HandInfo& h, float& x, float& y) {
 }
 
 // ------------------------------------------------------------------------------------------------------------
-// Opzioni VR (come in Medal of Honor: Underground VR, 12/12): levetta sinistra premuta + impugnatura sinistra tenute
+// Opzioni VR (come in Medal of Honor: Underground VR, 12/12): levetta sinistra tenuta premuta (prima + impugnatura sinistra)
 // OPT_HOLD secondi (in gioco o nel menu di pausa; in gioco si apre anche il menu di pausa del gioco, cosi' il fotogramma
 // va sullo schermo virtuale) aprono un pannello disegnato da noi sopra il menu (finisce sullo schermo virtuale e nella
-// finestra). Testi in inglese (l'utente). Levetta su/giu' o raggio = riga, A / grilletto / levetta a destra = valore
+// finestra). Testi in inglese (l'utente). Levetta su/giu' = riga (non il raggio), A / grilletto sulla riga / levetta a destra = valore
 // dopo, levetta a sinistra = valore prima, B o di nuovo la combinazione = chiudi (aperto in gioco: si torna a giocare). Ogni cambio vale subito e si
 // scrive in pcvr.ini (solo la riga di quell'opzione: commenti e resto del file restano).
 
@@ -2775,9 +2789,10 @@ std::vector<VrOpt>& vr_opts() {
                      save("comandi", "turn", C.turn);
                      if (v < 2) save("comandi", "snap_degrees", v ? "45" : "30");
                  }});
-    o.push_back({L"Crosshair", {L"laser", L"dot", L"game's", L"none"},
-                 [] { return C.crosshair == "punto" ? 1 : C.crosshair == "gioco" ? 2 : C.crosshair == "no" ? 3 : 0; },
-                 [save](int v) { static const char* k[] = {"laser", "punto", "gioco", "no"}; C.crosshair = k[v]; save("mohaa", "crosshair", k[v]); }});
+    // "game's" (mirino del gioco) tolto dalle opzioni (richiesta dell'utente 24/12); crosshair = gioco nell'ini vale ancora
+    o.push_back({L"Crosshair", {L"laser", L"dot", L"none"},
+                 [] { return C.crosshair == "punto" ? 1 : C.crosshair == "no" ? 2 : 0; },
+                 [save](int v) { static const char* k[] = {"laser", "punto", "no"}; C.crosshair = k[v]; save("mohaa", "crosshair", k[v]); }});
     // mancini (richiesta dell'utente 21/12/2026): arma, grilletto e levette nella mano sinistra
     o.push_back({L"Weapon hand", {L"right", L"left"},
                  [] { return cfg().vr_left_handed ? 1 : 0; },
@@ -2806,6 +2821,10 @@ std::vector<VrOpt>& vr_opts() {
     o.push_back({L"Rifles and SMGs", {L"1/2 hands", L"2 hands"},
                  [] { return C.two_hands == 1 ? 1 : 0; },
                  [save](int v) { C.two_hands = v; save("mohaa", "two_hands", v ? "1" : "0"); }});
+    // braccia del gioco ai controller (IK; acceso di base, richiesta dell'utente 24/12)
+    o.push_back({L"Arms", {L"follow your hands", L"fixed to the weapon"},
+                 [] { return C.arm_ik ? 0 : 1; },
+                 [save](int v) { C.arm_ik = v == 0; save("mohaa", "arm_ik", v ? "0" : "1"); }});
     o.push_back({L"Reload", {L"automatic", L"manual"},
                  [] { return C.auto_reload ? 0 : 1; },
                  [save](int v) { C.auto_reload = v == 0; save("mohaa", "auto_reload", v ? "0" : "1"); }});
@@ -2882,10 +2901,11 @@ void opt_open(bool ingame) {
     logf("mohaa: opzioni VR aperte%s", ingame ? " (in gioco: pausa)" : "");
 }
 
-// in gioco (update_controls): la combinazione apre le opzioni
-void opt_ingame(bool lstick, bool lgrip) {
-    if (opt_combo(lstick && lgrip) && !OP.open) opt_open(true);
+// in gioco (update_controls): la levetta sinistra tenuta apre le opzioni
+void opt_ingame(bool lstick) {
+    if (opt_combo(lstick) && !OP.open) opt_open(true);
 }
+bool opt_combo_used() { return OP.combo_used; }
 
 void opt_close() {
     if (!OP.open) return;
@@ -2912,7 +2932,7 @@ void opt_change(int d) {
 bool opt_update() {
     const st::HandInfo& l = g_hand[0];
     const st::HandInfo& r = g_hand[1];
-    bool combo_held = g_hand_ok[0] && l.stick_click && l.squeeze > 0.5f;
+    bool combo_held = g_hand_ok[0] && l.stick_click;   // levetta sinistra tenuta premuta
     bool combo = opt_combo(combo_held);
     if (!OP.open) {
         if (OP.swallow) {
@@ -2943,14 +2963,14 @@ bool opt_update() {
     int dx = sx > 0.6f ? 1 : sx < -0.6f ? -1 : 0;
     if (fabsf(sx) < 0.3f) OP.nx = 0;
     if (dx && !OP.nx && fabsf(sx) > fabsf(sy)) { opt_change(dx); OP.nx = dx; }
-    // raggio del controller destro: la riga sotto il punto
+    // raggio del controller destro: la riga sotto il punto. Non cambia piu' la riga scelta (si va su e giu' solo con la
+    // levetta, richiesta dell'utente 24/12: muovendo la mano la scelta saltava); il grilletto cambia la riga scelta se ci punta
     float mx, my;
     bool hit = false;
     if (g_hand_ok[1] && menu_ray(r, mx, my)) {
         int ry = (int)my - OP.py - OP.row_y0;
         if (mx >= OP.px && mx < OP.px + OP.pw && ry >= 0 && ry < OP.row_h * n) {
             int s = ry / OP.row_h;
-            if (OP.ray_row != -2 && s != OP.ray_row && s != OP.sel) { OP.sel = s; OP.dirty = true; }
             OP.ray_row = s;
             hit = OP.sel == s;
         } else if (OP.ray_row != -2) OP.ray_row = -1;
@@ -3025,7 +3045,7 @@ void opt_render(IDirect3DDevice9* dev) {
     SelectObject(dc, sml);
     SetTextColor(dc, RGB(160, 160, 160));
     RECT hr{pad, OP.row_y0 + (int)o.size() * rh + rh / 4, OP.tw - pad, OP.th - rh / 4};
-    DrawTextW(dc, L"Stick up/down or pointer: select   \u00b7   A, trigger or stick left/right: change   \u00b7   B: close",
+    DrawTextW(dc, L"Stick up/down: select   \u00b7   A, trigger or stick left/right: change   \u00b7   B: close",
               -1, &hr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     SelectObject(dc, of);
     DeleteObject(big); DeleteObject(fnt); DeleteObject(sml);
@@ -3345,6 +3365,53 @@ void load_grips() {
 // mancini ([vr] left_handed): arma e braccia del gioco a specchio (destra <-> sinistra) nello spazio della mano, cosi'
 // l'arma e' un'arma "da mancino" nella sinistra (prima restava quella per la destra, col braccio destro che arrivava da
 // sinistra: prova dell'utente 21/12/2026). Tutto passa di qui: disegno, canna, laser, colpo, cannocchiale.
+#define RM_DEF_P 0.0250f, 0.0170f, -0.1150f
+#define RM_DEF_A0 -0.0255f, -0.4159f, 0.9090f
+#define RM_DEF_A1 -0.9992f, 0.0377f, -0.0108f
+#define RM_DEF_A2 0.0298f, 0.9086f, 0.4166f
+// Granate (utente 25/12: "la posizione della mano e' poco naturale"): l'animazione tiene la granata col palmo in su e
+// la mano 18 cm sotto il controller. Granata e braccia (stessa animazione) si girano insieme attorno al polso finche'
+// la mano sta come col mitra (RM_DEF), nello spazio del controller (unita' del gioco, prima di "hand"). Mano del
+// gioco rispetto al controller misurata in tests\aa_granmano1 (PCVR_BONE_PROBE): 549 e 238; fumogena e Mills come 549
+vm::Mat4 grenade_hand_fix() {
+    auto gnorm = [](vm::Vec3 v) { float l = sqrtf(v.x * v.x + v.y * v.y + v.z * v.z); return l > 1e-6f ? vm::Vec3{v.x / l, v.y / l, v.z / l} : v; };
+    const Grip* gr = g_cur_grip;
+    if (!gr || strcmp(gr->name, "granata") != 0 || !C.arm_ik) return vm::Mat4::identity();
+    static const float G549[12] = {-0.0174f, -0.1805f, -0.0282f, -0.6217f, 0.3435f, 0.7039f, -0.4342f, 0.5968f, -0.6748f, 0.6518f, 0.7252f, 0.2219f};
+    static const float G238[12] = {-0.0195f, -0.1788f, -0.0131f, -0.6122f, 0.3732f, 0.6971f, -0.4333f, 0.5791f, -0.6906f, 0.6614f, 0.7248f, 0.1928f};
+    const float* m = gr->sig == 238 ? G238 : G549;
+    static const vm::Vec3 DP{RM_DEF_P}, DA[3] = {{RM_DEF_A0}, {RM_DEF_A1}, {RM_DEF_A2}};
+    // assi della granata ortonormali (Gram-Schmidt), poi R = A^T * D (vettori riga: a_i * R = d_i)
+    vm::Vec3 a0 = gnorm(vm::Vec3{m[3], m[4], m[5]}), a1{m[6], m[7], m[8]};
+    a1 = gnorm(v3sub(a1, v3scale(a0, dot(a1, a0))));
+    vm::Vec3 a2 = v3cross(a0, a1);
+    if (dot(a2, vm::Vec3{m[9], m[10], m[11]}) < 0) a2 = v3scale(a2, -1);
+    vm::Vec3 d0 = gnorm(DA[0]), d1 = gnorm(v3sub(DA[1], v3scale(d0, dot(DA[1], d0))));
+    vm::Vec3 d2 = v3cross(d0, d1);
+    if (dot(d2, DA[2]) < 0) d2 = v3scale(d2, -1);
+    const vm::Vec3 A[3] = {a0, a1, a2}, D[3] = {d0, d1, d2};
+    vm::Mat4 R = vm::Mat4::identity();
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 3; c++) {
+            float v = 0;
+            for (int i = 0; i < 3; i++) v += (&A[i].x)[r] * (&D[i].x)[c];
+            R.m[r][c] = v;
+        }
+    float upm = cfg().vr_units_per_meter;
+    vm::Vec3 pg{m[0] * upm, m[1] * upm, m[2] * upm}, pd = v3scale(DP, upm);
+    // col palmo del controller (posa grip di OpenXR) la granata va li': la posa di mira e' sulla punta del controller, la
+    // crocetta stava piu' avanti del controller vero (screenshot dell'utente 25/12). Il punto della granata dove la tiene
+    // la mano (impugnatura della tabella) e' l'origine prima del giro: dopo il giro sta a pd - pg*R, lo si mette sul palmo
+    const st::HandInfo& hh = g_hand[1];
+    if (hh.grip_ok && g_hand_ok[1]) {
+        vm::Vec3 gpos{hh.gp[0] * upm, hh.gp[1] * upm, hh.gp[2] * upm};
+        vm::Vec3 pr{pg.x * R.m[0][0] + pg.y * R.m[1][0] + pg.z * R.m[2][0], pg.x * R.m[0][1] + pg.y * R.m[1][1] + pg.z * R.m[2][1],
+                    pg.x * R.m[0][2] + pg.y * R.m[1][2] + pg.z * R.m[2][2]};
+        pd = v3add(gpos, pr);
+    }
+    return vm::translation(v3scale(pg, -1)) * R * vm::translation(pd);
+}
+
 vm::Mat4 lh_mirror() {
     vm::Mat4 m = vm::Mat4::identity();
     if (cfg().vr_left_handed) m.m[0][0] = -1;
@@ -3362,7 +3429,7 @@ vm::Mat4 weapon_to_hand() {
     g.m[3][0] = -gx * s; g.m[3][1] = -gy * s; g.m[3][2] = -gz * s;
     vm::Mat4 tilt = vm::rotation(vm::quat_axis(0, 1, 0, grip_yaw(gr) * RAD)) * vm::rotation(vm::quat_axis(1, 0, 0, gp * RAD));
     tilt = tilt * vm::translation(vm::Vec3{-g_grip_off[0] * s, -g_grip_off[1] * s, -g_grip_off[2] * s});
-    return flip * g * tilt * lh_mirror();
+    return flip * g * tilt * lh_mirror() * grenade_hand_fix();
 }
 
 
@@ -5434,12 +5501,18 @@ using GmpFn = void(__thiscall*)(void*, float*, float*, float*, float*, float*);
 GmpFn g_gmp_orig = nullptr;
 GTraceFn g_gtrace = nullptr;
 const float* g_vec_zero = nullptr;
-struct ShotFromHand { int n = 0; int clipped = 0; } SH;
+// maschera delle tracce del colpo dalla mano (anche con quella di BulletAttack, 0x42042ba1, il trigger di aa_mira9 blocca)
+const int SH_MASK = 0x46001b9b;
+struct ShotFromHand { int n = 0; int clipped = 0; int ent_start = 0; TraceT last{}; } SH;
 
 bool sh_trace(void* pass, const vm::Vec3& a, vm::Vec3& b) {   // false = parte nel solido; b accorciato se tocca
     TraceT t{};
     float s[3] = {a.x, a.y, a.z}, e[3] = {b.x, b.y, b.z};
-    g_gtrace(&t, s, g_vec_zero, g_vec_zero, e, pass, 0x46001b9b, 0, "pcvr colpo dalla mano", 0);
+    g_gtrace(&t, s, g_vec_zero, g_vec_zero, e, pass, SH_MASK, 0, "pcvr colpo dalla mano", 0);
+    SH.last = t;
+    // partenza dentro un'entita' che non e' il mondo (1022; un trigger_multiple attorno agli occhi in Escape from
+    // Trondheim, tests\aa_mira9): i proiettili del gioco la attraversano, si ignora anche qui. Nel mondo: no
+    if ((t.allsolid || t.startsolid) && t.ent >= 0 && t.ent < 1022) { SH.ent_start++; return true; }
     if (t.allsolid || t.startsolid) return false;
     if (t.fraction < 1) {
         vm::Vec3 d = v3sub(b, a);
@@ -5511,7 +5584,23 @@ void gmp_after(void* w, float* pos, float* fwd, float* right, float* up) {
         vm::Vec3 game_pos{pos[0], pos[1], pos[2]}, game_fwd{fwd ? fwd[0] : 0, fwd ? fwd[1] : 0, fwd ? fwd[2] : 0};
         vm::Vec3 st = head;
         int cl0 = SH.clipped;
-        if (!sh_trace((void*)owner, eye, st)) { why = "occhi del soldato nel solido"; }
+        if (!sh_trace((void*)owner, eye, st)) {
+            why = "occhi del soldato nel solido";
+            if (SH.n < 300) logf("mohaa: colpo dalla mano: occhi %.1f %.1f %.1f, testa %.1f %.1f %.1f, telecamera %.1f %.1f %.1f; traccia: "
+                                 "allsolid %d startsolid %d fraction %.3f contents 0x%X ent %d", eye.x, eye.y, eye.z, head.x, head.y, head.z,
+                                 cam_pos(g_view).x, cam_pos(g_view).y, cam_pos(g_view).z, SH.last.allsolid, SH.last.startsolid,
+                                 SH.last.fraction, SH.last.contents, SH.last.ent);
+            if (SH.n < 20 && SH.last.gent) __try {
+                const BYTE* ge = (const BYTE*)SH.last.gent;
+                const BYTE* en = *(const BYTE* const*)(ge + 0x308);
+                uintptr_t gb = (uintptr_t)GetModuleHandleA("gamex86.dll");
+                if (en) {
+                    const float* o = (const float*)(en + 0x14);
+                    logf("mohaa: colpo dalla mano: entita' %d: tabella RVA %X, origine %.1f %.1f %.1f (occhi a %.1f)", *(const int*)(en + 0x44),
+                         (unsigned)(*(const uintptr_t*)en - gb), o[0], o[1], o[2], v3len(v3sub(vm::Vec3{o[0], o[1], o[2]}, eye)));
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
         vm::Vec3 m = mz;
         if (!why) {
             if (v3len(v3sub(st, head)) < 0.01f) { if (!sh_trace((void*)owner, st, m)) why = "testa nel solido"; }
@@ -5536,7 +5625,7 @@ void gmp_after(void* w, float* pos, float* fwd, float* right, float* up) {
                 vm::Vec3 e = v3add(a, v3scale(d, 8192));
                 TraceT t{};
                 float s0[3] = {a.x, a.y, a.z}, e0[3] = {e.x, e.y, e.z};
-                g_gtrace(&t, s0, g_vec_zero, g_vec_zero, e0, (void*)owner, 0x46001b9b, 0, "pcvr colpo dalla mano", 0);
+                g_gtrace(&t, s0, g_vec_zero, g_vec_zero, e0, (void*)owner, SH_MASK, 0, "pcvr colpo dalla mano", 0);
                 if (getenv("PCVR_SHOT_LOG")) {   // prova: cosa tocca il colpo
                     HMODULE gm = GetModuleHandleA("gamex86.dll");
                     uintptr_t vt = 0; const char* mdl = "";
@@ -6656,6 +6745,7 @@ Target classify(const DrawInfo& d) {
         vm::Mat4 m;
         take_frame_view();
     }
+    bone_probe();   // dopo la vista del fotogramma (serve all'IK del braccio sinistro)
     if (vp.MinZ >= 0.99f) {
         if (!g_have_view && g_have_mode) { g_view = g_last_mode; g_have_view = true; }
         F.sky++;
@@ -6712,9 +6802,11 @@ Target classify(const DrawInfo& d) {
             static const bool elog = (getenv)("PCVR_ENT_PROBE") != nullptr;
             if (elog && g_frame_no % 60 == 0 && d.verts >= 100) ent_probe(d);
         }
+        if (ek == 1) arms_draw_seen(d);
+        if (ek == 2 && d.verts >= 100) g_fp_weapon_frame = g_frame_no;   // un'arma vera attaccata alle braccia
         // manica (216 vertici): il modello del braccio e' rigido con l'arma, e con l'arma nella mano puntata in giu'
         // la manica sale verso la faccia e copre la vista (tests\giu2): la si nasconde
-        if (d.verts == 216 && C.sleeve_hide > 0 && A.active && g_hand_ok[1] && !mg_mounted()) {
+        if (d.verts == 216 && C.sleeve_hide > 0 && A.active && g_hand_ok[1] && !mg_mounted() && g_arms_ik_any != g_frame_no) {
             const st::HandInfo& h = g_hand[1];
             vm::Vec3 f = vm::qrot(vm::Quat{h.q[0], h.q[1], h.q[2], h.q[3]}, {0, 0, 1});
             if (f.y < -sinf(C.sleeve_hide * RAD)) return Target::Skip;
@@ -7012,6 +7104,545 @@ bool arm_split_sleeves(const DrawInfo& d, vm::Vec3 l) {
     return true;
 }
 
+// Ossa delle braccia in prima persona (solo Allied Assault). R_AddSkelSurfaces (0x4CCC50) mette le ossa di ogni entita'
+// in un array globale (0xAABCD8, 64 byte l'una: origine xyz + 0, poi i tre assi come righe di 4, nello spazio del modello,
+// gia' composte; contatore 0xBF0CD8) e il primo osso dell'entita' in trRefEntity+0x184; RB_SkelMesh (0x4A4EE0) piega i
+// vertici dopo, nel backend. Le braccia si disegnano dopo il mondo: al primo draw 3D del fotogramma le ossa sono gia'
+// calcolate e non ancora usate. Ordine delle ossa da USarmyplyr.skd (58): 10 L Clavicle, 11 L UpperArm, 12 L Forearm,
+// 13 L Hand, 14-28 dita, 29 tag_weapon_left, 30 helper Lwrist, 31 helper Lelbow; 34-37 lo stesso a destra, 53
+// tag_weapon_right, 54 helper Rwrist. L'arma e' un'entita' a parte: non segue le ossa (tests\aa_ossa3).
+// Prova: PCVR_BONE_PROBE=1 log, 2 / 3 avambraccio sinistro / destro girato di 60 gradi (tests\aa_ossa1..3).
+// IK ([mohaa] arm_ik o PCVR_ARM_IK): braccio sinistro piegato verso il controller sinistro (spalla dal modello, gomito
+// nel piano dell'animazione, mano rigida con l'avambraccio), se la sinistra non tiene il fucile.
+struct ArmsXf {
+    vm::Mat4 W, V;            // WORLD e vista del draw delle braccia (modello -> telecamera del gioco), fotogramma prima
+    vm::Mat4 Wp, Vp;          // (prova) quelle di prima
+    int frame = -100;
+    float* B = nullptr;       // ossa delle braccia di questo fotogramma
+    float scale = 1;          // scala dell'entita' (ent+0x11C * tiki+0x14)
+    int bone_frame = -1;
+    vm::Vec3 tgt_body{};      // (prova) polso sinistro voluto, spazio del corpo (metri)
+    int tgt_frame = -1;
+    float ent_ax[12] = {};    // (prova) asse e origine dell'entita' delle braccia (trRefEntity +0x20 / +0x48), questo fotogramma
+} AX;
+
+vm::Vec3 xf_point(const vm::Vec3& p, const vm::Mat4& M) {
+    return {p.x * M.m[0][0] + p.y * M.m[1][0] + p.z * M.m[2][0] + M.m[3][0],
+            p.x * M.m[0][1] + p.y * M.m[1][1] + p.z * M.m[2][1] + M.m[3][1],
+            p.x * M.m[0][2] + p.y * M.m[1][2] + p.z * M.m[2][2] + M.m[3][2]};
+}
+// inversa di una trasformazione affine (vettori riga, traslazione in m[3]; anche con scala e specchio)
+vm::Mat4 affine_inverse(const vm::Mat4& M) {
+    const float (*a)[4] = M.m;
+    float c00 = a[1][1] * a[2][2] - a[1][2] * a[2][1], c01 = a[1][2] * a[2][0] - a[1][0] * a[2][2], c02 = a[1][0] * a[2][1] - a[1][1] * a[2][0];
+    float det = a[0][0] * c00 + a[0][1] * c01 + a[0][2] * c02;
+    vm::Mat4 r = vm::Mat4::identity();
+    if (fabsf(det) < 1e-12f) return r;
+    float k = 1 / det;
+    r.m[0][0] = c00 * k; r.m[0][1] = (a[0][2] * a[2][1] - a[0][1] * a[2][2]) * k; r.m[0][2] = (a[0][1] * a[1][2] - a[0][2] * a[1][1]) * k;
+    r.m[1][0] = c01 * k; r.m[1][1] = (a[0][0] * a[2][2] - a[0][2] * a[2][0]) * k; r.m[1][2] = (a[0][2] * a[1][0] - a[0][0] * a[1][2]) * k;
+    r.m[2][0] = c02 * k; r.m[2][1] = (a[0][1] * a[2][0] - a[0][0] * a[2][1]) * k; r.m[2][2] = (a[0][0] * a[1][1] - a[0][1] * a[1][0]) * k;
+    vm::Vec3 t{a[3][0], a[3][1], a[3][2]};
+    for (int j = 0; j < 3; j++) r.m[3][j] = -(t.x * r.m[0][j] + t.y * r.m[1][j] + t.z * r.m[2][j]);
+    return r;
+}
+// rotazione piu' corta che porta la direzione a su b (verso controllato: quat_axis e qrot nella stessa convenzione)
+vm::Quat quat_from_to(vm::Vec3 a, vm::Vec3 b) {
+    a = v3norm(a); b = v3norm(b);
+    float c = (std::max)(-1.0f, (std::min)(1.0f, dot(a, b)));
+    vm::Vec3 ax = v3cross(a, b);
+    if (v3len(ax) < 1e-6f) {
+        if (c > 0) return vm::Quat{};
+        ax = fabsf(a.x) < 0.9f ? v3cross(a, vm::Vec3{1, 0, 0}) : v3cross(a, vm::Vec3{0, 1, 0});
+    }
+    ax = v3norm(ax);
+    float ang = acosf(c);
+    vm::Quat q = vm::quat_axis(ax.x, ax.y, ax.z, ang), q2 = vm::quat_axis(ax.x, ax.y, ax.z, -ang);
+    return dot(vm::qrot(q, a), b) >= dot(vm::qrot(q2, a), b) ? q : q2;
+}
+// ossa (indici) girate di q attorno a piv: origine e i tre assi
+void bones_rotate(float* B, const int* list, int n, const vm::Vec3& piv, const vm::Quat& q) {
+    for (int i = 0; i < n; i++) {
+        float* o = B + list[i] * 16;
+        vm::Vec3 p = vm::qrot(q, vm::Vec3{o[0] - piv.x, o[1] - piv.y, o[2] - piv.z});
+        o[0] = piv.x + p.x; o[1] = piv.y + p.y; o[2] = piv.z + p.z;
+        for (int r = 0; r < 3; r++) {
+            vm::Vec3 v = vm::qrot(q, vm::Vec3{o[4 + r * 4], o[5 + r * 4], o[6 + r * 4]});
+            o[4 + r * 4] = v.x; o[5 + r * 4] = v.y; o[6 + r * 4] = v.z;
+        }
+    }
+}
+
+// parte di q (0..1): stesso asse, angolo * f
+vm::Quat quat_part(const vm::Quat& q, float f) {
+    float w = (std::max)(-1.0f, (std::min)(1.0f, q.w));
+    float s = sqrtf((std::max)(0.0f, 1 - w * w));
+    if (s < 1e-6f) return vm::Quat{};
+    float ang = 2 * acosf(w);
+    return vm::quat_axis(q.x / s, q.y / s, q.z / s, ang * f);
+}
+// rotazione che porta la terna a (x, y, z) sulla terna b (tutte e due ortonormali)
+vm::Quat quat_frames(const vm::Vec3* a, const vm::Vec3* b) {
+    float R[3][3] = {};
+    for (int k = 0; k < 3; k++) {
+        const float bk[3] = {b[k].x, b[k].y, b[k].z}, ak[3] = {a[k].x, a[k].y, a[k].z};
+        for (int i = 0; i < 3; i++)
+            for (int j = 0; j < 3; j++) R[i][j] += bk[i] * ak[j];
+    }
+    vm::Quat q;
+    float tr = R[0][0] + R[1][1] + R[2][2];
+    if (tr > 0) {
+        float s = sqrtf(tr + 1) * 2;
+        q.w = s / 4; q.x = (R[2][1] - R[1][2]) / s; q.y = (R[0][2] - R[2][0]) / s; q.z = (R[1][0] - R[0][1]) / s;
+    } else if (R[0][0] > R[1][1] && R[0][0] > R[2][2]) {
+        float s = sqrtf(1 + R[0][0] - R[1][1] - R[2][2]) * 2;
+        q.w = (R[2][1] - R[1][2]) / s; q.x = s / 4; q.y = (R[0][1] + R[1][0]) / s; q.z = (R[0][2] + R[2][0]) / s;
+    } else if (R[1][1] > R[2][2]) {
+        float s = sqrtf(1 + R[1][1] - R[0][0] - R[2][2]) * 2;
+        q.w = (R[0][2] - R[2][0]) / s; q.x = (R[0][1] + R[1][0]) / s; q.y = s / 4; q.z = (R[1][2] + R[2][1]) / s;
+    } else {
+        float s = sqrtf(1 + R[2][2] - R[0][0] - R[1][1]) * 2;
+        q.w = (R[1][0] - R[0][1]) / s; q.x = (R[0][2] + R[2][0]) / s; q.y = (R[1][2] + R[2][1]) / s; q.z = s / 4;
+    }
+    float n = sqrtf(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+    if (n < 1e-6f) return vm::Quat{};
+    // il verso: qrot di questa libreria contro la convenzione della matrice (come quat_from_to)
+    vm::Quat r{q.x / n, q.y / n, q.z / n, q.w / n}, c = vm::qconj(r);
+    float e1 = 0, e2 = 0;
+    for (int k = 0; k < 3; k++) { e1 += dot(vm::qrot(r, a[k]), b[k]); e2 += dot(vm::qrot(c, a[k]), b[k]); }
+    return e1 >= e2 ? r : c;
+}
+
+// Ossa di un braccio (indici in USarmyplyr.skd). Gli helper (tipo 5/6 nello skd) il gioco li calcola mescolando le ossa
+// vere: helper della spalla 0,54 della rotazione del braccio (e il secondo a meta' fra quello e il braccio), helper del
+// gomito meta' dell'avambraccio, helper del polso meta' della mano. Girati solo col braccio la manica si strappava alla
+// spalla (prova dell'utente 24/12).
+// mano destra del modello rispetto al controller destro col mitra (MP40, tests\aa_furgone5): valore di base per le mani
+// senza arma prima di averne tenuta una
+struct ArmBones {
+    int clav, upper, fore, hand;
+    int all0, all1;                 // tutte le ossa del braccio (spostate con la spalla)
+    int upper_set[24]; int n_upper; // col braccio
+    int fore_set[24]; int n_fore;   // con l'avambraccio
+    int hand_set[20]; int n_hand;   // con la mano
+    int sh1, sh2, elbow, wrist;     // helper
+};
+static const ArmBones ARM_L = {10, 11, 12, 13, 10, 33,
+    {11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31}, 21,
+    {12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30}, 19,
+    {13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29}, 17, 32, 33, 31, 30};
+static const ArmBones ARM_R = {34, 35, 36, 37, 34, 57,
+    {35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 57}, 21,
+    {36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54}, 19,
+    {37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53}, 17, 55, 56, 57, 54};
+
+vm::Vec3 bone_org(const float* B, int b) { return {B[b * 16], B[b * 16 + 1], B[b * 16 + 2]}; }
+vm::Vec3 bone_axis(const float* B, int b, int r) { return v3norm(vm::Vec3{B[b * 16 + 4 + r * 4], B[b * 16 + 5 + r * 4], B[b * 16 + 6 + r * 4]}); }
+
+// un braccio: spalla in Sd (o dove sta, se sh == nullptr), polso in T, mano con gli assi H (nullptr = come sta).
+// Polso troppo lontano: la spalla gli va incontro (la mano destra resta sull'impugnatura). Ritorna il polso ottenuto.
+// hint: direzione verso cui piegare il gomito (spazio delle ossa); nullptr = come nell'animazione
+vm::Vec3 arm_solve(float* B, const ArmBones& a, const vm::Vec3* sh, vm::Vec3 T, const vm::Vec3* H, const vm::Vec3* hint) {
+    vm::Vec3 S = bone_org(B, a.upper), E0 = bone_org(B, a.fore), W0 = bone_org(B, a.hand);
+    float l1 = v3len(v3sub(E0, S)), l2 = v3len(v3sub(W0, E0));
+    if (l1 < 1e-3f || l2 < 1e-3f) return W0;
+    if (sh) {
+        vm::Vec3 Sd = *sh, d = v3sub(T, Sd);
+        // al massimo il 90% del braccio: piu' disteso il gomito si muove tanto per pochi mm della mano (tremava col braccio
+        // quasi teso, prova dell'utente 24/12); oltre, la spalla va incontro alla mano
+        float reach = (l1 + l2) * 0.90f, dl = v3len(d);
+        if (dl > reach) Sd = v3sub(T, v3scale(d, reach / dl));
+        vm::Vec3 dt = v3sub(Sd, S);
+        for (int b = a.all0; b <= a.all1; b++) { B[b * 16] += dt.x; B[b * 16 + 1] += dt.y; B[b * 16 + 2] += dt.z; }
+        S = Sd; E0 = v3add(E0, dt); W0 = v3add(W0, dt);
+    }
+    vm::Vec3 d = v3sub(T, S);
+    float dist = v3len(d);
+    if (dist < 1e-3f) return W0;
+    vm::Vec3 dir = v3scale(d, 1 / dist);
+    dist = (std::max)(fabsf(l1 - l2) + 0.01f, (std::min)(l1 + l2 - 0.01f, dist));
+    float ca = (std::max)(-1.0f, (std::min)(1.0f, (l1 * l1 + dist * dist - l2 * l2) / (2 * l1 * dist)));
+    // gomito: verso hint (dal corpo e dal controller). Quello dell'animazione e' rigido con l'arma: girando le mani il
+    // gomito girava con loro (prova dell'utente 24/12)
+    vm::Vec3 pole = hint ? *hint : v3sub(E0, S);
+    pole = v3sub(pole, v3scale(dir, dot(pole, dir)));
+    if (v3len(pole) < 1e-3f) { pole = v3sub(E0, S); pole = v3sub(pole, v3scale(dir, dot(pole, dir))); }
+    if (v3len(pole) < 1e-3f) return W0;
+    pole = v3norm(pole);
+    vm::Vec3 E = v3add(S, v3add(v3scale(dir, l1 * ca), v3scale(pole, l1 * sqrtf(1 - ca * ca))));
+    vm::Vec3 W = v3add(S, v3scale(dir, dist));
+    vm::Quat qu = quat_from_to(v3sub(E0, S), v3sub(E, S));
+    bones_rotate(B, a.upper_set, a.n_upper, S, qu);
+    // clavicola: meta' della rotazione del braccio (ferma, col braccio girato molto, come col fucile stretto, i suoi
+    // vertici in cima alla manica restavano indietro: triangolo fuori dalla manica, save dell'utente col pack 24/12,
+    // tests\aa_pack1). Gli helper della spalla come nel gioco fra clavicola e braccio (0,54 e 0,77)
+    static const float cl = (getenv)("PCVR_IK_CL") ? (float)atof((getenv)("PCVR_IK_CL")) : 0.5f;   // (prova)
+    bones_rotate(B, &a.clav, 1, S, quat_part(qu, cl));
+    bones_rotate(B, &a.sh1, 1, S, quat_part(qu, cl + 0.54f * (1 - cl)));
+    bones_rotate(B, &a.sh2, 1, S, quat_part(qu, cl + 0.77f * (1 - cl)));
+    vm::Vec3 E1 = bone_org(B, a.fore), W1 = bone_org(B, a.hand);
+    vm::Quat qf = quat_from_to(v3sub(W1, E1), v3sub(W, E1));
+    bones_rotate(B, a.fore_set, a.n_fore, E1, qf);
+    static const float elb = (getenv)("PCVR_IK_ELB") ? (float)atof((getenv)("PCVR_IK_ELB")) : 0.5f;   // (prova)
+    bones_rotate(B, &a.elbow, 1, E1, quat_part(qf, elb));   // helper del gomito: meta' dell'avambraccio
+    static const bool noh = (getenv)("PCVR_IK_NOHAND") != nullptr;   // (prova) mano non girata
+    if (H && !noh) {
+        vm::Vec3 W2 = bone_org(B, a.hand), cur[3] = {bone_axis(B, a.hand, 0), bone_axis(B, a.hand, 1), bone_axis(B, a.hand, 2)};
+        vm::Quat qh = quat_frames(cur, H);
+        // torsione attorno all'avambraccio: meta' la prende l'avambraccio (la manica gira), come il braccio vero; tutta
+        // sul polso la mano si attorcigliava
+        vm::Vec3 ax = v3norm(v3sub(W2, E1));
+        float tw = qh.x * ax.x + qh.y * ax.y + qh.z * ax.z;
+        vm::Quat tq{ax.x * tw, ax.y * tw, ax.z * tw, qh.w};
+        float tn = sqrtf(tq.x * tq.x + tq.y * tq.y + tq.z * tq.z + tq.w * tq.w);
+        static const bool notw = (getenv)("PCVR_IK_NOTWIST") != nullptr;   // (prova) senza la torsione sull'avambraccio
+        if (tn > 1e-6f && !notw) {
+            tq = vm::Quat{tq.x / tn, tq.y / tn, tq.z / tn, tq.w / tn};
+            bones_rotate(B, &a.fore, 1, E1, quat_part(tq, 0.5f));
+            bones_rotate(B, &a.elbow, 1, E1, quat_part(tq, 0.25f));
+        }
+        bones_rotate(B, a.hand_set, a.n_hand, W2, qh);
+        // helper del polso (anello di pelle dentro la manica): resta con l'avambraccio come nel gioco; girato con la mano
+        // usciva dalla manica (aa_ik7, aa_ik9)
+    }
+    return bone_org(B, a.hand);
+}
+
+// IK delle due braccia ([mohaa] arm_ik): spalle ferme sul corpo (sotto la testa del visore), braccio destro piegato fino
+// alla mano del modello (sull'impugnatura, rigida con l'arma), sinistro fino al controller sinistro con la sua rotazione
+// (speculare della destra rispetto al suo controller), o fino alla mano del modello se stringe il fucile.
+// Ritorna true se il braccio sinistro segue il controller.
+// Dita delle mani libere (utente 25/12): ferme nella posa che hanno col MP40 ("lasciala fissa come e' con l'mp40"),
+// uguali con ogni arma (prima restavano come le metteva l'animazione dell'arma). Ossa 14..28 / 38..52 nello spazio
+// della mano (osso 13 / 37): origine, asse x, asse y (tests\aa_dita1, save The Command Post, PCVR_FINGER_DUMP)
+static const float FING_L[15][9] = {
+    {1.4803f, 1.2811f, -1.6912f, 0.6783f, 0.3030f, -0.6694f, 0.7335f, -0.2270f, 0.6406f},
+    {4.8862f, 2.8023f, -5.0519f, 0.8034f, 0.2552f, -0.5379f, 0.5939f, -0.2796f, 0.7544f},
+    {8.3775f, 3.9115f, -7.3893f, 0.9910f, -0.0091f, 0.1334f, -0.1269f, -0.3785f, 0.9169f},
+    {10.5580f, -0.4966f, -3.2878f, 0.6769f, 0.7303f, -0.0916f, -0.7320f, 0.6810f, 0.0207f},
+    {13.2402f, 2.3973f, -3.6509f, -0.7521f, 0.6587f, 0.0234f, -0.6545f, -0.7506f, 0.0910f},
+    {10.9283f, 4.4222f, -3.5788f, -0.9969f, -0.0080f, 0.0780f, 0.0121f, -0.9986f, 0.0523f},
+    {10.4833f, -0.8377f, -0.2717f, 0.4627f, 0.8713f, -0.1638f, -0.8865f, 0.4545f, -0.0869f},
+    {12.5079f, 2.9748f, -0.9883f, -0.6968f, 0.7047f, -0.1338f, -0.7173f, -0.6849f, 0.1283f},
+    {9.9817f, 5.5295f, -1.4735f, -0.9905f, -0.1353f, 0.0243f, 0.1374f, -0.9733f, 0.1838f},
+    {10.0647f, -0.6534f, 2.0780f, 0.2861f, 0.9329f, -0.2188f, -0.9576f, 0.2705f, -0.0987f},
+    {11.2741f, 3.2905f, 1.1530f, -0.5262f, 0.8217f, -0.2191f, -0.8497f, -0.5180f, 0.0981f},
+    {9.6269f, 5.8627f, 0.4672f, -0.9959f, 0.0740f, -0.0519f, -0.0842f, -0.9685f, 0.2344f},
+    {8.6945f, 0.2111f, 4.1556f, 0.4539f, 0.8590f, -0.2369f, -0.8895f, 0.4208f, -0.1782f},
+    {10.0777f, 2.8291f, 3.4337f, 0.1240f, 0.9510f, -0.2834f, -0.9908f, 0.1033f, -0.0869f},
+    {10.3843f, 5.1806f, 2.7329f, -0.8714f, 0.4535f, -0.1872f, -0.4877f, -0.8422f, 0.2299f},
+};
+static const float FING_R[15][9] = {
+    {1.4803f, 1.2811f, 1.6912f, 0.6817f, 0.6094f, 0.4048f, 0.6714f, -0.3014f, -0.6770f},
+    {4.9031f, 4.3410f, 3.7234f, 0.9312f, 0.3645f, -0.0054f, 0.2201f, -0.5740f, -0.7888f},
+    {8.9496f, 5.9249f, 3.6998f, 0.7001f, -0.2749f, -0.6590f, -0.6522f, -0.6218f, -0.4335f},
+    {10.5580f, -0.4966f, 3.2878f, 0.9867f, 0.0354f, 0.1589f, -0.0185f, 0.9941f, -0.1066f},
+    {14.4676f, -0.3563f, 3.9175f, 0.6564f, 0.7538f, 0.0296f, -0.7368f, 0.6491f, -0.1891f},
+    {16.4855f, 1.9610f, 4.0086f, 0.1877f, 0.9796f, -0.0711f, -0.9688f, 0.1728f, -0.1777f},
+    {10.4833f, -0.8378f, 0.2717f, 0.5325f, 0.8406f, -0.0987f, -0.8431f, 0.5371f, 0.0259f},
+    {12.8135f, 2.8407f, -0.1602f, -0.7521f, 0.6590f, 0.0105f, -0.6548f, -0.7489f, 0.1015f},
+    {10.0870f, 5.2299f, -0.1221f, -0.9967f, 0.0368f, 0.0723f, -0.0316f, -0.9969f, 0.0720f},
+    {10.0646f, -0.6534f, -2.0780f, 0.3683f, 0.9297f, -0.0089f, -0.9247f, 0.3673f, 0.1000f},
+    {11.6216f, 3.2769f, -2.1158f, -0.7590f, 0.6446f, 0.0919f, -0.6440f, -0.7640f, 0.0404f},
+    {9.2457f, 5.2949f, -1.8281f, -0.9924f, 0.0742f, 0.0981f, -0.0766f, -0.9968f, -0.0212f},
+    {8.6945f, 0.2111f, -4.1556f, 0.4023f, 0.9089f, 0.1098f, -0.9084f, 0.3814f, 0.1716f},
+    {9.9206f, 2.9811f, -3.8210f, -0.6519f, 0.7309f, 0.2019f, -0.7497f, -0.6613f, -0.0267f},
+    {8.3085f, 4.7885f, -3.3216f, -0.9636f, 0.2211f, 0.1504f, -0.2418f, -0.9605f, -0.1374f},
+};
+// riscrive l'osso b: origine o e assi a0, a1 (spazio delle ossa); a2 col verso che aveva, righe con la loro lunghezza
+void bone_set(float* B, int b, vm::Vec3 o, vm::Vec3 a0, vm::Vec3 a1) {
+    float* r = B + b * 16;
+    vm::Vec3 c0{r[4], r[5], r[6]}, c1{r[8], r[9], r[10]}, c2{r[12], r[13], r[14]};
+    float sg = dot(v3cross(c0, c1), c2) < 0 ? -1.0f : 1.0f;
+    vm::Vec3 a2 = v3scale(v3cross(a0, a1), sg);
+    float l0 = v3len(c0), l1 = v3len(c1), l2 = v3len(c2);
+    r[0] = o.x; r[1] = o.y; r[2] = o.z;
+    r[4] = a0.x * l0; r[5] = a0.y * l0; r[6] = a0.z * l0;
+    r[8] = a1.x * l1; r[9] = a1.y * l1; r[10] = a1.z * l1;
+    r[12] = a2.x * l2; r[13] = a2.y * l2; r[14] = a2.z * l2;
+}
+void fingers_pose(float* B, int hb) {
+    const float (*T)[9] = hb == 13 ? FING_L : FING_R;
+    vm::Vec3 P = bone_org(B, hb), h0 = bone_axis(B, hb, 0), h1 = bone_axis(B, hb, 1), h2 = bone_axis(B, hb, 2);
+    auto D = [&](float x, float y, float z) { return v3add(v3scale(h0, x), v3add(v3scale(h1, y), v3scale(h2, z))); };
+    for (int k = 0; k < 15; k++) {
+        const float* t = T[k];
+        vm::Vec3 a0 = v3norm(D(t[3], t[4], t[5])), a1 = D(t[6], t[7], t[8]);
+        a1 = v3norm(v3sub(a1, v3scale(a0, dot(a1, a0))));
+        bone_set(B, hb + 1 + k, v3add(P, D(t[0], t[1], t[2])), a0, a1);
+    }
+}
+
+bool arms_ik(float* B) {
+    int why = !C.arm_ik ? 1 : !A.active ? 2 : !g_hand_ok[0] ? 3 : !g_hand_ok[1] ? 4 : !g_have_view ? 5 : mg_mounted() || tank_on() ||
+              g_sh_turret ? 6 : binoc_on() ? 7 : cfg().vr_left_handed ? 8 : AX.frame < g_frame_no - 2 ? 9 : 0;
+    float hq[4], hp[3];
+    if (!why && !st::head_pose(hq, hp)) why = 11;
+    if (why) {
+        static int last = -1;
+        if (why != last && getenv("PCVR_BONE_PROBE")) logf("mohaa: (prova) braccia non piegate: motivo %d", why);
+        last = why;
+        return false;
+    }
+    const bool held = two_hands_held();
+    if (C.arm_shoulder) g_arms_ik_any = g_frame_no;
+    float upm = cfg().vr_units_per_meter;
+    const st::HandInfo& hr = g_hand[1];
+    const st::HandInfo& hl = g_hand[0];
+    vm::Quat qr{hr.q[0], hr.q[1], hr.q[2], hr.q[3]}, ql{hl.q[0], hl.q[1], hl.q[2], hl.q[3]};
+    vm::Vec3 pr{hr.p[0], hr.p[1], hr.p[2]}, pl{hl.p[0], hl.p[1], hl.p[2]};
+    // ossa -> corpo (metri): stessa catena del draw dell'arma (on_eye), poi la scala dell'entita'
+    // WORLD del draw delle braccia = entita' (asse, origine) * vista del fotogramma (tests\aa_tremo3): quella di questo
+    // fotogramma, non quella del draw di prima. Col fotogramma di ritardo la mano sinistra tremava quando il gioco muove
+    // il modello (oscillazione dell'arma girando, passi): save dell'utente 24/12, aa_tremo1 (16,6 cm al caricamento)
+    vm::Mat4 Wc = AX.W;
+    {
+        const float* a = AX.ent_ax;
+        vm::Mat4 E = vm::Mat4::identity();
+        for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) E.m[r][c] = a[r * 3 + c];
+        for (int c = 0; c < 3; c++) E.m[3][c] = a[9 + c];
+        if (fabsf(a[0]) + fabsf(a[1]) + fabsf(a[2]) > 0.5f) Wc = E * g_view;
+    }
+    vm::Mat4 full = Wc * AX.V * weapon_to_hand() * vm::pose_matrix(qr, v3scale(pr, upm));
+    vm::Mat4 inv = affine_inverse(full);
+    const float k = AX.scale;
+    auto to_body = [&](vm::Vec3 b) { return v3scale(xf_point(v3scale(b, k), full), 1 / upm); };
+    auto to_bone = [&](vm::Vec3 m) { return v3scale(xf_point(v3scale(m, upm), inv), 1 / k); };
+    auto dir_body = [&](vm::Vec3 v) { return v3norm(v3sub(xf_point(v, full), xf_point(vm::Vec3{}, full))); };
+    auto dir_bone = [&](vm::Vec3 v) { return v3norm(v3sub(xf_point(v, inv), xf_point(vm::Vec3{}, inv))); };
+    // spalle: sotto la testa, girate con l'imbardata della testa
+    vm::Vec3 f = vm::qrot(vm::Quat{hq[0], hq[1], hq[2], hq[3]}, vm::Vec3{0, 0, 1});
+    f.y = 0;
+    f = v3len(f) > 1e-3f ? v3norm(f) : vm::Vec3{0, 0, 1};
+    vm::Vec3 rt{f.z, 0, -f.x}, head{hp[0], hp[1], hp[2]};
+    auto shoulder = [&](float side) {
+        return v3add(head, v3add(v3scale(rt, side * C.arm_shoulder_w), v3add(vm::Vec3{0, -C.arm_shoulder_drop, 0}, v3scale(f, -C.arm_shoulder_back))));
+    };
+    vm::Vec3 shL = to_bone(shoulder(-1)), shR = to_bone(shoulder(1));
+    // mano destra del modello (prima di cambiare le ossa): posto e assi, nel corpo e rispetto al controller destro
+    vm::Vec3 wr = bone_org(B, 37), Hr[3] = {bone_axis(B, 37, 0), bone_axis(B, 37, 1), bone_axis(B, 37, 2)};
+    vm::Vec3 wl = bone_org(B, 13), Hl[3] = {bone_axis(B, 13, 0), bone_axis(B, 13, 1), bone_axis(B, 13, 2)};
+    vm::Vec3 tl = wl, Hd[3] = {Hl[0], Hl[1], Hl[2]};
+    // mano destra del modello rispetto al controller destro (posto e assi): presi una volta per arma (primi 30
+    // fotogrammi; l'animazione fa oscillare la mano sull'arma, respiro, e la sinistra speculare la copiava tremando).
+    // Senza arma in mano (sul camion di The Command Post, utente 24/12: "le braccia andavano per i fatti loro") la mano
+    // del modello e' dove la mette l'animazione (dietro le spalle): tutte e due le mani vanno ai controller con la presa
+    // dell'ultima arma (o quella misurata col mitra, aa_furgone4)
+    static struct { const void* key = nullptr; int n = 0; vm::Vec3 p{RM_DEF_P}, a[3]{{RM_DEF_A0}, {RM_DEF_A1}, {RM_DEF_A2}}; } RM;
+    // un'arma vera attaccata alle braccia (nel fotogramma prima: le ossa si cambiano prima del suo draw). g_noweapon sul
+    // camion diceva arma (aa_furgone7)
+    const bool armed = g_frame_no - g_fp_weapon_frame <= 3;
+    vm::Quat cr = vm::qconj(qr);
+    if (armed) {
+        const void* key = g_cur_grip ? (const void*)g_cur_grip : (const void*)g_weapon_tex_last;
+        if (key != RM.key) { RM.key = key; RM.n = 0; }
+        if (RM.n < 30) {
+            RM.n++;
+            RM.p = vm::qrot(cr, v3sub(to_body(wr), pr));
+            for (int i = 0; i < 3; i++) RM.a[i] = vm::qrot(cr, dir_body(Hr[i]));
+            if (RM.n == 30 && getenv("PCVR_FINGER_DUMP")) {   // (prova) dita nello spazio della mano: per la posa fissa
+                for (int hb : {13, 37})
+                    for (int i = hb + 1; i <= hb + 15; i++) {
+                        vm::Vec3 o = v3sub(bone_org(B, i), bone_org(B, hb)), h0 = bone_axis(B, hb, 0), h1 = bone_axis(B, hb, 1), h2 = bone_axis(B, hb, 2);
+                        vm::Vec3 a0 = bone_axis(B, i, 0), a1 = bone_axis(B, i, 1);
+                        logf("mohaa: (prova) dito %d: %.4f %.4f %.4f / %.4f %.4f %.4f / %.4f %.4f %.4f", i, dot(o, h0), dot(o, h1), dot(o, h2),
+                             dot(a0, h0), dot(a0, h1), dot(a0, h2), dot(a1, h0), dot(a1, h1), dot(a1, h2));
+                    }
+            }
+            if (RM.n == 30 && getenv("PCVR_BONE_PROBE"))
+                logf("mohaa: (prova) mano destra rispetto al controller: %.4f %.4f %.4f, assi %.4f %.4f %.4f / %.4f %.4f %.4f / %.4f %.4f %.4f",
+                     RM.p.x, RM.p.y, RM.p.z, RM.a[0].x, RM.a[0].y, RM.a[0].z, RM.a[1].x, RM.a[1].y, RM.a[1].z, RM.a[2].x, RM.a[2].y, RM.a[2].z);
+        }
+    } else {
+        RM.key = nullptr;
+        wr = to_bone(v3add(pr, vm::qrot(qr, RM.p)));
+        for (int i = 0; i < 3; i++) Hr[i] = dir_bone(vm::qrot(qr, RM.a[i]));
+    }
+    // anche col fucile stretto: la mano dell'animazione e' fatta per i modelli originali, con quelli del pack 2x cadeva
+    // fuori dall'impugnatura (save dell'utente 24/12, Thompson, tests\aa_pack1); a due mani la canna passa dalla mano
+    // sinistra, quindi la mano al controller sta dove si stringe, con ogni modello
+    {
+        // sinistra: speculare della destra (piano x del controller); l'asse z delle ossa sinistre e' rovesciato rispetto
+        // alle destre (dita in USarmyplyr.skd: z opposte)
+        // la sinistra libera e' girata sempre come col mitra (RM_DEF, aa_furgone5), non come la destra dell'arma in mano:
+        // col Thompson (save dell'utente, Die Sturmgewehr) posa e torsione del braccio erano brutte, col MP40 no
+        static const vm::Vec3 LP{RM_DEF_P}, LA[3] = {{RM_DEF_A0}, {RM_DEF_A1}, {RM_DEF_A2}};
+        vm::Vec3 lp = LP;
+        lp.x = -lp.x;
+        vm::Vec3 tlb = v3add(pl, vm::qrot(ql, lp));
+        // fucile stretto: la presa dell'animazione (assi della mano, distanza dall'asse della canna) fatta scorrere lungo la
+        // canna disegnata fino all'altezza del controller sinistro. L'animazione e' fatta per i modelli originali: con
+        // quelli del pack 2x la mano cadeva fuori dall'impugnatura (Thompson, tests\aa_pack1); al solo controller restava
+        // aperta di lato alla canna (aa_pack8/9)
+        const float* pmv = g_cur_grip && (g_cur_grip->pm[0] || g_cur_grip->pm[1] || g_cur_grip->pm[2]) ? g_cur_grip->pm
+                           : g_cur_auto ? g_cur_auto->pm : nullptr;
+        bool slid = false;
+        if (held && pmv && g_have_wpn_W && g_frame_no - g_wpn_W_frame <= 3) {
+            vm::Mat4 M = (g_wpn_W * g_wpn_V) * weapon_to_hand();
+            vm::Vec3 ax{M.m[0][0], M.m[0][1], M.m[0][2]};
+            if (v3len(ax) > 1e-6f) {
+                vm::Vec3 bd = vm::qrot(qr, v3norm(ax));
+                vm::Vec3 wb = to_body(wl);
+                // non oltre la bocca (3 cm prima) ne' piu' di 15 cm indietro: Sten corto, mano davanti alla canna (sh_ik1)
+                vm::Vec3 mz = v3add(pr, vm::qrot(qr, v3scale(xf_point(vm::Vec3{pmv[0], pmv[1], pmv[2]}, M), 1 / upm)));
+                float along = dot(v3sub(pl, wb), bd), lim = dot(v3sub(mz, wb), bd) - 0.03f;
+                along = (std::max)(-0.15f, lim > -0.15f ? (std::min)(along, lim) : along);
+                tlb = v3add(wb, v3scale(bd, along));
+                for (int i = 0; i < 3; i++) Hd[i] = Hl[i];
+                slid = true;
+            }
+        }
+        if (slid) { tl = to_bone(tlb); goto left_done; }
+        tl = to_bone(tlb);
+        for (int i = 0; i < 3; i++) {
+            vm::Vec3 la = LA[i];
+            la.x = -la.x;
+            vm::Vec3 bd = vm::qrot(ql, la);
+            if (i == 2) bd = v3scale(bd, -1);
+            Hd[i] = dir_bone(bd);
+        }
+    }
+left_done:
+    // gomito: in basso, un po' in fuori e dietro la mano (lungo il controller)
+    auto hint = [&](float side, const vm::Quat& q) {
+        vm::Vec3 cf = vm::qrot(q, vm::Vec3{0, 0, 1});
+        return dir_bone(v3add(v3add(v3scale(rt, side * 0.5f), vm::Vec3{0, -1, 0}), v3scale(cf, -0.6f)));
+    };
+    vm::Vec3 hR = hint(1, qr), hL = hint(-1, ql);
+    // dita delle mani libere nella posa del MP40: la sinistra se non stringe il fucile, la destra senza arma
+    if (!held) fingers_pose(B, 13);
+    if (!armed) fingers_pose(B, 37);
+    AX.tgt_body = to_body(tl); AX.tgt_frame = g_frame_no;
+    vm::Vec3 gotR = arm_solve(B, ARM_R, C.arm_shoulder ? &shR : nullptr, wr, Hr, &hR);
+    vm::Vec3 gotL = arm_solve(B, ARM_L, C.arm_shoulder ? &shL : nullptr, tl, Hd, &hL);
+    static int said = 0;
+    if (said++ < 3 || (getenv("PCVR_BONE_PROBE") && g_frame_no % 60 == 0)) {
+        vm::Vec3 a = bone_axis(B, 13, 0);
+        logf("mohaa: braccia sulle spalle: sinistro %s, polso voluto %.1f %.1f %.1f ottenuto %.1f %.1f %.1f (asse x della mano "
+             "%.2f su %.2f); destro polso voluto %.1f %.1f %.1f ottenuto %.1f %.1f %.1f; spalle sx %.1f %.1f %.1f dx %.1f %.1f %.1f (scala %.3f); "
+             "arma %d, polso destro nel corpo %.2f %.2f %.2f (controller %.2f %.2f %.2f)",
+             held ? "sul fucile" : "al controller", tl.x, tl.y, tl.z, gotL.x, gotL.y, gotL.z, dot(a, Hd[0]), 1.0f, wr.x, wr.y, wr.z,
+             gotR.x, gotR.y, gotR.z, shL.x, shL.y, shL.z, shR.x, shR.y, shR.z, k, armed ? 1 : 0, to_body(wr).x, to_body(wr).y,
+             to_body(wr).z, pr.x, pr.y, pr.z);
+    }
+    return !held;
+}
+
+void bone_probe() {
+    static const char* ev = (getenv)("PCVR_BONE_PROBE");
+    if ((!ev && !C.arm_ik) || !eng::X || !eng::cur_entity || eng::cur_entity != eng::X->cur_entity) return;
+    static int done = -1;
+    if (done == g_frame_no) return;
+    done = g_frame_no;
+    AX.B = nullptr;
+    const int mode = ev ? atoi(ev) : 0;
+    static int said = 0;
+    __try {
+        const BYTE* base = *(const BYTE* const*)eng::X->ent_base;
+        if (!base) return;
+        const BYTE* arms = nullptr;
+        int ai = -1;
+        for (int i = 0; i < 64 && !arms; i++) {
+            const BYTE* e = base + i * 0x1B8;
+            uint32_t fx = *(const uint32_t*)(e + 4);
+            int par = *(const int*)(e + 0x1C);
+            if ((fx & 4) && (fx & 0x01000000) && par == 1023) { arms = e; ai = i; }
+        }
+        if (!arms) return;
+        int bs = *(const int*)(arms + 0x184);
+        if (bs < 0 || bs > 20000 - 58) return;
+        const BYTE* tiki = *(const BYTE* const*)(arms + 0x180);
+        if (!tiki || *(const short*)(tiki + 0x3C) != 58) return;   // non lo scheletro delle braccia del soldato
+        float sc = *(const float*)(arms + 0x11C) * *(const float*)(tiki + 0x14);
+        // ossa calcolate dal renderer: AA 0xAABCD8, Spearhead 0xC511B8 (stesso codice: [entita'+0x184] << 6 + base, in SH
+        // a 0x4B7FFB / 0x4B91E9; stesso modello USarmyplyr.skd a 58 ossa)
+        float* B = (float*)(uintptr_t)((eng::is_spearhead() ? 0xC511B8 : 0xAABCD8) + 64 * bs);
+        memcpy(AX.ent_ax, arms + 0x20, 9 * 4);
+        memcpy(AX.ent_ax + 9, arms + 0x48, 3 * 4);
+        AX.B = B;
+        AX.scale = sc > 1e-4f ? sc : 1.0f;
+        AX.bone_frame = g_frame_no;
+        auto org = [&](int b) { return vm::Vec3{B[b * 16], B[b * 16 + 1], B[b * 16 + 2]}; };
+        if (ev && (g_frame_no % 60 == 0 || said < 2)) {
+            said++;
+            vm::Vec3 a = org(11), b = org(12), c = org(13), ra = org(35), rb = org(36), rc = org(37), tw = org(53);
+            logf("mohaa: (prova) ossa delle braccia: entita' %d, primo osso %d, scala %.3f; sinistra spalla %.1f %.1f %.1f gomito %.1f %.1f %.1f "
+                 "mano %.1f %.1f %.1f; destra spalla %.1f %.1f %.1f gomito %.1f %.1f %.1f mano %.1f %.1f %.1f, tag arma %.1f %.1f %.1f",
+                 ai, bs, sc, a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z, ra.x, ra.y, ra.z, rb.x, rb.y, rb.z, rc.x, rc.y, rc.z, tw.x, tw.y, tw.z);
+        }
+        if (mode == 2 || mode == 3) {
+            // avambraccio (2 sinistro, 3 destro) e tutto quello che ci sta attaccato girati attorno al gomito
+            const int k0 = mode == 2 ? 12 : 36;
+            vm::Vec3 piv = org(k0);
+            vm::Vec3 ax = v3norm(vm::Vec3{B[k0 * 16 + 12], B[k0 * 16 + 13], B[k0 * 16 + 14]});
+            int list[19];
+            for (int i = 0; i < 19; i++) list[i] = k0 + i;
+            bones_rotate(B, list, 19, piv, vm::quat_axis(ax.x, ax.y, ax.z, 60.0f / DEG));
+        } else if (arms_ik(B)) {
+            g_arm_ik_frame = g_frame_no;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+// draw delle braccia: la loro trasformazione serve all'IK del fotogramma dopo; con PCVR_BONE_PROBE si controlla anche
+// la scala fra ossa e vertici (vertice della mano piu' vicino all'osso 13, con e senza la scala dell'entita')
+void arms_draw_seen(const DrawInfo& d) {
+    if (!d.dev || AX.frame == g_frame_no) return;
+    D3DMATRIX w;
+    d.dev->GetTransform(D3DTS_WORLD, &w);
+    AX.W = vm::Mat4::from(&w._11);
+    AX.V = vm::Mat4::from(&g_draw_view._11);
+    static const bool la = (getenv)("PCVR_IK_LOGALL") != nullptr;
+    if (la && AX.tgt_frame == g_frame_no && AX.B && AX.bone_frame == g_frame_no && g_hand_ok[1]) {
+        // (prova) polso sinistro com'e' disegnato (matrici di questo draw) contro quello voluto
+        float upm = cfg().vr_units_per_meter;
+        const st::HandInfo& hr = g_hand[1];
+        vm::Mat4 full = AX.W * AX.V * weapon_to_hand() * vm::pose_matrix(vm::Quat{hr.q[0], hr.q[1], hr.q[2], hr.q[3]},
+                                                                          vm::Vec3{hr.p[0] * upm, hr.p[1] * upm, hr.p[2] * upm});
+        vm::Mat4 old = AX.Wp * AX.Vp * weapon_to_hand() * vm::pose_matrix(vm::Quat{hr.q[0], hr.q[1], hr.q[2], hr.q[3]},
+                                                                          vm::Vec3{hr.p[0] * upm, hr.p[1] * upm, hr.p[2] * upm});
+        vm::Vec3 b13{AX.B[13 * 16] * AX.scale, AX.B[13 * 16 + 1] * AX.scale, AX.B[13 * 16 + 2] * AX.scale};
+        vm::Vec3 dw = v3scale(xf_point(b13, full), 1 / upm), dp = v3scale(xf_point(b13, old), 1 / upm);
+        logf("mohaa: (prova) polso sinistro: voluto %.3f %.3f %.3f, disegnato %.3f %.3f %.3f (scarto %.1f cm; con le matrici "
+             "del fotogramma prima %.1f cm), mano destra %.4f %.4f %.4f %.4f", AX.tgt_body.x, AX.tgt_body.y, AX.tgt_body.z, dw.x, dw.y, dw.z,
+             v3len(v3sub(dw, AX.tgt_body)) * 100, v3len(v3sub(dp, AX.tgt_body)) * 100, hr.q[0], hr.q[1], hr.q[2], hr.q[3]);
+    }
+    if (la && g_frame_no % 30 == 0) {
+        const float* a = AX.ent_ax;
+        logf("mohaa: (prova) braccia: WORLD %.3f %.3f %.3f / %.3f %.3f %.3f / %.3f %.3f %.3f / %.1f %.1f %.1f; entita' %.3f %.3f %.3f / "
+             "%.3f %.3f %.3f / %.3f %.3f %.3f / %.1f %.1f %.1f", AX.W.m[0][0], AX.W.m[0][1], AX.W.m[0][2], AX.W.m[1][0], AX.W.m[1][1],
+             AX.W.m[1][2], AX.W.m[2][0], AX.W.m[2][1], AX.W.m[2][2], AX.W.m[3][0], AX.W.m[3][1], AX.W.m[3][2], a[0], a[1], a[2], a[3], a[4],
+             a[5], a[6], a[7], a[8], a[9], a[10], a[11]);
+    }
+    if (la && g_frame_no % 30 == 0) {
+        const float* a = AX.ent_ax;
+        vm::Mat4 E = vm::Mat4::identity();
+        for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) E.m[r][c] = a[r * 3 + c];
+        for (int c = 0; c < 3; c++) E.m[3][c] = a[9 + c];
+        vm::Mat4 M = affine_inverse(E) * AX.W, G = g_view;
+        logf("mohaa: (prova) braccia: inv(entita')*WORLD %.3f %.3f %.3f / %.3f %.3f %.3f / %.3f %.3f %.3f / %.1f %.1f %.1f; g_view %.3f %.3f %.3f / "
+             "%.3f %.3f %.3f / %.3f %.3f %.3f / %.1f %.1f %.1f", M.m[0][0], M.m[0][1], M.m[0][2], M.m[1][0], M.m[1][1], M.m[1][2], M.m[2][0],
+             M.m[2][1], M.m[2][2], M.m[3][0], M.m[3][1], M.m[3][2], G.m[0][0], G.m[0][1], G.m[0][2], G.m[1][0], G.m[1][1], G.m[1][2],
+             G.m[2][0], G.m[2][1], G.m[2][2], G.m[3][0], G.m[3][1], G.m[3][2]);
+    }
+    AX.Wp = AX.W; AX.Vp = AX.V;
+    AX.frame = g_frame_no;
+    static const bool ev = (getenv)("PCVR_BONE_PROBE") != nullptr;
+    if (!ev || g_frame_no % 60 || !AX.B || AX.bone_frame != g_frame_no || !pcvr::gl_last_positions) return;
+    const float (*xyz)[3] = nullptr;
+    int n = pcvr::gl_last_positions(&xyz);
+    if (n < 100 || !xyz) return;
+    vm::Vec3 h{AX.B[13 * 16], AX.B[13 * 16 + 1], AX.B[13 * 16 + 2]};
+    float m1 = 1e9f, ms = 1e9f;
+    for (int i = 0; i < n; i++) {
+        vm::Vec3 v{xyz[i][0], xyz[i][1], xyz[i][2]};
+        m1 = (std::min)(m1, v3len(v3sub(v, h)));
+        ms = (std::min)(ms, v3len(v3sub(v, v3scale(h, AX.scale))));
+    }
+    logf("mohaa: (prova) braccia: %u vertici, vertice piu' vicino all'osso della mano sinistra %.2f (con la scala %.3f: %.2f)",
+         d.verts, m1, AX.scale, ms);
+}
+
 // (prova, PCVR_ENT_PROBE=1) entita' che il renderer sta disegnando (AA; Spearhead 0x16785A4, base 0x1678240): backEnd.currentEntity 0x137F5B0 =
 // &refdef.entities[n] (0x1B8 byte l'una, base in 0x137F260), scritto in RB_RenderDrawSurfList (0x499694) prima di
 // R_RotateForEntity (0x49B2D0); +4 renderfx (4 = RF_DEPTHHACK). 0x13E3A70 e' l'analogo per i modelli statici (0x2F4 byte)
@@ -7144,9 +7775,122 @@ void pistol_hide_left_arm(const DrawInfo& d) {
     vb->Release();
 }
 
+// Mani e maniche con le texture originali del gioco (Pak2) anche col pack 2x (utente 25/12: "senza mod e' molto
+// meglio"). Il pack ha solo texture (nessun modello): quelle di mani e maniche sono il doppio. Una texture usata dal
+// modello delle braccia si riconosce confrontandola, ridotta, con le originali (textures/models/human/ con hand o
+// sleeve nel nome); se e' piu' grande di quella che le somiglia di piu' si disegna l'originale al suo posto.
+bool tga_decode(const std::vector<uint8_t>& d, int& w, int& h, std::vector<uint32_t>& out);
+struct OrigTex { std::string name; int w = 0, h = 0; std::vector<uint32_t> px; IDirect3DTexture9* tex = nullptr; };
+struct ArmTexSwap {
+    bool loaded = false;
+    std::vector<OrigTex> orig;
+    std::vector<std::pair<IDirect3DBaseTexture9*, int>> seen;   // texture del gioco -> originale (-1 nessuna)
+    IDirect3DBaseTexture9* saved = nullptr;
+    bool set = false;
+} ATX;
+
+void atx_load() {
+    ATX.loaded = true;
+    std::vector<std::string> fs;
+    pk3::list_files("textures/models/human/", ".tga", fs);
+    for (const auto& f : fs) {
+        if (f.find("hand") == std::string::npos && f.find("sleeve") == std::string::npos) continue;
+        std::vector<uint8_t> d;
+        OrigTex o;
+        if (!pk3::read_file_base(f.c_str(), d) || !tga_decode(d, o.w, o.h, o.px)) continue;
+        o.name = f;
+        ATX.orig.push_back(std::move(o));
+    }
+    logf("mohaa: mani e maniche: %d texture originali lette", (int)ATX.orig.size());
+}
+
+int atx_match(IDirect3DDevice9* dev, IDirect3DBaseTexture9* bt) {
+    if (bt->GetType() != D3DRTYPE_TEXTURE) return -1;
+    IDirect3DTexture9* t = (IDirect3DTexture9*)bt;
+    D3DSURFACE_DESC sd;
+    if (FAILED(t->GetLevelDesc(0, &sd))) return -1;
+    if (sd.Format != D3DFMT_A8R8G8B8 && sd.Format != D3DFMT_X8R8G8B8) {
+        logf("mohaa: mani e maniche: texture %ux%u formato %d non confrontabile", sd.Width, sd.Height, (int)sd.Format);
+        return -1;
+    }
+    D3DLOCKED_RECT lr;
+    if (FAILED(t->LockRect(0, &lr, nullptr, D3DLOCK_READONLY))) return -1;
+    int best = -1;
+    float bd = 1e9f;
+    for (int k = 0; k < (int)ATX.orig.size(); k++) {
+        const OrigTex& o = ATX.orig[k];
+        if ((int)sd.Width * o.h != (int)sd.Height * o.w) continue;   // stesse proporzioni
+        float sum = 0;
+        int n = 0;
+        for (int y = 0; y < 32; y++)
+            for (int x = 0; x < 32; x++) {
+                int ox = (x * 2 + 1) * o.w / 64, oy = (y * 2 + 1) * o.h / 64;
+                int gx = (x * 2 + 1) * (int)sd.Width / 64, gy = (y * 2 + 1) * (int)sd.Height / 64;
+                uint32_t a = o.px[(size_t)oy * o.w + ox];
+                uint32_t b = ((const uint32_t*)((const BYTE*)lr.pBits + (size_t)gy * lr.Pitch))[gx];
+                for (int c = 0; c < 24; c += 8) sum += (float)abs((int)((a >> c) & 255) - (int)((b >> c) & 255));
+                n += 3;
+            }
+        float m = sum / n;
+        if (m < bd) { bd = m; best = k; }
+    }
+    t->UnlockRect(0);
+    if (best < 0) return -1;
+    OrigTex& o = ATX.orig[best];
+    bool use = bd < 40 && (int)sd.Width > o.w;
+    logf("mohaa: mani e maniche: texture %ux%u del modello delle braccia somiglia a %s (%dx%d, scarto medio %.1f): %s",
+         sd.Width, sd.Height, o.name.c_str(), o.w, o.h, bd, use ? "si usa l'originale" : "lasciata");
+    if (!use) return -1;
+    if (!o.tex) {
+        if (FAILED(dev->CreateTexture(o.w, o.h, 0, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &o.tex, nullptr))) { o.tex = nullptr; return -1; }
+        std::vector<uint32_t> cur = o.px;
+        int w = o.w, h = o.h;
+        for (DWORD lv = 0; lv < o.tex->GetLevelCount(); lv++) {
+            D3DLOCKED_RECT r;
+            if (SUCCEEDED(o.tex->LockRect(lv, &r, nullptr, 0))) {
+                for (int y = 0; y < h; y++) memcpy((BYTE*)r.pBits + (size_t)y * r.Pitch, &cur[(size_t)y * w], (size_t)w * 4);
+                o.tex->UnlockRect(lv);
+            }
+            int nw = (std::max)(1, w / 2), nh = (std::max)(1, h / 2);
+            std::vector<uint32_t> nx((size_t)nw * nh);
+            for (int y = 0; y < nh; y++)
+                for (int x = 0; x < nw; x++) {
+                    uint32_t acc[4] = {};
+                    for (int j = 0; j < 4; j++) {
+                        int sx = (std::min)(w - 1, x * 2 + (j & 1)), sy = (std::min)(h - 1, y * 2 + (j >> 1));
+                        uint32_t v = cur[(size_t)sy * w + sx];
+                        for (int c = 0; c < 4; c++) acc[c] += (v >> (8 * c)) & 255;
+                    }
+                    nx[(size_t)y * nw + x] = (acc[0] / 4) | (acc[1] / 4) << 8 | (acc[2] / 4) << 16 | (acc[3] / 4) << 24;
+                }
+            cur.swap(nx); w = nw; h = nh;
+        }
+    }
+    return best;
+}
+
+void arm_tex_swap(const DrawInfo& d) {
+    if (ATX.set) return;
+    IDirect3DBaseTexture9* bt = nullptr;
+    if (FAILED(d.dev->GetTexture(0, &bt)) || !bt) return;
+    int idx = -2;
+    for (auto& s : ATX.seen) if (s.first == bt) { idx = s.second; break; }
+    if (idx == -2) {
+        if (fp_entity_kind() != 1 || ATX.seen.size() > 64) { bt->Release(); return; }   // solo dal modello delle braccia
+        if (!ATX.loaded) atx_load();
+        idx = ATX.orig.empty() ? -1 : atx_match(d.dev, bt);
+        ATX.seen.push_back({bt, idx});
+    }
+    if (idx < 0 || !ATX.orig[idx].tex) { bt->Release(); return; }
+    ATX.saved = bt;   // riferimento tenuto fino a after_eyes
+    d.dev->SetTexture(0, ATX.orig[idx].tex);
+    ATX.set = true;
+}
+
 void on_eye(const DrawInfo& d, const EyeInfo& e) {
+    if (g_kind == Kind::Weapon && C.arms_orig_tex) arm_tex_swap(d);
     if (g_kind == Kind::Weapon && C.pistol_hide_left && (d.verts == 722 || d.verts == 216) && !mg_mounted() &&
-        pistol_in_hand_now())
+        pistol_in_hand_now() && g_arm_ik_frame != g_frame_no)   // col braccio piegato verso il controller lo si vede
         pistol_hide_left_arm(d);
     if (g_kind == Kind::World) { L.world_q = e.proj[10]; L.world_r = e.proj[14]; L.have_qr = true; }
     if (g_kind == Kind::Weapon && e.eye == 0 && C.crosshair == "laser" && A.active) {
@@ -7234,8 +7978,16 @@ void on_eye(const DrawInfo& d, const EyeInfo& e) {
         }
         vm::Mat4 hand = vm::pose_matrix(hq, vm::Vec3{h.p[0] * upm, h.p[1] * upm, h.p[2] * upm});
         vm::Mat4 bi = rigid_inverse(body_full(g_view));
-        vm::Mat4 v = gv * flip * g * tilt * lh_mirror() * hand * bi * vm::Mat4::from(e.eye_view);
+        vm::Mat4 v = gv * flip * g * tilt * lh_mirror() * grenade_hand_fix() * hand * bi * vm::Mat4::from(e.eye_view);
         d.dev->SetTransform(D3DTS_VIEW, (const D3DMATRIX*)v.m);
+        // maniche con l'IK: il modello le ha solo dalla parte che la telecamera vede nella posa del gioco; con le braccia
+        // in altre pose si vedeva il bordo aperto come un lembo (save dell'utente col pack 24/12, tests\aa_pack6): si
+        // disegnano da tutte e due le parti
+        if (d.verts == 216 && g_arms_ik_any == g_frame_no && !g_lh_cull_set) {
+            d.dev->GetRenderState(D3DRS_CULLMODE, &g_lh_cull_save);
+            d.dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+            g_lh_cull_set = true;
+        }
         if (cfg().vr_left_handed && !g_lh_cull_set) {   // a specchio i triangoli girano al contrario
             d.dev->GetRenderState(D3DRS_CULLMODE, &g_lh_cull_save);
             if (g_lh_cull_save != D3DCULL_NONE)
@@ -7246,6 +7998,7 @@ void on_eye(const DrawInfo& d, const EyeInfo& e) {
 }
 
 void after_eyes(const DrawInfo& d) {
+    if (ATX.set) { d.dev->SetTexture(0, ATX.saved); ATX.saved->Release(); ATX.saved = nullptr; ATX.set = false; }
     if (g_lh_cull_set) { d.dev->SetRenderState(D3DRS_CULLMODE, g_lh_cull_save); g_lh_cull_set = false; }
     if (AS.set) {
         d.dev->SetRenderState(D3DRS_CLIPPLANEENABLE, AS.en_save);
@@ -9749,10 +10502,84 @@ void draw_gasmask(IDirect3DDevice9* dev, int eye, const float proj[16]) {
     sb->Release();
 }
 
+// (prova, controller_marker = 1) crocetta nel punto del controller destro (posa del controller che usa la mod): x rosso
+// (destra), y verde (su), z blu (avanti), 6 cm l'uno, piu' una pallina bianca nell'origine; sopra a tutto (anche alla mano)
+// per vedere con lo screenshot del tasto Create dove sta la mano del gioco rispetto al controller vero (utente 25/12)
+void draw_ctrl_marker(IDirect3DDevice9* dev, const float view[16], const float proj[16]) {
+    if (!C.ctrl_marker || !g_hand_ok[1]) return;
+    const st::HandInfo& h = g_hand[1];
+    float upm = cfg().vr_units_per_meter;
+    vm::Quat q{h.q[0], h.q[1], h.q[2], h.q[3]};
+    vm::Vec3 c{h.p[0] * upm, h.p[1] * upm, h.p[2] * upm};
+    const float* M = view;
+    vm::Vec3 ep{-(M[12] * M[0] + M[13] * M[1] + M[14] * M[2]), -(M[12] * M[4] + M[13] * M[5] + M[14] * M[6]),
+                -(M[12] * M[8] + M[13] * M[9] + M[14] * M[10])};
+    vm::Vec3 ex{M[0], M[4], M[8]}, ey{M[1], M[5], M[9]};
+    struct V { float x, y, z; DWORD col; };
+    V v[3 * 6 + 2 * 12 * 3];
+    int n = 0;
+    const vm::Vec3 ax[3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    const DWORD col[3] = {0xFFFF2020, 0xFF20FF20, 0xFF4080FF};
+    for (int i = 0; i < 3; i++) {
+        vm::Vec3 b = v3add(c, v3scale(vm::qrot(q, ax[i]), 0.06f * upm));
+        vm::Vec3 side = v3cross(v3sub(b, c), v3sub(c, ep));
+        float sl = v3len(side);
+        if (sl < 1e-6f) continue;
+        side = v3scale(side, 0.002f * upm / sl);
+        V a0{c.x - side.x, c.y - side.y, c.z - side.z, col[i]}, a1{c.x + side.x, c.y + side.y, c.z + side.z, col[i]};
+        V b0{b.x - side.x, b.y - side.y, b.z - side.z, col[i]}, b1{b.x + side.x, b.y + side.y, b.z + side.z, col[i]};
+        v[n++] = a0; v[n++] = a1; v[n++] = b0; v[n++] = a1; v[n++] = b1; v[n++] = b0;
+    }
+    const float s = 0.006f * upm;
+    for (int b = 0; b < 2; b++) {   // pallina bianca: punto del controller (mira); gialla: palmo (posa grip)
+        vm::Vec3 o = c;
+        if (b == 1) {
+            if (!h.grip_ok) break;
+            o = v3add(c, v3scale(vm::qrot(q, vm::Vec3{h.gp[0], h.gp[1], h.gp[2]}), upm));
+        }
+        DWORD cl = b ? 0xFFFFE020 : 0xFFFFFFFF;
+        for (int i = 0; i < 12; i++) {
+            float a0 = 6.2831853f * i / 12, a1 = 6.2831853f * (i + 1) / 12;
+            auto Q = [&](float x, float y) { return V{o.x + (ex.x * x + ey.x * y) * s, o.y + (ex.y * x + ey.y * y) * s, o.z + (ex.z * x + ey.z * y) * s, cl}; };
+            v[n++] = Q(0, 0); v[n++] = Q(cosf(a0), sinf(a0)); v[n++] = Q(cosf(a1), sinf(a1));
+        }
+    }
+    IDirect3DStateBlock9* sb = nullptr;
+    if (FAILED(dev->CreateStateBlock(D3DSBT_ALL, &sb))) return;
+    D3DMATRIX I = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    dev->SetTransform(D3DTS_WORLD, &I);
+    dev->SetTransform(D3DTS_VIEW, (const D3DMATRIX*)view);
+    dev->SetTransform(D3DTS_PROJECTION, (const D3DMATRIX*)proj);
+    dev->SetVertexShader(nullptr);
+    dev->SetPixelShader(nullptr);
+    dev->SetFVF(D3DFVF_XYZ | D3DFVF_DIFFUSE);
+    dev->SetTexture(0, nullptr);
+    dev->SetTexture(1, nullptr);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+    dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+    dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CLIPPING, TRUE);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+    pcvr::raw_draw_up(dev, D3DPT_TRIANGLELIST, n / 3, v, sizeof(V));
+    sb->Apply();
+    sb->Release();
+}
+
 void draw_eye_extras_inner(IDirect3DDevice9* dev, int eye, const float view[16], const float proj[16]);
 void draw_eye_extras(IDirect3DDevice9* dev, int eye, const float view[16], const float proj[16]) {
     draw_eye_extras_inner(dev, eye, view, proj);
     draw_gasmask(dev, eye, proj);   // davanti a tutto
+    draw_ctrl_marker(dev, view, proj);
 }
 void draw_eye_extras_inner(IDirect3DDevice9* dev, int eye, const float view[16], const float proj[16]) {
     draw_binoc(dev, eye, view, proj);

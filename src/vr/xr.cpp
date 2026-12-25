@@ -165,6 +165,8 @@ public:
     struct Input {
         bool ok = false;
         XrActionSet set = XR_NULL_HANDLE;
+        XrAction grip = XR_NULL_HANDLE;   // posa del palmo (per mettere le mani del gioco dove sono quelle vere)
+        XrSpace grip_space[2] = {XR_NULL_HANDLE, XR_NULL_HANDLE};
         XrAction aim = XR_NULL_HANDLE, stick = XR_NULL_HANDLE, trigger = XR_NULL_HANDLE, squeeze = XR_NULL_HANDLE;
         XrAction primary = XR_NULL_HANDLE, secondary = XR_NULL_HANDLE, stick_click = XR_NULL_HANDLE, menu = XR_NULL_HANDLE;
         XrAction haptic = XR_NULL_HANDLE;   // vibrazione (uscita)
@@ -358,6 +360,7 @@ public:
         in.hand[0] = path("/user/hand/left");
         in.hand[1] = path("/user/hand/right");
         in.aim = make_action(XR_ACTION_TYPE_POSE_INPUT, "mira", "Mira (mano)");
+        in.grip = make_action(XR_ACTION_TYPE_POSE_INPUT, "palmo", "Palmo (mano)");
         in.stick = make_action(XR_ACTION_TYPE_VECTOR2F_INPUT, "levetta", "Levetta");
         in.trigger = make_action(XR_ACTION_TYPE_FLOAT_INPUT, "grilletto", "Grilletto");
         in.squeeze = make_action(XR_ACTION_TYPE_FLOAT_INPUT, "impugnatura", "Impugnatura");
@@ -370,6 +373,7 @@ public:
             for (const char* h : {"l/", "r/"}) {
                 std::string H = h;
                 v.push_back({in.aim, H + "aim/pose"});
+                v.push_back({in.grip, H + "grip/pose"});
                 v.push_back({in.haptic, H + "output/haptic"});
                 v.push_back({in.trigger, H + trig});
                 if (sq) v.push_back({in.squeeze, H + sq});
@@ -390,7 +394,7 @@ public:
         suggest("/interaction_profiles/htc/vive_controller", both({{in.menu, "l/menu/click"}, {in.secondary, "r/menu/click"}},
             "trigger/value", "squeeze/click", "trackpad"));
         suggest("/interaction_profiles/khr/simple_controller", {
-            {in.aim, "l/aim/pose"}, {in.aim, "r/aim/pose"}, {in.trigger, "l/select/click"}, {in.trigger, "r/select/click"},
+            {in.aim, "l/aim/pose"}, {in.aim, "r/aim/pose"}, {in.grip, "l/grip/pose"}, {in.grip, "r/grip/pose"}, {in.trigger, "l/select/click"}, {in.trigger, "r/select/click"},
             {in.menu, "l/menu/click"}, {in.secondary, "r/menu/click"}, {in.haptic, "l/output/haptic"}, {in.haptic, "r/output/haptic"}});
         for (int h = 0; h < 2; h++) {
             XrActionSpaceCreateInfo asi{XR_TYPE_ACTION_SPACE_CREATE_INFO};
@@ -398,6 +402,8 @@ public:
             asi.subactionPath = in.hand[h];
             asi.poseInActionSpace.orientation.w = 1;
             check(p_xrCreateActionSpace(sess, &asi, &in.aim_space[h]), "xrCreateActionSpace");
+            asi.action = in.grip;
+            check(p_xrCreateActionSpace(sess, &asi, &in.grip_space[h]), "xrCreateActionSpace (palmo)");
         }
         XrSessionActionSetsAttachInfo at{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
         at.countActionSets = 1;
@@ -462,6 +468,17 @@ public:
                 o.active = true;
                 o.q = vm::from_xr_q(loc.pose.orientation.x, loc.pose.orientation.y, loc.pose.orientation.z, loc.pose.orientation.w);
                 o.p = vm::from_xr(loc.pose.position.x, loc.pose.position.y, loc.pose.position.z);
+                // palmo rispetto alla mira (spazio del controller)
+                XrSpaceLocation gl{XR_TYPE_SPACE_LOCATION};
+                if (in.grip_space[h] && XR_SUCCEEDED(p_xrLocateSpace(in.grip_space[h], in.aim_space[h], display_time, &gl)) &&
+                    (gl.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT)) {
+                    o.grip_ok = true;
+                    o.gp = vm::from_xr(gl.pose.position.x, gl.pose.position.y, gl.pose.position.z);
+                    static int said[2] = {};
+                    if (said[h]++ == 200)
+                        logf("openxr: mano %s: palmo (grip) rispetto alla mira %.3f %.3f %.3f m (x destra, y su, z avanti)",
+                             h ? "destra" : "sinistra", o.gp.x, o.gp.y, o.gp.z);
+                }
             }
             XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
             gi.action = in.stick;

@@ -235,6 +235,19 @@ bool read_file(const char* name, std::vector<uint8_t>& out) {
     return false;
 }
 
+bool read_file_base(const char* name, std::vector<uint8_t>& out) {
+    std::lock_guard<std::recursive_mutex> lk(g_pk3_mtx);
+    static std::vector<std::string> paks = pak_paths();
+    std::string want = lower(name);
+    for (const auto& p : paks) {
+        if (lower(p.substr(p.find_last_of("\\/") + 1)).compare(0, 3, "pak") != 0) continue;
+        bool found = false;
+        if (from_pak(p, want, out, found)) return true;
+        if (found) return false;
+    }
+    return false;
+}
+
 // nomi dei file nei pak che iniziano con prefix e finiscono con ext (minuscoli, senza ripetizioni)
 void list_files(const char* prefix, const char* ext, std::vector<std::string>& out) {
     std::lock_guard<std::recursive_mutex> lk(g_pk3_mtx);

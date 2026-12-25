@@ -45,6 +45,7 @@ struct HandInfo {
     float q[4] = {0, 0, 0, 1}, p[3] = {0, 0, 0};
     float stick_x = 0, stick_y = 0, trigger = 0, squeeze = 0;
     bool primary = false, secondary = false, stick_click = false, menu = false;
+    bool grip_ok = false; float gp[3] = {0, 0, 0};   // palmo (posa grip) rispetto al controller (posa di mira), metri, z avanti
 };
 bool hand(int h, HandInfo& out);
 // il runtime VR ha chiesto di chiudere (SteamVR chiuso): il gioco dovrebbe uscire da solo, pulito

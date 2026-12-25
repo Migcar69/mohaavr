@@ -6,8 +6,27 @@ every frame in true stereoscopic 3D for the headset. Look wherever you like, aim
 rifles with both hands, throw grenades with your arm, steer mounted guns with your hands, look through the sniper
 scope and the binoculars, walk around your room. Missions, enemies, damage and rules are the original game's.
 
-**Version 0.8.3**: the whole single-player campaign can be played from start to finish, but some things are still
+**Version 0.8.4**: the whole single-player campaign can be played from start to finish, but some things are still
 rough. Feedback is welcome in the [Issues](../../issues).
+
+### What's new in 0.8.4
+
+- **Arms that follow your hands**: the game's own arms now reach your controllers. Shoulders stay on your body,
+  elbows bend, and each hand turns with its controller. VR option *Arms*: *follow your hands* (default) or *fixed to
+  the weapon* (as before, `[mohaa] arm_ik = 0`). The free left hand always keeps the same relaxed pose, whatever
+  the weapon. With a rifle or SMG held in both hands, the left hand grips the barrel where your left controller is.
+- **Grenades held in your fist**: before, the game held them palm up below the controller. Now the grenade sits in
+  your hand, on the palm of your real hand (the controller's grip pose), and the stick grenade is held by its
+  handle.
+- **With the 2x Remaster texture pack** the hands and sleeves use the game's original textures (`[mohaa]
+  arms_orig_tex = 1`; 0 = the pack's), and the left hand no longer slips off the grip of the pack's weapons.
+- **VR options open with a long press of the left stick click** (no grip needed any more). Rows are chosen with the
+  stick only (pointing with the hand no longer changes the row). *Crosshair* is now laser / dot / none.
+- **Shots go where the laser points** also when you stand in some trigger areas of the maps (in Escape from
+  Trondheim the bullet came from the eyes and missed the laser dot).
+- **Sniper scope in fog**: the image in the scope is no longer wrong or black on foggy maps.
+- The left hand should no longer tremble when the weapon moves (walking, turning), and the arms no longer fly off on the
+  truck ride of The Command Post.
 
 ### What's new in 0.8.3
 
@@ -99,8 +118,7 @@ tests the frame rate was the same. To remove it, delete `main\zzzz_2xp1.pk3`.
 | Mounted guns | two yellow cubes appear by the handles: put your hands in them and squeeze both grips to take the gun; steer it with your hands, open both hands to let go |
 | Tank | right hand: turret and cannon; left stick: drive and turn the tank. The controller buzzes when the cannon has reloaded |
 | Left stick | walk and strafe towards where you look (pushed a little: walk, quietly; fully: run) |
-| Left stick click | short: game menu (ESC); held: laser and dot off / on |
-| Left stick click + left grip, held | VR options |
+| Left stick click | short: game menu (ESC); held: VR options |
 | Right stick left / right | snap turn 30° (in the VR options: 45°, smooth or none) |
 | Right stick up (held) | quick weapon selection: a polygon with your weapons appears in front of your hand; put your hand on one and release the stick |
 | Right stick down | previous weapon |
@@ -119,7 +137,8 @@ pointer, the right trigger clicks, A = Enter, B or Menu = ESC.
 
 ## VR options
 
-Hold the left stick click together with the left grip. Changes are saved in `pcvr.ini`.
+Hold the left stick click. Stick up / down: choose a row; A, trigger or stick left / right: change it; B: close.
+Changes are saved in `pcvr.ini`.
 
 | Option | Choices |
 |---|---|
@@ -127,12 +146,13 @@ Hold the left stick click together with the left grip. Changes are saved in `pcv
 | Left-handed: sticks | move left, turn right / swapped |
 | Left-handed: A/B/X/Y buttons | not swapped / swapped |
 | Right stick turning | snap 30° / snap 45° / smooth / off |
-| Crosshair | laser / dot / the game's / none |
+| Crosshair | laser / dot / none |
 | HUD (health, ammo, compass) | panel in front / on the left hand / on the right hand |
 | Headset brightness (gamma) | 1.0 ... 1.8 |
 | Left stick moves towards | head / left hand / weapon |
 | Room-scale walking | on / off |
 | Rifles and SMGs | **2 hands**: with one hand only the barrel sinks; **1/2 hands**: they stay level with one hand too |
+| Arms | follow your hands / fixed to the weapon |
 | Reload | automatic (an empty magazine reloads by itself) / manual (only with X) |
 | Throw grenades with your arm | on / off |
 | Mounted guns with your hands | on / off |
@@ -145,10 +165,11 @@ m/s for the pistol whip, 0 = off), `[mohaa] gasmask_fov` (size of the gas mask l
 (degrees of hand tremor ignored while aiming, 0 = off), `[mohaa] weapon_pitch_down` (how many degrees the weapons
 point down from the controller, default 20), `[comandi] run_threshold` (how far the stick must go to run).
 
-## Known limits of version 0.8.3
+## Known limits of version 0.8.4
 
 - Only tested with PS VR2 through SteamVR.
-- In left-handed mode the game's arm model is mirrored too.
+- In left-handed mode the game's arm model is mirrored too, and the arms stay fixed to the weapon (they do not
+  follow your hands).
 - The game runs in a window on the desktop, which also shows the 3D world (handy for recording videos).
 - Air bubbles in the water of Omaha Beach look out of place in VR (more with the 2x Remaster pack than without).
 

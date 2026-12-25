@@ -55,6 +55,7 @@ struct State {
     Target2D xv[2];
     IDirect3DSurface9* xv_ds[2] = {};
     int xv_n = 0;                    // in questo fotogramma (0 = nessuna)
+    int xv_frames = 0;               // fotogrammi con la vista in piu' (prova PCVR_XV_OCC)
     float xv_tan = 0.1f;
     Mat4 xv_view[2], xv_total[2];    // corpo -> telecamera della vista; telecamera del gioco -> vista (B * V)
     IDirect3DQuery9* flush_query = nullptr;
@@ -297,6 +298,7 @@ void begin_extra_view(IDirect3DDevice9* dev) {
     }
     S.xv_tan = v.tan_half;
     S.xv_n = n;
+    S.xv_frames++;
 }
 
 // prova (PCVR_PROF_LOG, lamiere che tremolano a 42 fps, utente 22/12): dove va il tempo di un fotogramma
@@ -551,7 +553,24 @@ void draw_eyes_fixed(IDirect3DDevice9* dev, const game::DrawInfo& di, const std:
         memcpy(ei.proj, p2.m, sizeof(ei.proj));
         game::on_eye(di, ei);
         set_target(dev, S.xv[i].surf, S.xv_ds[i], vp, S.xv[i].w, S.xv[i].h, 0);
+        static const bool xnofog = getenv("PCVR_XV_NOFOG") != nullptr;   // prova: nebbia spenta nel mirino
+        DWORD xfog = 0;
+        if (xnofog) { dev->GetRenderState(D3DRS_FOGENABLE, &xfog); dev->SetRenderState(D3DRS_FOGENABLE, FALSE); }
+        static const bool xocc = getenv("PCVR_XV_OCC") != nullptr;   // prova: pixel scritti nel mirino da ogni draw
+        IDirect3DQuery9* oq = nullptr;
+        if (xocc && S.xv_frames == 600 && SUCCEEDED(dev->CreateQuery(D3DQUERYTYPE_OCCLUSION, &oq))) oq->Issue(D3DISSUE_BEGIN);
         redraw();
+        if (oq) {
+            oq->Issue(D3DISSUE_END);
+            DWORD px = 0;
+            while (oq->GetData(&px, sizeof px, D3DGETDATA_FLUSH) == S_FALSE) {}
+            oq->Release();
+            DWORD zf = 0, ze = 0, zw = 0, fe = 0;
+            dev->GetRenderState(D3DRS_ZFUNC, &zf); dev->GetRenderState(D3DRS_ZENABLE, &ze);
+            dev->GetRenderState(D3DRS_ZWRITEENABLE, &zw); dev->GetRenderState(D3DRS_FOGENABLE, &fe);
+            if (px) logf("vr: (prova) mirino: draw %d (%u vertici): %lu pixel, z %lu/%lu/%lu, nebbia %lu, vp z %.2f-%.2f", di.index, di.verts, px, ze, zw, zf, fe, vp.MinZ, vp.MaxZ);
+        }
+        if (xnofog) dev->SetRenderState(D3DRS_FOGENABLE, xfog);
     }
     dev->SetTransform(D3DTS_VIEW, &view);
     dev->SetTransform(D3DTS_PROJECTION, &proj);
@@ -962,6 +981,8 @@ static bool hand_phys(int h, HandInfo& out) {
     if (S.test_hand[h]) {
         st = S.test_hands[h];
         st.p.x -= S.shift_acc.x; st.p.z -= S.shift_acc.z;   // come le mani vere dopo shift_reference
+        static const char* gt = getenv("PCVR_GRIP_TEST");   // (prova) palmo finto "x y z" rispetto alla mira
+        if (gt && sscanf(gt, "%f %f %f", &st.gp.x, &st.gp.y, &st.gp.z) == 3) st.grip_ok = true;
     } else {
         if (!S.backend || !S.have_ref || !S.have_hands) return false;
         st = S.hands[h];
@@ -975,6 +996,7 @@ static bool hand_phys(int h, HandInfo& out) {
     out.p[0] = st.p.x; out.p[1] = st.p.y; out.p[2] = st.p.z;
     out.stick_x = st.stick_x; out.stick_y = st.stick_y; out.trigger = st.trigger; out.squeeze = st.squeeze;
     out.primary = st.primary; out.secondary = st.secondary; out.stick_click = st.stick_click; out.menu = st.menu;
+    out.grip_ok = st.grip_ok; out.gp[0] = st.gp.x; out.gp[1] = st.gp.y; out.gp[2] = st.gp.z;
     return true;
 }
 
@@ -1011,6 +1033,10 @@ void on_clear(IDirect3DDevice9* dev, DWORD count, const D3DRECT*, DWORD flags, D
     game::on_clear(flags);
     clear_target(dev, S.both.surf, S.both_ds, flags, color, z, stencil);
     if (flags & D3DCLEAR_TARGET) clear_target(dev, S.bg.surf, nullptr, D3DCLEAR_TARGET, color, 1.0f, 0);
+    // anche le viste in piu' (mirino), col colore del gioco: con la nebbia (Spearhead, mappe innevate) dove non c'e'
+    // geometria lo sfondo e' il colore della nebbia del Clear, e il mirino lo aveva nero (save dell'utente 24/12,
+    // tests\sh_nero1)
+    for (int i = 0; i < S.xv_n; i++) clear_target(dev, S.xv[i].surf, S.xv_ds[i], flags, color, z, stencil);
 }
 
 static bool on_draw_impl(IDirect3DDevice9* dev, const capture::DrawCall& dc, const std::function<HRESULT()>& redraw);
