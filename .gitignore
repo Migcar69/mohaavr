@@ -4,6 +4,8 @@
 *.sav
 *.ssv
 main/
+# the mod's own files for the game folder (calibration script), not the game:
+!gamefiles/main/
 save/
 
 # --- build output ---

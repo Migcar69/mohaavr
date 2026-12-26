@@ -18,7 +18,9 @@ if (Test-Path $out) { Remove-Item -Recurse -Force $out }
 New-Item -ItemType Directory -Force "$out\licenses" | Out-Null
 
 Copy-Item build\bin\opengl32.dll, build\bin\openxr_loader.dll, pcvr.ini, README.md, LICENSE $out
-Copy-Item "Play in VR.bat", "Play on PC.bat" $out
+Copy-Item "Play in VR.bat", "Play on PC.bat", "Calibrate weapons in VR.bat" $out
+New-Item -ItemType Directory -Force "$out\main\pcvr" | Out-Null
+Copy-Item gamefiles\main\pcvr\calib.scr "$out\main\pcvr"   # game-folder files of the mod (main\ is ignored by git)
 Copy-Item third_party\QindieGL\LICENSE "$out\licenses\QindieGL-LICENSE-GPLv3.txt"
 Copy-Item third_party\openxr\LICENSE "$out\licenses\OpenXR-loader-LICENSE.txt"
 

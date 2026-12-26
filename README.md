@@ -6,8 +6,18 @@ every frame in true stereoscopic 3D for the headset. Look wherever you like, aim
 rifles with both hands, throw grenades with your arm, steer mounted guns with your hands, look through the sniper
 scope and the binoculars, walk around your room. Missions, enemies, damage and rules are the original game's.
 
-**Version 0.8.4**: the whole single-player campaign can be played from start to finish, but some things are still
+**Version 0.8.5**: the whole single-player campaign can be played from start to finish, but some things are still
 rough. Feedback is welcome in the [Issues](../../issues).
+
+### What's new in 0.8.5
+
+- **Weapon calibration session**: run **`Calibrate weapons in VR.bat`**. The mod loads the training map, gives you
+  every weapon, opens all the shooting ranges and puts you at the pistol range, facing the targets. There you can
+  move and turn the weapon in your hand and move and tilt the laser, weapon by weapon, and check the result on the
+  targets straight away. See [Weapon calibration](#weapon-calibration) below.
+- Calibrations are stored per weapon **model** (the model file in your hand plus its shape), so they follow the
+  weapons you actually have: weapon mods get their own calibration and never take the one of the original weapon.
+- Safer reading of the game's memory: some unusual items could make the mod read invalid memory.
 
 ### What's new in 0.8.4
 
@@ -81,7 +91,8 @@ rough. Feedback is welcome in the [Issues](../../issues).
    a clean installation.
 3. Start SteamVR, turn on the headset and both controllers, then run **`Play in VR.bat`**.
 
-`Play on PC.bat` starts the same game on the monitor, without VR. To remove the mod, delete `opengl32.dll` from the
+`Play on PC.bat` starts the same game on the monitor, without VR. `Calibrate weapons in VR.bat` starts the weapon
+calibration session (see below). To remove the mod, delete `opengl32.dll` from the
 game folder. Settings are in `pcvr.ini` (its comments are in Italian; the main options are listed below); the log
 is `pcvr.log`.
 
@@ -165,7 +176,32 @@ m/s for the pistol whip, 0 = off), `[mohaa] gasmask_fov` (size of the gas mask l
 (degrees of hand tremor ignored while aiming, 0 = off), `[mohaa] weapon_pitch_down` (how many degrees the weapons
 point down from the controller, default 20), `[comandi] run_threshold` (how far the stick must go to run).
 
-## Known limits of version 0.8.4
+## Weapon calibration
+
+Run `Calibrate weapons in VR.bat` (it needs the `main\pcvr\calib.scr` file of the zip, extracted into the game
+folder). A panel above your left hand shows the weapon you are holding and six items:
+
+| Item | Right stick left / right | Right stick up / down |
+|---|---|---|
+| Weapon position | side | height |
+| Weapon position | roll | forward / back |
+| Weapon angle | horizontal | vertical |
+| Laser start | side | height |
+| Laser start | - | forward / back |
+| Laser angle | horizontal | vertical |
+
+- **A / B**: next / previous item. **Right stick**: adjust (gently for small steps). **Right stick click**: reset the
+  item.
+- **X held**: the weapon polygon with all your weapons; move your hand onto one and release X to take it.
+- **Y**: hide / show the panel. Left grip + Y does nothing here (it would load the quick save).
+- Values are saved in `pcvr.ini` (`[mohaa] wadj_<weapon>`, `ladj_<weapon>`) when you release the stick, and they
+  apply everywhere in the game. With `[mohaa] calib_save = 0` nothing is written (try only).
+- Each time you start the session, the current calibration lines are copied to
+  `calibrazioni_backup\calibrazione_<date>_<time>.txt` next to `pcvr.ini`: copy them back into `[mohaa]` to undo.
+- The session turns cheats on to load the map (`spdevmap training`), and the game makes its usual automatic save of
+  the training map in your save folder.
+
+## Known limits of version 0.8.5
 
 - Only tested with PS VR2 through SteamVR.
 - In left-handed mode the game's arm model is mirrored too, and the arms stay fixed to the weapon (they do not

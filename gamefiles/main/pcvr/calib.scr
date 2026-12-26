@@ -1,0 +1,31 @@
+// Medal of Honor: Allied Assault VR mod: weapon calibration session (started by the mod with "testthread pcvr/calib.scr main").
+// Opens all the doors of the training shooting ranges and takes the player to the pistol range counter.
+main:
+	$door_2 unlock
+	$door_3 unlock
+	$door_4a unlock
+	$door_5a unlock
+	$door_6a unlock
+	$door_7a unlock
+	$door_8a unlock
+	$exit_door unlock
+	$door_2 wait -1
+	$door_2 open $player
+	$door_3 wait -1
+	$door_3 open $player
+	$door_4a wait -1
+	$door_4a open $player
+	$door_5a wait -1
+	$door_5a open $player
+	$door_6a wait -1
+	$door_6a open $player
+	$door_7a wait -1
+	$door_7a open $player
+	$door_8a wait -1
+	$door_8a open $player
+	$exit_door wait -1
+	$exit_door open $player
+	$player.origin = ( 2377 -2576 -330 )
+	$player.angles = ( 0 90 0 )
+	println ("PCVR calib: doors open, player at " + $player.origin)
+end

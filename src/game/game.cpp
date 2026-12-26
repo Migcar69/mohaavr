@@ -82,6 +82,17 @@ int g_fp_weapon_frame = -100;          // ultimo fotogramma con un'arma vera att
 int g_arms_ik_any = -1;               // fotogramma in cui l'IK ha piegato le braccia (spalle sul corpo: manica non nascosta)
 int g_arm_ik_frame = -1;              // fotogramma in cui il braccio sinistro e' stato piegato verso il controller
 void inv_names_probe();
+void inv_bad_probe();
+void veh_health_watch();
+bool g_calib_panel = true;      // pannello della calibrazione visibile (Y lo accende e spegne)
+bool g_calib_stick = false;     // levetta destra presa dalla calibrazione in questo fotogramma (niente rotazione)
+ULONGLONG g_calib_loaded = 0;   // livello caricato nella sessione di calibrazione (per i comandi qualche secondo dopo)
+bool mem_readable(const void* p, size_t n);
+struct InvOffs;
+const InvOffs& inv_offs();
+uintptr_t inv_globals();
+int inv_raw(const BYTE* out[64], const BYTE** act);
+bool game_cstr(const BYTE* e, int off, char* b, int n);
 bool pistol_in_hand_now();
 bool wheel_update(bool grip);
 void wheel_close(const char* why);
@@ -171,10 +182,14 @@ struct Cfg {
     bool weapon_bob = false;             // oscillazione dell'arma camminando (vm_sway_*, vm_offset_vel_*): false = tolta
     float sleeve_hide = 25.0f;           // arma puntata in giu' di piu' di tanti gradi: manica nascosta (0 = mai)
     bool laser_adjust = false;           // sessione di regolazione: levetta destra su/giu' = laser piu' su/giu' (parallelo)
+    bool calib_save = true;              // la calibrazione scrive i valori in pcvr.ini (utente 26/12: "attiva il salvataggio
+                                         // delle calibrazioni"); calib_save = 0: solo in memoria fino all'uscita (prova)
+    bool calib = false;                  // calibrazione delle armi (PCVR_CALIB=1 dal .bat, o calib = 1): posizione e rotazioni dell'arma, partenza e inclinazioni del laser
     bool mg_hands = true;                // mitragliatrici fisse: cubi gialli delle maniglie, si sale/scende e si mira con le mani
     float mg_zone[4] = {0.80f, 0.10f, -0.05f, 0.12f}; // maniglie: dietro il perno, di lato, in su, lato del cubo (metri)
     float mg_laser[2] = {0.0f, 0.10f};   // laser della mitragliatrice: avanti e in su dal perno (metri)
-    bool mg_jeep_stick = false;          // .30 della jeep: l'anello attorno a te gira con la levetta sinistra (false: col visore)
+    bool mg_jeep_stick = false;
+    bool mg_jeep_rifle = false;          // .30 della jeep come un fucile (modo facile, l'utente 25/12): niente postazione          // .30 della jeep: l'anello attorno a te gira con la levetta sinistra (false: col visore)
     float mg_jeep_speed = 90;            // gradi al secondo con la levetta sinistra tutta spinta
     bool recenter_on_load = true;        // ricentro quando compare un livello o un salvataggio caricato
     bool sprites = true;                 // billboard (alberi lontani) girati verso la testa invece che verso la vista del gioco
@@ -668,6 +683,7 @@ struct Aim {
     float hand_pitch_dbg = 0;     // (prova) beccheggio voluto dalla mano prima dell'inversione del cannone
 } A;
 bool mg_mounted();   // sulla mitragliatrice fissa (sotto)
+bool mg_cine();      // ... del mezzo, durante una scena con un'altra telecamera
 bool tank_on();      // alla guida del carro armato (sotto)
 extern bool g_sh_turret; // Spearhead: seduti su un'arma fissa di un mezzo (cannone antiaereo di t1l1)
 void tank_reset();
@@ -855,6 +871,20 @@ void eye_shift(float pitch, float& fwd, float& up) {
 // dallo spazio della telecamera del gioco allo spazio del corpo, con lo spostamento degli occhi del modello tolto
 vm::Mat4 body_full(const vm::Mat4& view) {
     vm::Mat4 b = body_from_view(view);
+    // scena con un'altra telecamera da saliti sulla jeep (collinetta di t2l2: il camion visto dal basso che salta dal
+    // burrone, telecamera a 60 gradi verso l'alto): anche il beccheggio della telecamera del gioco davanti a te
+    // (l'utente 25/12: "il gioco direziona lo sguardo del giocatore dove dovrebbe guardare"); occhi sulla telecamera
+    if (mg_cine()) {
+        ViewAxes a = axes_of(view);
+        float y = A.body_yaw * RAD, p = a.pitch * RAD;
+        vm::Vec3 fb{cosf(p) * cosf(y), cosf(p) * sinf(y), -sinf(p)}, rb{sinf(y), -cosf(y), 0};
+        vm::Vec3 ub{sinf(p) * cosf(y), sinf(p) * sinf(y), cosf(p)};
+        const vm::Vec3* ca[3] = {&a.r, &a.u, &a.f};
+        const vm::Vec3* ba[3] = {&rb, &ub, &fb};
+        for (int i = 0; i < 3; i++)
+            for (int j = 0; j < 3; j++) b.m[i][j] = dot(*ca[i], *ba[j]);
+        return b;
+    }
     // sulla mitragliatrice la telecamera gira attorno al perno (niente spostamento degli occhi del modello) e il corpo
     // e' spostato in modo che le maniglie restino nelle mani al momento della salita
     if (mg_mounted()) { mg_body_offset(b, view); return b; }
@@ -1190,6 +1220,8 @@ void load_cfg() {
     C.roomscale = ini_f("mohaa", "roomscale", C.roomscale ? 1.0f : 0.0f) != 0;
     C.use_touch_reach = ini_f("mohaa", "use_touch_reach", C.use_touch_reach);
     C.laser_adjust = ini("laser_adjust", "0") != "0";
+    C.calib_save = ini("calib_save", "1") != "0";
+    C.calib = ini("calib", "0") != "0" || ((getenv)("PCVR_CALIB") && (getenv)("PCVR_CALIB")[0] == '1');
     C.mg_hands = ini("mg_hands", "1") != "0";
     {
         std::string z = ini("mg_zone", "");
@@ -1198,6 +1230,7 @@ void load_cfg() {
         if (!z.empty()) sscanf_s(z.c_str(), "%f %f", &C.mg_laser[0], &C.mg_laser[1]);
     }
     C.mg_jeep_stick = ini("mg_jeep_turn", "visore") == "levetta";
+    C.mg_jeep_rifle = ini("mg_jeep_mode", "postazione") == "fucile";
     C.mg_jeep_speed = ini_f("mohaa", "mg_jeep_turn_speed", C.mg_jeep_speed);
     C.barrel_rest = ini("barrel_rest", "1") != "0";
     C.trigger_hold = ini("trigger_hold", "1") != "0";
@@ -1583,6 +1616,8 @@ bool two_hands_held();
 bool scope_weapon();
 bool grenade_in_hand();
 void laser_adjust_update(float stick_y, float dt);
+void calib_update(const st::HandInfo& r, float dt);
+void calib_draw(IDirect3DDevice9* dev, const float view[16], const float proj[16]);
 void mg_controls(bool* in);
 vm::Vec3 world_to_body(const vm::Vec3& w);
 extern bool g_vehicle;
@@ -1737,12 +1772,22 @@ int g_cam_settle = 0, g_cam_stable = 0;
 float g_cam_settle_yaw = 0;
 float g_pause_body = 0;           // imbardata del corpo all'entrata in pausa / menu
 bool g_pause_have_body = false;
+int g_mg_kick = 0;                // postazione della jeep: fotogrammi dall'ultimo scatto dell'arma dato dal gioco (0 = nessuno di recente)
+float g_mg_ep = 0, g_mg_ey = 0;   // postazione della jeep (Spearhead): vista - mira delle mani nel sistema della jeep, ogni fotogramma
+bool g_mg_have_e = false;
+const BYTE* g_vt_ent = nullptr;   // la mitragliatrice del mezzo su cui siamo (anche nel modo fucile)
+float g_vt_jang[3] = {};          // e gli angoli della jeep (beccheggio, imbardata, rollio)
+bool g_vt_have_jang = false;
+bool g_vt_cine = false;           // modo fucile: scena con un'altra telecamera (telecamera lontana dall'arma)
 void veh_turret_check() {
     bool on = false;
+    g_vt_ent = nullptr;
+    g_vt_have_jang = false;
     HMODULE gm = GetModuleHandleA("gamex86.dll");
+    const bool shg = eng::is_spearhead();
     if (gm && g_have_view) {
-        uintptr_t vvt = (uintptr_t)gm + 0x1A27E8;
-        const BYTE* gl = (const BYTE*)gm + 0x215718;
+        uintptr_t vvt = (uintptr_t)gm + (shg ? 0x1CFBF0 : 0x1A27E8);
+        const BYTE* gl = (const BYTE*)gm + (shg ? 0x250370 : 0x215718);
         __try {
             const BYTE* ge = *(const BYTE* const*)(gl + 0x90);
             int sz = *(const int*)(gl + 0x94), n = *(const int*)(gl + 0x98);
@@ -1750,8 +1795,20 @@ void veh_turret_check() {
                 const BYTE* pl = *(const BYTE* const*)(ge + 0x308);
                 for (int i = 1; i < n && pl; i++) {
                     const BYTE* e = *(const BYTE* const*)(ge + (size_t)i * sz + 0x308);
-                    if (e && *(const uintptr_t*)e == vvt && *(const BYTE* const*)(e + 0x3F0) == pl) {
+                    if (e && *(const uintptr_t*)e == vvt && *(const BYTE* const*)(e + (shg ? 0x418 : 0x3F0)) == pl) {
                         on = true;
+                        g_vt_ent = e;
+                        if (shg && C.mg_jeep_rifle) {   // come MG.cine della postazione (collinetta di t2l2)
+                            const float* o = (const float*)(e + 0x14);
+                            vm::Vec3 cc = cam_pos(g_view);
+                            g_vt_cine = v3len(vm::Vec3{cc.x - o[0], cc.y - o[1], cc.z - o[2]}) > 200;
+                        }
+                        if (const BYTE* vh = *(const BYTE* const*)(e + (shg ? 0x8DC : 0x7AC))) {
+                            const float* an = (const float*)(vh + 0x20);
+                            if (std::isfinite(an[0]) && std::isfinite(an[1]) && std::isfinite(an[2])) {
+                                g_vt_jang[0] = an[0]; g_vt_jang[1] = an[1]; g_vt_jang[2] = an[2]; g_vt_have_jang = true;
+                            }
+                        }
                         static int nl = 0, nf = 0;
                         if (getenv("PCVR_VT_LOG") && *getenv("PCVR_VT_LOG") == '2' && nf++ < 400) {
                             const float* f = (const float*)e;
@@ -1762,6 +1819,8 @@ void veh_turret_check() {
                         }
                         if (getenv("PCVR_VT_LOG") && nl++ % 45 == 0) {
                             const float* f = (const float*)e;
+                            vm::Vec3 cc = cam_pos(g_view);
+                            logf("mohaa: (vt) telecamera - arma %.1f %.1f %.1f", cc.x - f[0x14 / 4], cc.y - f[0x18 / 4], cc.z - f[0x1C / 4]);
                             logf("mohaa: (vt) origine %.1f %.1f %.1f angoli %.1f %.1f %.1f; 68C %.1f %.1f 698 %.1f %.1f; "
                                  "limiti %.1f %.1f centro %.1f +-%.1f; vista %.1f",
                                  f[0x14 / 4], f[0x18 / 4], f[0x1C / 4], f[0x20 / 4], f[0x24 / 4], f[0x28 / 4],
@@ -1770,7 +1829,7 @@ void veh_turret_check() {
                             {
                                 // (prova) puntatori a entita' (il mezzo?) e i loro angoli; campi 0x71C..0x75C
                                 char b[1200]; int k = 0;
-                                for (int j = 0x300; j < 0x7EC && k < 1000; j += 4) {
+                                for (int j = 0x300; j < (shg ? 0x964 : 0x7EC) && k < 1000; j += 4) {
                                     const BYTE* q = *(const BYTE* const*)(e + j);
                                     if (!q || q == pl) continue;
                                     for (int m = 1; m < n; m++)
@@ -1785,9 +1844,9 @@ void veh_turret_check() {
                                 for (int j = 0x71C; j < 0x7D0; j += 4) k += sprintf(b + k, " %X=%.2f", j, *(const float*)(e + j));
                                 logf("mohaa: (vt) 71C..:%s", b);
                             }
-                            if (nl == 1) {
-                                char b[1200]; int k = 0;
-                                for (int j = 0x6A0; j < 0x7EC && k < 1100; j += 4) {
+                            if (nl == 1 || getenv("PCVR_VT_LOG")[0] == '4') {
+                                char b[2400]; int k = 0;
+                                for (int j = 0x6A0; j < (shg ? 0x964 : 0x7EC) && k < 2300; j += 4) {
                                     float x = *(const float*)(e + j);
                                     if (fabsf(x) > 0.01f && fabsf(x) < 100000) k += sprintf(b + k, " %X=%.1f", j, x);
                                 }
@@ -1803,6 +1862,26 @@ void veh_turret_check() {
     if (on != g_veh_turret)
         logf("mohaa: %s", on ? "sulla mitragliatrice di un mezzo (jeep): passi veri spenti, si va col mezzo"
                              : "lasciata la mitragliatrice del mezzo: passi veri di nuovo accesi");
+    if (!on || !C.mg_jeep_rifle || !shg) g_vt_cine = false;
+    // modo fucile: all'inizio della scena ti si gira verso la telecamera del gioco (come per la postazione; l'utente
+    // 25/12: "quando inizia la scena di 5 secondi la telecamera non punta verso la collina"); durante la scena anche il
+    // suo beccheggio davanti a te (body_full)
+    // (anche se la scena c'e' gia' al caricamento dell'autosave: il giro appena il corpo e' pronto)
+    static bool was_cine = false, turned = false;
+    if (!g_vt_cine) turned = false;
+    if (g_vt_cine != was_cine || (g_vt_cine && !turned)) {
+        float hq[4], hp[3];
+        if (g_vt_cine && A.init && g_have_view && st::head_pose(hq, hp)) {
+            turned = true;
+            vm::Vec3 hf = vm::qrot(vm::Quat{hq[0], hq[1], hq[2], hq[3]}, {0, 0, 1});
+            float a = hf.x * hf.x + hf.z * hf.z > 1e-4f ? atan2f(hf.x, hf.z) * DEG : 0.0f;
+            ViewAxes va = axes_of(g_view);
+            logf("mohaa: jeep, modo fucile: scena con un'altra telecamera, ti giro verso di lei (imbardata %.1f, beccheggio %.1f; corpo era %.1f)",
+                 va.yaw, va.pitch, A.body_yaw);
+            A.body_yaw = wrap180(va.yaw + a);
+        } else if (!g_vt_cine && was_cine) logf("mohaa: jeep, modo fucile: fine della scena");
+        was_cine = g_vt_cine;
+    }
     g_veh_turret = on;
 }
 
@@ -2091,9 +2170,30 @@ void update_controls(float dt) {
     bool layer = g_layer >= 0 && in[g_layer] && !(g_layer == 2 && two_hands_held());
     // sessione di regolazione del laser: la levetta su/giu' alza/abbassa il laser invece di cambiare arma (le armi
     // restano sul livello alternativo: impugnatura sinistra + levetta su/giu' = fucile / mitra; A/B = granata / pistola)
+    // calibrazione: Y/Triangolo e' il pannello acceso/spento; con l'impugnatura sinistra non carica il salvataggio
+    // rapido (premuto per sbaglio si perdeva la sessione, richiesta dell'utente 26/12)
+    if (C.calib) {
+        static bool y_prev = true;
+        if (h[0].secondary && !y_prev && !layer) { g_calib_panel = !g_calib_panel; logf("mohaa: calibrazione: pannello %s", g_calib_panel ? "acceso" : "spento"); }
+        y_prev = h[0].secondary;
+        in[L_SEC] = false;
+    }
     if (C.binoc_adjust && !layer && binoc_on()) {
         binoc_adjust_update(fabsf(h[1].stick_x) < 0.6f ? h[1].stick_y : 0, dt);
         in[R_UP] = in[R_DOWN] = false;
+    } else if (C.calib && !layer && g_hand_ok[1]) {
+        // calibrazione: levetta destra = regola, A/B = voce dopo/prima del pannello, Y = pannello, clic della levetta =
+        // azzera la voce, X = poligono delle armi
+        calib_update(h[1], dt);
+        // X/Quadrato tenuto: poligono di selezione delle armi (la levetta destra qui regola); rilascio = prende l'arma
+        // sotto la mano, come la levetta nel gioco (richiesta dell'utente 26/12)
+        static bool x_prev = true;
+        if (h[0].primary && !x_prev) wheel_toggle();
+        if (!h[0].primary && x_prev) wheel_release();
+        x_prev = h[0].primary;
+        in[L_PRI] = false;
+        g_calib_stick = true;
+        in[R_UP] = in[R_DOWN] = in[R_LEFT] = in[R_RIGHT] = in[R_PRI] = in[R_SEC] = in[R_STICK] = false;
     } else if (C.laser_adjust && !layer && !grenade_in_hand()) {
         laser_adjust_update(fabsf(h[1].stick_x) < 0.6f ? h[1].stick_y : 0, dt);
         in[R_UP] = in[R_DOWN] = false;
@@ -2264,13 +2364,16 @@ void update_controls(float dt) {
 
     // levetta destra: girare (scatti o continua)
     float rx = dz(h[1].stick_x), ry = dz(h[1].stick_y);
+    bool calib_took = g_calib_stick;   // la levetta la usa la calibrazione: non si gira
+    g_calib_stick = false;
+    if (calib_took) { rx = ry = 0; K.snap_armed = false; }
     float turn = 0;   // gradi, + = a destra
     // con l'impugnatura sinistra e azioni alt_ sulla levetta destra a sinistra/destra non si gira
     bool lr_alt = layer && (g_act_alt[R_LEFT].kind != Action::None || g_act_alt[R_RIGHT].kind != Action::None);
     if (lr_alt || K.layer_at_press[R_LEFT] && K.prev[R_LEFT] || K.layer_at_press[R_RIGHT] && K.prev[R_RIGHT]) {
         K.snap_armed = false;   // niente scatto lasciando l'impugnatura con la levetta ancora spinta
-    } else if (C.turn == "no") {
-        // rotazione con la levetta spenta (opzioni VR)
+    } else if (C.turn == "no" || calib_took) {
+        // rotazione con la levetta spenta (opzioni VR), o levetta presa dalla calibrazione
     } else if (C.turn == "continua") {
         turn = rx * C.turn_speed * dt;
         K.turning = fabsf(rx);
@@ -2374,7 +2477,18 @@ bool aim_offset_continuous(const ViewAxes& v) {
     return true;
 }
 
+float aim_distance();
 void aim_estimate_offset(const ViewAxes& v) {
+    {   // PCVR_VT_LOG=8: jeep nel modo fucile, ogni fotogramma: vista, cl.viewangles, mira, angoli della jeep
+        const char* vl = getenv("PCVR_VT_LOG");
+        if (vl && vl[0] == '8' && g_vt_ent && H.n) __try {
+            const BYTE* vh = *(const BYTE* const*)(g_vt_ent + (eng::is_spearhead() ? 0x8DC : 0x7AC));
+            const float* an = vh ? (const float*)(vh + 0x20) : nullptr;
+            logf("mohaa: (vt8) vista %.2f %.2f, cl %.2f %.2f, mira %.2f %.2f, scarto %.2f %.2f, jeep %.2f %.2f %.2f, laser %.1f m", v.pitch, v.yaw,
+                 H.cl_pitch[(H.n - 1) & 63], H.cl_yaw[(H.n - 1) & 63], A.tgt_pitch, A.tgt_yaw, H.off_pitch, H.off_yaw,
+                 an ? an[0] : 0.0f, an ? an[1] : 0.0f, an ? an[2] : 0.0f, aim_distance());
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
     if (aim_offset_continuous(v)) return;
     // con cl.viewangles fermo da almeno lag+3 fotogrammi, lo scarto e' la differenza attuale
     int need = H.lag + 3;
@@ -2474,6 +2588,97 @@ void flinch_update(const ViewAxes& v) {
     FL.prev_dev = dev;
 }
 
+// Jeep nel modo fucile (opzione "like a rifle"): il gioco gira l'arma e la vista con cl.viewangles, ma la vista e' nel
+// sistema della jeep (beccheggio e rollio della jeep aggiunti). Lo scarto vista-cl trattato come fisso nel mondo
+// cambiava a ogni pendenza (25 gradi fra discesa e piano, sh_fucile3) e veniva aggiornato di rado (i cambi di pendenza
+// sembravano sussulti): colpo fino a 6 gradi sopra il laser (l'utente 25/12: "non sempre il colpo va dove segna il
+// laser"). Qui lo scarto si tiene nel sistema della jeep e si aggiorna a ogni fotogramma.
+struct VtRifle {
+    bool have = false, good = false, world = false;
+    float kp = 0, kyA = 0, kyW = 0, eA = 0, eW = 0;
+    int far_n = 0, farA = 0, farW = 0, settle = 0, settle_max = 0;
+    float pvy = 0, pvp = 0;
+} VR8;
+bool vt_rifle_on() { return g_vt_ent && g_vt_have_jang && C.mg_jeep_rifle && !mg_mounted(); }
+// scrive cl.viewangles; false = non nel modo fucile sulla jeep
+bool vt_rifle_write(const ViewAxes& v) {
+    if (!vt_rifle_on()) { VR8.have = VR8.good = false; return false; }
+    // nella scena la vista e' della telecamera del gioco: niente stime, e alla fine si rifanno (dopo la scena
+    // l'imbardata della jeep si somma)
+    if (g_vt_cine) { VR8.have = VR8.good = false; VR8.world = false; return true; }   // (la regola scelta resta: stesso livello)
+    int k = LE.L ? LE.L : H.lag;
+    float lvp, lvy, ltp, lty;
+    // il gioco somma alla vista beccheggio e imbardata della jeep (come per l'arma scritta nel modo postazione):
+    // scarto vista - cl - angoli della jeep costante entro 1,5 gradi, contro 3-5 con la rotazione nel sistema della
+    // jeep, che dopo una girata della mano lasciava la vista 15 gradi prima della mira (sh_fucile3/21; l'utente
+    // 25/12: "ho mirato sul nemico sulla montagna e ha preso il muro a fianco a me")
+    // L'imbardata della jeep pero' si somma solo dopo la scena sulla collina: prima la vista ha l'imbardata del mondo
+    // (come B per la postazione). Con la somma, nelle curve strette dell'inizio la vista andava di lato fino a 47 gradi
+    // (sh_fucile23; l'utente 25/12: "io punto dritto ma il colpo va a fianco a me"). Si tengono le due regole, ognuna
+    // col suo scarto, e si usa quella che prevede meglio la vista
+    float jp = wrap180(g_vt_jang[0]), jy = g_vt_jang[1];
+    lvp = v.pitch - jp; lvy = wrap180(v.yaw - jy);
+    ltp = (std::max)(-87.0f, (std::min)(87.0f, A.tgt_pitch)) - jp; lty = wrap180(A.tgt_yaw - jy);
+    // l'arma si ferma a 45 gradi in alto e in basso nella jeep (limiti del gioco): oltre, la vista resta li' e lo
+    // scarto misurato non e' lo scarto (inseguito, cl.viewangles scappava fino a 122 gradi, sh_fucile10). Il
+    // beccheggio si stima solo con vista e mira entro 40 gradi; la mira si chiede entro 44
+    const float LIM = 40.0f;
+    bool inside = fabsf(lvp) < LIM && fabsf(ltp) < LIM;
+    ltp = (std::max)(-44.0f, (std::min)(44.0f, ltp));
+    if (H.n > (unsigned)k) {
+        float mp = lvp - H.cl_pitch[(H.n - k) & 63], my = wrap180(lvy - H.cl_yaw[(H.n - k) & 63]);
+        float myW = wrap180(v.yaw - H.cl_yaw[(H.n - k) & 63]);   // regola del mondo
+        if (!VR8.have) {
+            VR8.kp = mp; VR8.kyA = my; VR8.kyW = myW; VR8.have = true; VR8.good = inside;
+            VR8.far_n = VR8.farA = VR8.farW = 0; VR8.eA = VR8.eW = 0;
+            VR8.settle = 20; VR8.settle_max = 150;
+        }
+        // dopo caricamento o fine della scena la vista arriva dopo cl e l'arma gira piano: si aspetta che la vista sia
+        // ferma da 20 fotogrammi (al massimo 150) e allora si prende la misura. Prima la prima misura restava (vista di
+        // 100 gradi di lato per un secondo dopo la scena, sh_fucile27); prendere la misura a ogni fotogramma, con la
+        // vista in ritardo, la faceva oscillare (sh_fucile29)
+        bool vstill = fabsf(wrap180(v.yaw - VR8.pvy)) < 0.5f && fabsf(v.pitch - VR8.pvp) < 0.5f;
+        VR8.pvy = v.yaw; VR8.pvp = v.pitch;
+        if (VR8.settle > 0) {
+            VR8.settle = vstill ? VR8.settle - 1 : 20;
+            if (--VR8.settle_max <= 0) VR8.settle = 0;
+            if (VR8.settle == 0) {
+                VR8.kyA = my; VR8.kyW = myW; VR8.farA = VR8.farW = 0;
+                if (inside) { VR8.kp = mp; VR8.good = true; VR8.far_n = 0; }
+            }
+            goto vt_write;
+        }
+        // scarti grandi = sussulti (colpi, esplosioni: tornano in mezzo secondo): non si inseguono; lontano per piu' di un
+        // secondo = stima sbagliata, rifatta. In orizzontale sempre (nessun fine corsa), in verticale solo in zona
+        auto upd = [](float m, float& K, int& far_) {
+            float d = wrap180(m - K);
+            if (fabsf(d) < 8) { K = wrap180(K + 0.1f * d); far_ = 0; }
+            else if (++far_ > 90) { K = m; far_ = 0; }
+            return fabsf(d);
+        };
+        float dA = upd(my, VR8.kyA, VR8.farA), dW = upd(myW, VR8.kyW, VR8.farW);
+        VR8.eA += 0.03f * ((std::min)(dA, 30.0f) - VR8.eA);
+        VR8.eW += 0.03f * ((std::min)(dW, 30.0f) - VR8.eW);
+        bool w = VR8.world;
+        if (!w && VR8.eA > 2.0f && VR8.eW < 0.5f * VR8.eA) w = true;
+        else if (w && VR8.eW > 2.0f && VR8.eA < 0.5f * VR8.eW) w = false;
+        if (w != VR8.world) {
+            logf("mohaa: jeep, modo fucile: imbardata della vista %s (errori %.1f / %.1f)", w ? "del mondo" : "della jeep sommata", VR8.eW, VR8.eA);
+            VR8.world = w;
+        }
+        if (inside) {
+            if (!VR8.good) { VR8.kp = mp; VR8.good = true; VR8.far_n = 0; }
+            else if (fabsf(mp - VR8.kp) < 8) { VR8.kp += 0.1f * (mp - VR8.kp); VR8.far_n = 0; }
+            else if (++VR8.far_n > 90) { VR8.kp = mp; VR8.far_n = 0; }
+        }
+    }
+vt_write:
+    if (!VR8.have) return false;
+    eng::viewangles[0] = wrap180(ltp - VR8.kp);
+    eng::viewangles[1] = VR8.world ? wrap180(A.tgt_yaw - VR8.kyW) : wrap180(lty - VR8.kyA);
+    return true;
+}
+
 void update_aim() {
     A.have_tgt = false;
     if (!g_have_view || !eng::viewangles) return;
@@ -2484,7 +2689,8 @@ void update_aim() {
         H.step_frames--;
     }
     if (!A.active || !g_hand_ok[1]) { aim_record(); return; }
-    flinch_update(v);
+    if (vt_rifle_on()) FL.frames = 0;   // la jeep nel modo fucile ha il suo scarto (vt_rifle_write)
+    else flinch_update(v);
     if (FL.frames == 0) aim_estimate_offset(v);
     if (!H.have_off) {   // prima stima: come se la vista fosse gia' aggiornata
         H.off_yaw = wrap180(v.yaw - eng::viewangles[1]);
@@ -2600,7 +2806,8 @@ void update_aim() {
     // da saliti l'arma si ferma ai limiti del gioco (180 +-50) e la vista con lei mentre le mani vanno oltre: e' il fine
     // corsa, non il gioco che comanda. Contarlo girava e spostava il corpo (corpo reinizializzato a 130/-136 gradi,
     // sessione dell'utente 11/12; tests\mgy*)
-    if (g_mg_grace > 0 || mg_mounted() || tank_on() || g_sh_turret) err = 0;   // Spearhead: cannone antiaereo (25 gradi/s)
+    // jeep nel modo fucile: arma a fine corsa (25-30 gradi in basso nella jeep) = la vista non arriva, non il gioco che comanda
+    if (g_mg_grace > 0 || mg_mounted() || tank_on() || g_sh_turret || vt_rifle_on()) err = 0;   // Spearhead: cannone antiaereo (25 gradi/s)
    // carro: la torretta gira piano, la vista arriva dopo
     // prova (PCVR_FOLLOW_LOG): scarto fra mira voluta e vista del gioco, da dove arriva la vista (tests\hit*)
     if (getenv("PCVR_FOLLOW_LOG") && err > 5) {
@@ -2631,7 +2838,7 @@ void update_aim() {
     if (err > 60) { if (++A.big_turn >= 3) A.no_follow = (std::max)(A.no_follow, 45); } else A.big_turn = 0;
     // sulla mitragliatrice con la mira scritta nell'arma la vista del gioco non si tocca: ogni suo ritocco arrivava
     // all'arma come una variazione (2 gradi di oscillazione con le mani ferme, tests\mgz7)
-    bool mg_direct = mg_aim_direct() || tank_on();
+    bool mg_direct = mg_aim_direct() || tank_on() || vt_rifle_write(v);
     if (!mg_direct) eng::viewangles[1] = wrap180(A.tgt_yaw - H.off_yaw);
     // si limita la mira voluta (il gioco tiene la vista entro +-87,9 gradi), non cl.viewangles: lo scarto in verticale
     // fra cl.viewangles e la vista puo' essere grande (salvataggio davanti alla porta del training: 87,9 gradi, la
@@ -2837,6 +3044,9 @@ std::vector<VrOpt>& vr_opts() {
     o.push_back({L"Jeep .30 cal turns with", {L"headset", L"left stick"},
                  [] { return C.mg_jeep_stick ? 1 : 0; },
                  [save](int v) { C.mg_jeep_stick = v == 1; save("mohaa", "mg_jeep_turn", v ? "levetta" : "visore"); }});
+    o.push_back({L"Jeep .30 cal", {L"mounted gun", L"like a rifle (easy)"},
+                 [] { return C.mg_jeep_rifle ? 1 : 0; },
+                 [save](int v) { C.mg_jeep_rifle = v == 1; save("mohaa", "mg_jeep_mode", v ? "fucile" : "postazione"); }});
     o.push_back({L"Comfort vignette", {L"off", L"light", L"full"},
                  [] { float m = (std::max)(C.vignette_move, C.vignette_turn); return m <= 0.01f ? 0 : m < 0.75f ? 1 : 2; },
                  [save](int v) {
@@ -3417,7 +3627,125 @@ vm::Mat4 lh_mirror() {
     if (cfg().vr_left_handed) m.m[0][0] = -1;
     return m;
 }
-vm::Mat4 weapon_to_hand() {
+// Calibrazione per arma (richiesta dell'utente 26/12: "regolazione completa" del laser e dell'arma), in pcvr.ini.
+// Chiave <arma> = file del modello in mano nel gioco + firma (vertici disegnati), es. m1_garand_834: ogni utente ha
+// le armi delle sue mod ("queste calibrazioni vengano fatte sulle armi che ci sono in quel momento"), quindi la
+// calibrazione va col modello davvero disegnato, non con la tabella delle armi originali:
+//   wadj_<arma> = lato su avanti (cm) inclinazione_su imbardata_destra rollio_orario (gradi): l'arma nello spazio del
+//                  controller, girata attorno al punto del controller e poi spostata (si porta dietro la bocca del laser)
+//   ladj_<arma> = lato su avanti (cm) inclinazione_su imbardata_destra (gradi): partenza del laser (dopo quella della
+//                  bocca) e direzione (dopo i -20 gradi di weapon_pitch_down)
+// Valgono sempre; si regolano nella sessione di calibrazione (C.calib). Spazio del controller: x destra, y su, z avanti.
+// file del modello dell'arma in mano nel gioco, senza cartella ne' .tik ("m1_garand"); "" se non si legge. Una lettura
+// ogni 15 fotogrammi (fresh: subito, al cambio della firma)
+const char* active_weapon_model(bool fresh = false) {
+    static int last = -100;
+    static char name[64] = "";
+    if (!fresh && g_frame_no - last < 15) return name;
+    last = g_frame_no;
+    const BYTE* ents[64]; const BYTE* act = nullptr;
+    char m[128];
+    if (inv_raw(ents, &act) < 0 || !act || !game_cstr(act, 0x58, m, sizeof m)) { name[0] = 0; return name; }
+    const char* s = strrchr(m, '/'); s = s ? s + 1 : m;
+    size_t k = 0;
+    for (; s[k] && s[k] != '.' && k + 1 < sizeof name; k++) {
+        char c = s[k];
+        name[k] = (isalnum((unsigned char)c) || c == '_') ? (char)tolower((unsigned char)c) : '_';
+    }
+    name[k] = 0;
+    return name;
+}
+int g_calib_gen = 0;   // cresce a ogni cambio dell'arma calibrata (il pannello si ridisegna)
+struct CalibAdj { int sig = -100000; char key[80] = ""; float w[6] = {0, 0, 0, 0, 0, 0}; float l[5] = {0, 0, 0, 0, 0}; bool wdirty = false, ldirty = false; } CA;
+std::vector<CalibAdj> g_calib_mem;   // valori della sessione di prova (calib_save = 0), per arma, non scritti
+void calib_save() {
+    if (CA.sig <= 0) { CA.wdirty = CA.ldirty = false; return; }
+    if (!C.calib_save) {
+        if (!CA.wdirty && !CA.ldirty) return;
+        CA.wdirty = CA.ldirty = false;
+        bool found = false;
+        for (auto& m : g_calib_mem) if (!strcmp(m.key, CA.key)) { m = CA; found = true; }
+        if (!found) g_calib_mem.push_back(CA);
+        logf("mohaa: calibrazione (prova, non scritta): arma %s %.2f %.2f %.2f cm %.2f %.2f %.2f gradi, laser %.2f %.2f %.2f cm %.2f %.2f gradi",
+             CA.key, CA.w[0], CA.w[1], CA.w[2], CA.w[3], CA.w[4], CA.w[5], CA.l[0], CA.l[1], CA.l[2], CA.l[3], CA.l[4]);
+        return;
+    }
+    char k[100], v[96];
+    if (CA.wdirty) {
+        sprintf(k, "wadj_%s", CA.key);
+        sprintf(v, "%.2f %.2f %.2f %.2f %.2f %.2f", CA.w[0], CA.w[1], CA.w[2], CA.w[3], CA.w[4], CA.w[5]);
+        WritePrivateProfileStringA("mohaa", k, v, cfg().ini_path.c_str());
+        logf("mohaa: calibrazione: arma %s scritta in pcvr.ini (%s = %s)", CA.key, k, v);
+        CA.wdirty = false;
+    }
+    if (CA.ldirty) {
+        sprintf(k, "ladj_%s", CA.key);
+        sprintf(v, "%.2f %.2f %.2f %.2f %.2f", CA.l[0], CA.l[1], CA.l[2], CA.l[3], CA.l[4]);
+        WritePrivateProfileStringA("mohaa", k, v, cfg().ini_path.c_str());
+        logf("mohaa: calibrazione: laser dell'arma %s scritto in pcvr.ini (%s = %s)", CA.key, k, v);
+        CA.ldirty = false;
+    }
+}
+const CalibAdj& calib_cur() {
+    int sig = cur_weapon_sig();
+    char key[80];
+    if (sig > 0) {
+        // mentre si mette via un'arma il gioco ha gia' il modello della nuova: il modello si lega alla firma solo con
+        // la firma ferma da 20 fotogrammi; prima si usa quello gia' legato (o, la prima volta, quello letto adesso)
+        static int prev_sig = 0, since = 0;
+        static std::vector<std::pair<int, std::string>> bound;
+        bool changed = sig != prev_sig;
+        if (changed) { prev_sig = sig; since = g_frame_no; }
+        const char* mdl = active_weapon_model(changed);
+        std::string* known = nullptr;
+        for (auto& p : bound) if (p.first == sig) known = &p.second;
+        // legata una volta sola: mettendo via l'arma la firma resta quella vecchia e il modello e' gia' il nuovo
+        // (p38_834 per 5 fotogrammi, tests\calib29)
+        if (g_frame_no - since >= 20 && mdl[0] && !known) { bound.push_back({sig, mdl}); known = &bound.back().second; }
+        const char* use = known ? known->c_str() : mdl;
+        sprintf_s(key, "%s_%d", use[0] ? use : "arma", sig);
+    } else key[0] = 0;
+    if (sig != CA.sig || strcmp(key, CA.key)) {
+        calib_save();
+        CA = CalibAdj{};
+        CA.sig = sig;
+        strcpy_s(CA.key, key);
+        g_calib_gen++;
+        if (C.calib) logf("mohaa: calibrazione: arma in mano %s", key[0] ? key : "(nessuna)");
+        if (sig <= 0) return CA;
+        char k[100], v[128];
+        sprintf(k, "wadj_%s", key);
+        GetPrivateProfileStringA("mohaa", k, "", v, sizeof v, cfg().ini_path.c_str());
+        if (v[0]) sscanf_s(v, "%f %f %f %f %f %f", &CA.w[0], &CA.w[1], &CA.w[2], &CA.w[3], &CA.w[4], &CA.w[5]);
+        sprintf(k, "ladj_%s", key);
+        GetPrivateProfileStringA("mohaa", k, "", v, sizeof v, cfg().ini_path.c_str());
+        if (v[0]) sscanf_s(v, "%f %f %f %f %f", &CA.l[0], &CA.l[1], &CA.l[2], &CA.l[3], &CA.l[4]);
+        for (auto& m : g_calib_mem) if (!strcmp(m.key, key)) { CA = m; break; }   // valori della prova in corso
+        bool any = false;
+        for (float x : CA.w) any = any || x != 0;
+        for (float x : CA.l) any = any || x != 0;
+        if (any)
+            logf("mohaa: calibrazione dell'arma %s (pcvr.ini o prova in corso): arma %.2f %.2f %.2f cm %.2f %.2f %.2f gradi, laser %.2f %.2f %.2f cm %.2f %.2f gradi",
+                 key, CA.w[0], CA.w[1], CA.w[2], CA.w[3], CA.w[4], CA.w[5], CA.l[0], CA.l[1], CA.l[2], CA.l[3], CA.l[4]);
+    }
+    return CA;
+}
+// rotazione della calibrazione (gradi: su, destra, rollio orario) nel sistema del controller (sinistrorso: x destra,
+// y su, z avanti; quat_axis(1,0,0,+a) porta l'avanti in giu', (0,1,0,+a) a destra, (0,0,1,+a) la destra in su)
+vm::Quat calib_rot(float up, float right, float roll_cw) {
+    return vm::qmul(vm::quat_axis(0, 1, 0, right * RAD), vm::qmul(vm::quat_axis(1, 0, 0, -up * RAD), vm::quat_axis(0, 0, 1, -roll_cw * RAD)));
+}
+// calibrazione dell'arma (wadj_<firma>) nello spazio del controller: da mettere dopo grenade_hand_fix(), prima della
+// posa della mano (sia in weapon_to_hand sia nel disegno dell'arma, che ha la sua copia della catena)
+vm::Mat4 calib_weapon_mat() {
+    const CalibAdj& a = calib_cur();
+    if (!(a.w[0] || a.w[1] || a.w[2] || a.w[3] || a.w[4] || a.w[5])) return vm::Mat4::identity();
+    float u = cfg().vr_units_per_meter / 100.0f;
+    return vm::rotation(calib_rot(a.w[3], a.w[4], a.w[5])) * vm::translation(vm::Vec3{a.w[0] * u, a.w[1] * u, a.w[2] * u});
+}
+vm::Mat4 weapon_to_hand_base();
+vm::Mat4 weapon_to_hand() { return weapon_to_hand_base() * calib_weapon_mat(); }
+vm::Mat4 weapon_to_hand_base() {
     const Grip* gr = g_cur_grip;
     float gx = gr ? gr->x : C.grip[0], gy = gr ? gr->y : C.grip[1], gz = gr ? gr->z : C.grip[2];
     float gp = grip_pitch_eff(gr);
@@ -3577,6 +3905,250 @@ void laser_adjust_update(float stick_y, float dt) {
     }
 }
 
+// calibrazione del laser dell'arma in mano (ladj_<firma>): partenza spostata e direzione girata nel sistema del controller
+void laser_calib(const vm::Quat& q, vm::Vec3& o, vm::Vec3& d) {
+    const CalibAdj& a = calib_cur();
+    if (a.l[0] || a.l[1] || a.l[2]) o = v3add(o, vm::qrot(q, vm::Vec3{a.l[0] / 100, a.l[1] / 100, a.l[2] / 100}));
+    if (a.l[3] || a.l[4]) {
+        vm::Quat qc = vm::qconj(q);
+        d = vm::qrot(q, vm::qrot(calib_rot(a.l[3], a.l[4], 0), vm::qrot(qc, d)));
+    }
+}
+// Sessione di calibrazione: sei voci, ognuna muove due valori con la levetta destra (x e y)
+struct CalibMode { const wchar_t* name; const wchar_t* sx; const wchar_t* sy; int ix, iy; };   // indici: 0-5 arma, 10-14 laser, -1 nessuno
+const CalibMode CALIB_MODES[6] = {
+    {L"Weapon position: side / height", L"right", L"up", 0, 1},
+    {L"Weapon position: forward / roll", L"roll clockwise", L"forward", 5, 2},
+    {L"Weapon angle: horizontal / vertical", L"right", L"up", 4, 3},
+    {L"Laser start: side / height", L"right", L"up", 10, 11},
+    {L"Laser start: forward", nullptr, L"forward", -1, 12},
+    {L"Laser angle: horizontal / vertical", L"right", L"up", 14, 13}};
+struct CalibUi { int mode = 0; bool a = false, b = false, c = false, first = true; bool dirty = true; ULONGLONG drawn = 0;
+                 IDirect3DTexture9* tex = nullptr; int sig_drawn = -100000; } CU;
+float* calib_val(int i) { return i < 0 ? nullptr : i < 10 ? &CA.w[i] : &CA.l[i - 10]; }
+// Sessione di calibrazione (Calibra armi.bat): dal menu carica l'addestramento coi trucchi (spdevmap: solo cosi'
+// funzionano give e testthread, non su un save), poi tutte le armi e main/pcvr/calib.scr (porte dei poligoni aperte,
+// giocatore al banco del poligono della pistola, dove era il save copia_quick_bersaglio), girato verso i bersagli
+// All'ingresso nella sessione di calibrazione (richiesta dell'utente 26/12): copia di testo delle impostazioni di
+// calibrazione attuali di pcvr.ini [mohaa] (wadj_, ladj_, laser_up_, weapon_pitch_down) in
+// calibrazioni_backup\calibrazione_AAAAMMGG_HHMMSS.txt accanto a pcvr.ini; un file nuovo a ogni sessione
+void calib_backup() {
+    const std::string& ini = cfg().ini_path;
+    std::string dir = ini.substr(0, ini.find_last_of("\\/") + 1) + "calibrazioni_backup";
+    CreateDirectoryA(dir.c_str(), nullptr);
+    SYSTEMTIME t; GetLocalTime(&t);
+    char name[64];
+    sprintf_s(name, "\\calibrazione_%04d%02d%02d_%02d%02d%02d.txt", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    std::string path = dir + name;
+    std::vector<char> sec(65536);
+    DWORD n = GetPrivateProfileSectionA("mohaa", sec.data(), (DWORD)sec.size(), ini.c_str());
+    FILE* f = nullptr;
+    if (fopen_s(&f, path.c_str(), "wb") || !f) { logf("mohaa: calibrazione: non riesco a creare il backup %s", path.c_str()); return; }
+    fprintf(f, "; Backup delle impostazioni di calibrazione delle armi (mod VR), %02d/%02d/%04d %02d:%02d:%02d\r\n",
+            t.wDay, t.wMonth, t.wYear, t.wHour, t.wMinute, t.wSecond);
+    fprintf(f, "; da %s, sezione [mohaa]. Per ripristinarle: copiare le righe qui sotto in quella sezione\r\n", ini.c_str());
+    fprintf(f, "; wadj_<arma> = arma: lato su avanti (cm) su destra rollio (gradi); ladj_<arma> = laser: lato su avanti (cm) su destra (gradi)\r\n\r\n[mohaa]\r\n");
+    int cnt = 0;
+    for (const char* s = sec.data(); s < sec.data() + n && *s; s += strlen(s) + 1) {
+        if (_strnicmp(s, "wadj_", 5) && _strnicmp(s, "ladj_", 5) && _strnicmp(s, "laser_up_", 9) && _strnicmp(s, "weapon_pitch_down", 17)) continue;
+        fprintf(f, "%s\r\n", s);
+        cnt++;
+    }
+    if (!cnt) fprintf(f, "; (nessuna impostazione di calibrazione in pcvr.ini: valgono quelle predefinite)\r\n");
+    fclose(f);
+    logf("mohaa: calibrazione: backup delle impostazioni attuali (%d righe) in %s", cnt, path.c_str());
+}
+void calib_session_tick() {
+    if (!C.calib || !eng::Cbuf_AddText) return;
+    static bool backed = false;
+    if (!backed) { backed = true; calib_backup(); }
+    static bool map_sent = false;
+    if (!map_sent && !A.init && g_frame_no >= 400) {
+        map_sent = true;
+        eng::cmd("set cheats 1");
+        eng::cmd("set thereisnomonkey 1");
+        eng::cmd("spdevmap training");
+        logf("mohaa: calibrazione: carico l'addestramento (spdevmap training, trucchi accesi)");
+    }
+    if (A.init) map_sent = true;   // gia' in un livello: lo si lascia
+    if (g_calib_loaded && GetTickCount64() - g_calib_loaded > 2500) {
+        g_calib_loaded = 0;
+        eng::cmd("give all");
+        eng::cmd("testthread pcvr/calib.scr main");
+        A.body_yaw = 90;   // verso i bersagli (+y nella mappa)
+        logf("mohaa: calibrazione: give all, porte aperte e banco del poligono (pcvr/calib.scr), imbardata 90");
+    }
+}
+void calib_update(const st::HandInfo& r, float dt) {
+    calib_cur();
+    if (CU.first) { CU.first = false; CU.a = r.primary; CU.b = r.secondary; CU.c = r.stick_click; }
+    if (CA.sig <= 0 || !A.active) {   // nessuna arma in mano (o fuori dal gioco): niente da regolare
+        CU.a = r.primary; CU.b = r.secondary; CU.c = r.stick_click;
+        if (CU.sig_drawn != g_calib_gen) CU.dirty = true;
+        return;
+    }
+    // A/Croce: voce dopo, B/Cerchio: voce prima (giro delle 6)
+    if (r.primary && !CU.a) { CU.mode = (CU.mode + 1) % 6; CU.dirty = true; }
+    if (r.secondary && !CU.b) { CU.mode = (CU.mode + 5) % 6; CU.dirty = true; }
+    const CalibMode& m = CALIB_MODES[CU.mode];
+    if (r.stick_click && !CU.c) {
+        for (int i : {m.ix, m.iy}) if (float* v = calib_val(i)) { *v = 0; (i < 10 ? CA.wdirty : CA.ldirty) = true; }
+        logf("mohaa: calibrazione: azzerata la voce '%ls' dell'arma %s", m.name, CA.key);
+        calib_save(); CU.dirty = true;
+    }
+    CU.a = r.primary; CU.b = r.secondary; CU.c = r.stick_click;
+    bool moving = false;
+    float ax[2] = {r.stick_x, r.stick_y};
+    int id[2] = {m.ix, m.iy};
+    for (int k = 0; k < 2; k++) {
+        float s = ax[k];
+        if (fabsf(s) < 0.2f) continue;
+        float* v = calib_val(id[k]);
+        if (!v) continue;
+        int i = id[k];
+        bool ang = (i >= 3 && i < 10) || i >= 13;
+        float rate = ang ? 8.0f : 3.0f;   // gradi/s, cm/s alla levetta tutta spinta (piano con la levetta poco spinta)
+        *v += s * fabsf(s) * rate * dt;
+        float lim = ang ? 45.0f : 30.0f;
+        *v = (std::max)(-lim, (std::min)(lim, *v));
+        (i < 10 ? CA.wdirty : CA.ldirty) = true;
+        moving = true;
+    }
+    if (moving) CU.dirty = true;
+    else if (CA.wdirty || CA.ldirty) calib_save();   // levetta tornata al centro: si scrive
+}
+void calib_render() {
+    const int W = 768, H = 384;
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = W; bi.bmiHeader.biHeight = -H; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HDC dc = CreateCompatibleDC(nullptr);
+    HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bmp || !bits) { if (bmp) DeleteObject(bmp); DeleteDC(dc); return; }
+    HGDIOBJ ob = SelectObject(dc, bmp);
+    RECT all{0, 0, W, H};
+    HBRUSH bg = CreateSolidBrush(RGB(22, 26, 30)); FillRect(dc, &all, bg); DeleteObject(bg);
+    HBRUSH fr = CreateSolidBrush(RGB(150, 140, 90)); FrameRect(dc, &all, fr); DeleteObject(fr);
+    SetBkMode(dc, TRANSPARENT);
+    HFONT big = CreateFontW(-30, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe UI");
+    HFONT fnt = CreateFontW(-22, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe UI");
+    HFONT sml = CreateFontW(-18, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe UI");
+    HGDIOBJ of = SelectObject(dc, big);
+    wchar_t t[256];
+    if (CA.sig <= 0) swprintf(t, 256, L"CALIBRATION  -  take a weapon (hold X: weapon polygon)");
+    else swprintf(t, 256, L"CALIBRATION  -  %S", CA.key);   // modello in mano adesso + firma (le armi delle mod di ognuno)
+    SetTextColor(dc, RGB(235, 215, 140));
+    RECT r{12, 8, W - 12, 46};
+    DrawTextW(dc, t, -1, &r, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+    SelectObject(dc, fnt);
+    for (int i = 0; i < 6; i++) {
+        RECT rr{12, 52 + i * 30, W - 12, 52 + (i + 1) * 30};
+        if (i == CU.mode) { HBRUSH hb = CreateSolidBrush(RGB(70, 78, 52)); FillRect(dc, &rr, hb); DeleteObject(hb); }
+        SetTextColor(dc, i == CU.mode ? RGB(255, 240, 160) : RGB(190, 190, 190));
+        const CalibMode& m = CALIB_MODES[i];
+        if (m.sx) swprintf(t, 256, L"%s     (stick: \u2194 %s, \u2195 %s)", m.name, m.sx, m.sy);
+        else swprintf(t, 256, L"%s     (stick: \u2195 %s)", m.name, m.sy);
+        RECT lr{20, rr.top, W - 16, rr.bottom};
+        DrawTextW(dc, t, -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+    SetTextColor(dc, RGB(225, 225, 225));
+    HFONT val = CreateFontW(-19, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe UI");
+    SelectObject(dc, val);
+    swprintf(t, 256, L"Weapon: side %+.1f  up %+.1f  fwd %+.1f cm   up %+.1f\u00b0  right %+.1f\u00b0  roll %+.1f\u00b0",
+             CA.w[0], CA.w[1], CA.w[2], CA.w[3], CA.w[4], CA.w[5]);
+    RECT v1{12, 238, W - 12, 268};
+    DrawTextW(dc, t, -1, &v1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    swprintf(t, 256, L"Laser:  side %+.1f  up %+.1f  fwd %+.1f cm   up %+.1f\u00b0  right %+.1f\u00b0",
+             CA.l[0], CA.l[1], CA.l[2], CA.l[3], CA.l[4]);
+    RECT v2{12, 270, W - 12, 300};
+    DrawTextW(dc, t, -1, &v2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    SelectObject(dc, sml);
+    SetTextColor(dc, RGB(160, 160, 160));
+    if (!C.calib_save) {
+        SetTextColor(dc, RGB(240, 170, 90));
+        RECT tr{12, H - 30, W - 12, H - 6};
+        DrawTextW(dc, L"TEST ONLY - nothing is written: values are lost when the game closes", -1, &tr, DT_LEFT | DT_SINGLELINE);
+        SetTextColor(dc, RGB(160, 160, 160));
+    }
+    RECT hr{12, 306, W - 12, H - 6};
+    DrawTextW(dc, L"A / B: next / previous item   \u00b7   right stick: adjust   \u00b7   stick click: reset item\n"
+                  L"X held: weapon polygon (release on a weapon)   \u00b7   Y: hide / show this panel",
+              -1, &hr, DT_LEFT | DT_TOP | DT_WORDBREAK);
+    SelectObject(dc, of);
+    DeleteObject(big); DeleteObject(fnt); DeleteObject(sml); DeleteObject(val);
+    GdiFlush();
+    D3DLOCKED_RECT lr;
+    if (CU.tex && SUCCEEDED(CU.tex->LockRect(0, &lr, nullptr, 0))) {
+        for (int y = 0; y < H; y++) {
+            const DWORD* src = (const DWORD*)bits + (size_t)y * W;
+            DWORD* dst = (DWORD*)((BYTE*)lr.pBits + (size_t)y * lr.Pitch);
+            for (int x = 0; x < W; x++) dst[x] = src[x] | 0xFF000000u;
+        }
+        CU.tex->UnlockRect(0);
+    }
+    SelectObject(dc, ob);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+}
+// pannello sopra il controller sinistro, rivolto verso gli occhi
+void calib_draw(IDirect3DDevice9* dev, const float view[16], const float proj[16]) {
+    if (!C.calib || !g_hand_ok[0] || !g_calib_panel) return;
+    calib_cur();
+    if (!CU.tex && FAILED(dev->CreateTexture(768, 384, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &CU.tex, nullptr))) { CU.tex = nullptr; return; }
+    ULONGLONG now = GetTickCount64();
+    if ((CU.dirty || CU.sig_drawn != g_calib_gen) && now - CU.drawn > 80) {
+        calib_render();
+        CU.dirty = false; CU.sig_drawn = g_calib_gen; CU.drawn = now;
+    }
+    const st::HandInfo& h = g_hand[0];
+    float upm = cfg().vr_units_per_meter;
+    const float* M = view;
+    vm::Vec3 ex{M[0], M[4], M[8]}, ey{M[1], M[5], M[9]};
+    vm::Vec3 c{h.p[0] * upm, (h.p[1] + 0.16f) * upm, h.p[2] * upm};
+    float hw = 0.14f * upm, hh = 0.07f * upm;
+    struct V { float x, y, z, u, v; };
+    auto P = [&](float sx, float sy, float u, float v) {
+        return V{c.x + ex.x * sx * hw + ey.x * sy * hh, c.y + ex.y * sx * hw + ey.y * sy * hh, c.z + ex.z * sx * hw + ey.z * sy * hh, u, v};
+    };
+    V v[6] = {P(-1, 1, 0, 0), P(1, 1, 1, 0), P(-1, -1, 0, 1), P(1, 1, 1, 0), P(1, -1, 1, 1), P(-1, -1, 0, 1)};
+    IDirect3DStateBlock9* sb = nullptr;
+    if (FAILED(dev->CreateStateBlock(D3DSBT_ALL, &sb))) return;
+    D3DMATRIX I = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    dev->SetTransform(D3DTS_WORLD, &I);
+    dev->SetTransform(D3DTS_VIEW, (const D3DMATRIX*)view);
+    dev->SetTransform(D3DTS_PROJECTION, (const D3DMATRIX*)proj);
+    dev->SetVertexShader(nullptr);
+    dev->SetPixelShader(nullptr);
+    dev->SetFVF(D3DFVF_XYZ | D3DFVF_TEX1);
+    dev->SetTexture(0, CU.tex);
+    dev->SetTexture(1, nullptr);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+    dev->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
+    dev->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+    dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+    dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+    dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+    dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+    dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+    dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+    dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CLIPPING, TRUE);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+    pcvr::raw_draw_up(dev, D3DPT_TRIANGLELIST, 2, v, sizeof(V));
+    sb->Apply();
+    sb->Release();
+}
 void barrel_ray(vm::Vec3& o, vm::Vec3& d, float* start) {
     if (mg_ray(o, d)) { if (start) *start = 0.35f; return; }   // sulla mitragliatrice: lungo la sua canna
     if (tank_on()) {   // carro: il raggio del controller destro (nessuna arma in mano)
@@ -3641,6 +4213,7 @@ void barrel_ray(vm::Vec3& o, vm::Vec3& d, float* start) {
                 float ul = v3len(u);
                 if (ul > 1e-6f) o = v3add(o, v3scale(u, lup / ul));
             }
+            laser_calib(q, o, d);
             if (start) *start = 0.02f;
             if (start) {   // diagnosi (Sten storto rispetto al laser, utente 21/12): canna come la disegna adesso il gioco
                 vm::Mat4 Mc = (g_wpn_W * g_wpn_V) * weapon_to_hand();
@@ -3693,6 +4266,7 @@ controller_ray:
         d = vm::qrot(q, {0, -sinf(a), cosf(a)});
     }
     if (lup != 0) o = v3add(o, v3scale(vm::qrot(q, {0, 1, 0}), lup));
+    laser_calib(q, o, d);
     if (start) *start = g && g->mz > 0 ? g->mz * k : 0.2f;
     if (getenv("PCVR_BARREL_LOG") && start && g_have_wpn_W && g_frame_no - g_wpn_W_frame <= 2) {
         // prova: anche senza bocca imparata, asse del modello (canna) rispetto al laser
@@ -3901,6 +4475,14 @@ struct MGState {
     float veh_ang[3] = {};        // angoli del mezzo (+0x20: beccheggio, imbardata, rollio)
     float wr_p = 0, wr_y = 0;     // ultimi valori scritti in +0x68C/+0x690
     bool have_veh_yaw = false;
+    float tur_yaw = 0;            // .30 della jeep: imbardata vera dell'arma nel mondo (angoli +0x20)
+    vm::Vec3 tilt_d{};
+    vm::Vec3 tilt_w{};
+    vm::Vec3 tilt_x{};   // parte dell'inclinazione che sposta il mondo (perno ruotato attorno alla base, non alla testa)
+    float tilt_fp = 0, tilt_fr = 0;
+    float cam_dz = 72.8f;         // ... telecamera sopra la base dell'arma, in verticale nel mondo (filtrata)  // ... beccheggio e rollio della jeep filtrati (anello e cubi)            // ... lo stesso spostamento nel mondo (unita')
+    float veh_yaw_f = 0;          // .30 della jeep: imbardata della jeep filtrata come quella del corpo (mg_update)
+    bool cine = false;            // .30 della jeep: scena con un'altra telecamera (telecamera lontana dalla base dell'arma)            // .30 della jeep (Spearhead): spostamento del perno per l'inclinazione della jeep (corpo, metri)
     vm::Vec3 corr_w{};            // spostamento del modello della .30 nel mondo (unita')
     float ring = 0;               // .30 della jeep: angolo del perno attorno a te (corpo, gradi, + destra) = visore
     vm::Vec3 anchor0{};           // .30 della jeep: perno nel corpo con ring = 0 (metri)
@@ -3976,6 +4558,7 @@ void mg_body_offset(vm::Mat4& b, const vm::Mat4& view) {
 }
 
 bool mg_mounted() { return C.mg_hands && MG.mounted; }
+bool mg_cine() { return (mg_mounted() && MG.veh && MG.cine) || g_vt_cine; }
 
 bool model_bbox(float lo[3], float hi[3]) {   // estensione del modello del draw in corso, nelle sue coordinate
     if (!pcvr::gl_last_positions) return false;
@@ -4061,7 +4644,10 @@ void mg_fix_view_model(const DrawInfo& d) {
         // che stanno dietro il perno virtuale (mg_find): gira con le mani attorno al perno come la MG42
         d.dev->GetTransform(D3DTS_VIEW, &v);
         vm::Mat4 M = vm::Mat4::from(&w._11) * vm::Mat4::from(&v._11) * rigid_inverse(g_view);
-        vm::Vec3 gm{lo[0] + 4.0f, (lo[1] + hi[1]) * 0.5f, (lo[2] + hi[2]) * 0.5f};   // maniglie: in fondo al modello
+        // maniglie: in fondo al modello, all'altezza della canna. La .30 di Spearhead (firma 724, t2l2) ha anche il palo
+        // del supporto, 70 unita' sotto l'arma: a meta' altezza del modello l'arma finiva 85 cm sopra le mani
+        // (tests\sh_jeep3). Altezza: 7,2 unita' sotto la cima (in AA e' il centro, z -15,3..-1,0)
+        vm::Vec3 gm{lo[0] + 4.0f, (lo[1] + hi[1]) * 0.5f, hi[2] - 7.15f};
         vm::Vec3 gw{gm.x * M.m[0][0] + gm.y * M.m[1][0] + gm.z * M.m[2][0] + M.m[3][0],
                     gm.x * M.m[0][1] + gm.y * M.m[1][1] + gm.z * M.m[2][1] + M.m[3][1],
                     gm.x * M.m[0][2] + gm.y * M.m[1][2] + gm.z * M.m[2][2] + M.m[3][2]};
@@ -4070,7 +4656,8 @@ void mg_fix_view_model(const DrawInfo& d) {
         // modello, altro sistema) finiva fuori posto ("i colpi partono da dietro di me", prova dell'utente 12/12)
         MG.corr_w = dw;
         // bocca della canna (imparata dal modello della .30, firma 712: 45.0 -0.2 -8.9) per il laser
-        vm::Vec3 pm{45.0f, -0.2f, -8.9f};
+        // (Spearhead: firma 724, 76.3 -0.0 -9.6)
+        vm::Vec3 pm = eng::is_spearhead() ? vm::Vec3{76.3f, 0.0f, -9.6f} : vm::Vec3{45.0f, -0.2f, -8.9f};
         MG.muzzle_w = v3add(dw, vm::Vec3{pm.x * M.m[0][0] + pm.y * M.m[1][0] + pm.z * M.m[2][0] + M.m[3][0],
                                          pm.x * M.m[0][1] + pm.y * M.m[1][1] + pm.z * M.m[2][1] + M.m[3][1],
                                          pm.x * M.m[0][2] + pm.y * M.m[1][2] + pm.z * M.m[2][2] + M.m[3][2]});
@@ -4294,8 +4881,9 @@ void mg_find() {
     if (!gm || !g_have_view) return;
     const bool shg = eng::is_spearhead();
     uintptr_t vt = (uintptr_t)gm + (shg ? 0x1D8B48 : 0x1A93C8);
-    // VehicleTurretGun: solo AA (in Spearhead il cannone di t1l1 e' g_sh_turret)
-    uintptr_t vvt = shg ? (uintptr_t)1 : (uintptr_t)gm + 0x1A27E8;
+    // VehicleTurretGun col giocatore proprietario: .30 della jeep (AA m1l3a; Spearhead t2l2, tests\sh_jeep2: proprietario
+    // in +0x418). Il cannone di t1l1 (Spearhead) ha il giocatore in +0x93C, non come proprietario: resta g_sh_turret
+    uintptr_t vvt = (uintptr_t)gm + (shg ? 0x1CFBF0 : 0x1A27E8);
     const BYTE* gl = (const BYTE*)gm + (shg ? 0x250370 : 0x215718);
     vm::Vec3 c = cam_pos(g_view);
     __try {
@@ -4313,6 +4901,9 @@ void mg_find() {
             // mitragliatrice di un mezzo (VehicleTurretGun, sottoclasse con gli stessi campi): solo quella su cui il
             // gioco ci ha messo (jeep di m1l3a, prova vt1: +0x68C direzione nel mondo, ferma con la jeep che curva)
             if (evt == vvt) {
+                // modo facile (opzione "Jeep .30 cal: like a rifle"): la jeep non e' una postazione, si mira col laser del
+                // controller come con un fucile (com'era in Spearhead prima del 25/12: il gioco gira l'arma con la vista)
+                if (C.mg_jeep_rifle) continue;
                 if (MG.player && owner == MG.player) { best = e; MG.mounted = true; MG.veh = true; break; }
                 continue;
             }
@@ -4414,13 +5005,36 @@ void mg_find() {
             float by = A.body_yaw * RAD;
             float hx = (MG.hc_x * sinf(by) + MG.hc_z * cosf(by)) * upm, hy = (-MG.hc_x * cosf(by) + MG.hc_z * sinf(by)) * upm;
             MG.piv = vm::Vec3{c.x + cosf(y) * fz + hx, c.y + sinf(y) * fz + hy, c.z + uz};
+            if (shg) {
+                // Spearhead t2l2: la telecamera sta 72,8 unita' sopra la base dell'arma (attaccata alla jeep), ma dopo la
+                // scena della collinetta 82 (sh_collina9): perno, maniglie, arma e occhi (corpo, dal perno) salivano di
+                // 18 cm rispetto alla jeep ("rimane troppo alta", prova dell'utente 25/12). Altezza presa dalla base
+                // dell'arma: si toglie quanto la telecamera e' sopra i 72,8 (filtrato: la base arriva 20 volte al secondo)
+                static float dzf = 72.8f;
+                static const BYTE* fo = nullptr;
+                float dz = c.z - o[2];
+                if (fo != best) { fo = best; dzf = 72.8f; }
+                if (fabsf(dz - 72.8f) < 30) dzf += 0.05f * (dz - dzf);   // (nella scena la telecamera e' lontana)
+                MG.cam_dz = dzf;
+                // solo abbassare: al caricamento la telecamera parte a 68 e sale in 2-3 s, e il perno preso in quel momento
+                // restava 5 cm piu' alto (sh_collina11)
+                MG.piv.z -= (std::max)(0.0f, dzf - 72.8f);
+                static int nl = 0;
+                if (getenv("PCVR_VT_LOG") && nl++ % 90 == 0)
+                    logf("mohaa: (vt) telecamera sopra la base %.1f (filtrata %.1f): perno abbassato di %.1f unita'; base nel corpo %.2f m",
+                         dz, dzf, dzf - 72.8f, world_to_body(vm::Vec3{o[0], o[1], o[2]}).y);
+            }
             // direzione dell'arma = vista del gioco (fluida, e' da li' che partono i colpi): gli angoli +0x20 arrivano a
             // scatti e con l'inclinazione della jeep, e il laser lungo di loro "andava per i fatti suoi"
             ViewAxes va = axes_of(g_view);
+            MG.tur_yaw = wrap180(an[1]);
+            // scena (Spearhead t2l2, collinetta: cuecamera per 5 s, telecamera a 5-9 m dall'arma; da saliti 73-82 unita')
+            // (solo Spearhead: in AA la jeep resta com'era, l'utente 25/12)
+            MG.cine = shg && v3len(vm::Vec3{c.x - o[0], c.y - o[1], c.z - o[2]}) > 200;
             MG.yaw = wrap180(va.yaw); MG.pitch = va.pitch;
-            // il mezzo (vt8: +0x7AC -> la jeep, entita' 64; i suoi angoli seguono le curve)
+            // il mezzo (vt8: +0x7AC -> la jeep, entita' 64; i suoi angoli seguono le curve). Spearhead: +0x8DC (sh_jeep2)
             MG.have_veh_yaw = false;
-            const BYTE* vh = *(const BYTE* const*)(best + 0x7AC);
+            const BYTE* vh = *(const BYTE* const*)(best + (shg ? 0x8DC : 0x7AC));
             for (int m = 1; vh && m < n; m++)
                 if (*(const BYTE* const*)(ge + (size_t)m * sz + 0x308) == vh) {
                     MG.veh_yaw = ((const float*)(vh + 0x20))[1];
@@ -4429,6 +5043,72 @@ void mg_find() {
                     MG.have_veh_yaw = std::isfinite(MG.veh_yaw);
                     break;
                 }
+            // Spearhead: l'anello del perno ha l'inclinazione della jeep (l'utente: "l'anello deve tenere la stessa
+            // inclinazione della jeep"; collinetta di t2l2: jeep a 14-40 gradi). Lo spostamento del perno attorno al
+            // centro dell'anello (la testa) ruotato dal beccheggio e dal rollio della jeep; lo stesso spostamento va nel
+            // perno nel corpo (mg_update, MG.tilt_d), cosi' gli occhi non si muovono girando l'arma. Angoli filtrati:
+            // arrivano 20 volte al secondo
+            MG.tilt_d = vm::Vec3{0, 0, 0}; MG.tilt_w = vm::Vec3{0, 0, 0}; MG.tilt_x = vm::Vec3{0, 0, 0};
+            if (shg && MG.have_veh_yaw) {
+                static float fp = 0, fr = 0;
+                static const BYTE* tobj = nullptr;
+                float jp = wrap180(MG.veh_ang[0]), jr = wrap180(MG.veh_ang[2]);
+                if (tobj != best) { tobj = best; fp = jp; fr = jr; }
+                fp += 0.1f * (jp - fp); fr += 0.1f * (jr - fr);
+                MG.tilt_fp = fp; MG.tilt_fr = fr;
+                auto av = [](float p, float yw, float r, vm::Vec3& f, vm::Vec3& rt, vm::Vec3& u) {
+                    float sp_ = sinf(p * RAD), cp_ = cosf(p * RAD), sy_ = sinf(yw * RAD), cy_ = cosf(yw * RAD), sr = sinf(r * RAD), cr = cosf(r * RAD);
+                    f = vm::Vec3{cp_ * cy_, cp_ * sy_, -sp_};
+                    rt = vm::Vec3{-sr * sp_ * cy_ + cr * sy_, -sr * sp_ * sy_ - cr * cy_, -sr * cp_};
+                    u = vm::Vec3{cr * sp_ * cy_ + sr * sy_, cr * sp_ * sy_ - sr * cy_, cr * cp_};
+                };
+                vm::Vec3 F0, R0, U0, F1, R1, U1;
+                av(0, MG.veh_yaw, 0, F0, R0, U0);
+                av(fp, MG.veh_yaw, fr, F1, R1, U1);
+                // dal centro dell'anello (la testa), all'altezza fissa sulla jeep: la telecamera sopra la base cambia con
+                // la pendenza (82 in piano, 86-98 in discesa) e il perno ne e' gia' abbassato; con il centro alla
+                // telecamera gli occhi salivano di 3-4 unita' e andavano avanti di 10 in discesa (sh_curva16)
+                float lower = (std::max)(0.0f, MG.cam_dz - 72.8f);
+                vm::Vec3 ow{MG.piv.x - (c.x + hx), MG.piv.y - (c.y + hy), MG.piv.z - (c.z - lower)};
+                float a = dot(ow, F0), bb = dot(ow, R0), cc = dot(ow, U0);
+                vm::Vec3 ot{F1.x * a + R1.x * bb + U1.x * cc, F1.y * a + R1.y * bb + U1.y * cc, F1.z * a + R1.z * bb + U1.z * cc};
+                vm::Vec3 dw = v3sub(ot, ow);
+                // La telecamera del gioco resta in verticale sopra la base dell'arma anche con la jeep inclinata: nel
+                // sistema della jeep andava avanti e indietro fino a 42 unita' (sh_curva12, jeep a 30 gradi), e perno,
+                // maniglie (l'arma si disegna li') e occhi con lei: "non mantiene la posizione locale della jeep come
+                // altezza" (l'utente 25/12; e prima: "anche la posizione del player deve tenere conto dell'inclinazione
+                // della jeep"). Ora il perno ruota con la jeep attorno alla base dell'arma (base = telecamera - altezza
+                // filtrata, fluida): arma ferma sulla jeep. Nel corpo il perno si sposta solo della rotazione attorno
+                // alla testa (MG.tilt_d, come prima: mani e cubi); la differenza sposta il mondo, cioe' gli occhi
+                // seguono la jeep come se fossero attaccati a lei all'altezza della telecamera
+                vm::Vec3 base{c.x, c.y, c.z - MG.cam_dz};
+                vm::Vec3 ob = v3sub(MG.piv, base);
+                float a2 = dot(ob, F0), b2 = dot(ob, R0), c2 = dot(ob, U0);
+                vm::Vec3 obt{F1.x * a2 + R1.x * b2 + U1.x * c2, F1.y * a2 + R1.y * b2 + U1.y * c2, F1.z * a2 + R1.z * b2 + U1.z * c2};
+                MG.piv = v3add(base, obt);
+                MG.tilt_x = v3sub(v3sub(obt, ob), dw);
+                MG.tilt_d = v3scale(world_dir_to_body(dw), 1.0f / upm);
+                MG.tilt_w = dw;
+                {   // PCVR_VT_LOG=7: maniglie disegnate (= centro dei cubi) e telecamera nel sistema della jeep, dalla base
+                    const char* v7 = getenv("PCVR_VT_LOG");
+                    if (v7 && v7[0] == '7') {
+                        vm::Vec3 Fr, Rr, Ur;
+                        av(MG.veh_ang[0], MG.veh_ang[1], MG.veh_ang[2], Fr, Rr, Ur);
+                        vm::Vec3 zm = v3sub(v3scale(v3add(MG.zone_w[0], MG.zone_w[1]), 0.5f), vm::Vec3{o[0], o[1], o[2]});
+                        vm::Vec3 cm = v3sub(c, vm::Vec3{o[0], o[1], o[2]});
+                        float hq7[4], hp7[3];
+                        vm::Vec3 em{0, 0, 0};
+                        if (st::head_pose(hq7, hp7)) em = v3sub(body_to_world(hp7, true), vm::Vec3{o[0], o[1], o[2]});
+                        logf("mohaa: (vt7) nella jeep: maniglie %.1f %.1f %.1f, telecamera %.1f %.1f %.1f, occhi %.1f %.1f %.1f, jeep %.1f %.1f %.1f",
+                             dot(zm, Fr), -dot(zm, Rr), dot(zm, Ur), dot(cm, Fr), -dot(cm, Rr), dot(cm, Ur),
+                             dot(em, Fr), -dot(em, Rr), dot(em, Ur), MG.veh_ang[0], MG.veh_ang[1], MG.veh_ang[2]);
+                    }
+                }
+                static int nl = 0;
+                if (getenv("PCVR_VT_LOG") && nl++ % 90 == 0)
+                    logf("mohaa: (vt) anello inclinato come la jeep (%.1f %.1f): perno spostato di %.2f %.2f %.2f m (corpo); base nel corpo %.2f m",
+                         fp, fr, MG.tilt_d.x, MG.tilt_d.y, MG.tilt_d.z, world_to_body(vm::Vec3{o[0], o[1], o[2]}).y);
+            }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) { MG.obj = nullptr; MG.mounted = false; }
     float sp = sinf(MG.pitch * RAD), cp = cosf(MG.pitch * RAD), sy = sinf(MG.yaw * RAD), cy = cosf(MG.yaw * RAD);
@@ -4732,6 +5412,189 @@ void mg_write_aim() {
         // colpi). Si corregge in anello: quello che si scrive si sposta piano finche' la vista arriva dove vogliono le
         // mani (guadagno 0,05 per fotogramma: la vista arriva con 5-8 fotogrammi di ritardo)
         static float cp = 0, cy = 0;
+        // Spearhead t2l2: dopo la scena della collinetta lo script fa "$s1_jeep1_turret0 psetviewangles (0 0 0)" e da
+        // li' il gioco legge l'imbardata scritta come relativa a un riferimento fisso, non piu' al mondo: arma girata
+        // di quanto e' girata la jeep (84 gradi, tests\sh_collina3: arma = scritta + jeep - B, con B prima = jeep, dopo
+        // ~0). Si misura B ad arma ferma (imbardata dell'arma - scritta) e se e' lontano dalla jeep lo si toglie.
+        static float vB = 0;
+        static bool vB_on = false;
+        static float v_lastloc = 1e9f, v_lastwr = 1e9f, v_lastwp = 1e9f, v_lastvp = 1e9f;
+        // Spearhead: il gioco gira l'arma nel sistema della jeep (arma nel mondo = rotazione della jeep * angoli locali;
+        // imbardata locale = scritta - B, beccheggio locale = scritto + scarto). Sulla collinetta (jeep inclinata
+        // 14-40 gradi) la correzione lenta ad anello non teneva: vista 12 gradi sotto la mira, maniglie 25-38 cm dalle
+        // mani strette, "bisogna tenere le braccia alzate" (prova dell'utente 25/12, sh_collina3: modello verificato
+        // sui campi dell'arma). Ora si scrive la mira portata nel sistema della jeep; lo scarto del beccheggio
+        // (vista rispetto all'arma, ~4 gradi) si misura ad arma ferma come B.
+        static float vP = 0, vYc = 0;
+        const bool sh_ff = eng::is_spearhead() && MG.veh && MG.have_veh_yaw;
+        auto angvec = [](float p, float y, float r, vm::Vec3& f, vm::Vec3& rt, vm::Vec3& u) {
+            float sp = sinf(p * RAD), cp_ = cosf(p * RAD), sy = sinf(y * RAD), cy_ = cosf(y * RAD), sr = sinf(r * RAD), cr = cosf(r * RAD);
+            f = vm::Vec3{cp_ * cy_, cp_ * sy, -sp};
+            rt = vm::Vec3{-sr * sp * cy_ + cr * sy, -sr * sp * sy - cr * cy_, -sr * cp_};
+            u = vm::Vec3{cr * sp * cy_ + sr * sy, cr * sp * sy - sr * cy_, cr * cp_};
+        };
+        // direzione nel mondo (beccheggio, imbardata) -> angoli nel sistema della jeep
+        auto to_jeep = [&](float p, float y, float& lp, float& ly) {
+            vm::Vec3 F, RT, U, d;
+            angvec(MG.veh_ang[0], MG.veh_ang[1], MG.veh_ang[2], F, RT, U);
+            d = vm::Vec3{cosf(p * RAD) * cosf(y * RAD), cosf(p * RAD) * sinf(y * RAD), -sinf(p * RAD)};
+            float lz = (std::max)(-1.0f, (std::min)(1.0f, dot(d, U)));
+            lp = -asinf(lz) / RAD; ly = atan2f(-dot(d, RT), dot(d, F)) / RAD;
+        };
+        // mira delle mani -> angoli nella jeep: le mani danno la direzione rispetto al corpo e il corpo sta nella jeep,
+        // quindi la stessa direzione nella jeep (prima portata nel mondo orizzontale: sulle pendenze, con le mani ferme,
+        // l'arma restava orizzontale e nella jeep si muoveva fino a 17 gradi, l'utente 25/12: "non mantiene la
+        // posizione nello spazio locale della jeep, va per i fatti suoi"; sh_pendenze1)
+        auto aim_jeep = [&](float& lp, float& ly) { lp = MG.tgt_pitch; ly = wrap180(MG.tgt_yaw - MG.veh_yaw_f); };   // (filtrata come il corpo: nelle curve niente scatti)
+        static int v_steady = 0, v_lastf = -1;
+        static const void* v_obj = nullptr;
+        if (MG.obj != v_obj) { v_obj = MG.obj; vB_on = false; v_steady = 0; v_lastloc = 1e9f; vP = vYc = 0; }
+        // nella scena nessuna stima; quella fatta prima (o durante) non vale dopo: si rifa' alla ripresa (sh_collina15:
+        // una stima presa nella scena era sbagliata di 110 gradi e alla ripresa l'arma restava girata)
+        if (MG.cine) { vB_on = false; v_steady = 0; }
+        // fine della scena (Spearhead): lo script fa psetviewangles (0 0 0) e da li' l'imbardata scritta e' relativa a
+        // un riferimento fisso vicino a 0 (stime 0..+5 gradi in 6 prove): si parte da 0 e la stima lo affina. Prima si
+        // aspettava la stima, che girando la testa arrivava dopo 2-3 s e intanto l'arma era girata di 90 gradi
+        // (l'utente 25/12, ripresa dopo la morte: "per qualche secondo vedo la mitragliatrice fuori posizione")
+        static bool v_was_cine = false;
+        if (v_was_cine && !MG.cine && sh_ff) {
+            vB_on = true; vB = 0; cy = vYc = 0;
+            logf("mohaa: .30 del mezzo: fine della scena, imbardata scritta relativa al riferimento 0 (poi la stima)");
+        }
+        v_was_cine = MG.cine;
+        if (MG.veh && MG.have_veh_yaw && g_frame_no != v_lastf) {
+            v_lastf = g_frame_no;
+            float loc = wrap180(MG.tur_yaw - MG.veh_yaw);
+            // (il gioco aggiorna l'arma 20 volte al secondo: 20 fotogrammi fermi = almeno 4 aggiornamenti)
+            // solo con la vista del gioco sull'arma: nella scena (cuecamera, 5 s) l'arma non risponde e la stima
+            // oscillava a ogni fotogramma (sh_collina4)
+            bool view_on = !MG.cine && g_have_view && fabsf(wrap180(axes_of(g_view).yaw - MG.tur_yaw)) < 10;
+            // e con la mira scritta ferma: appena le mani girano l'arma parte qualche fotogramma dopo, e la stima di quei
+            // fotogrammi era sbagliata di 25 gradi (sh_collina5)
+            float vp_now = g_have_view ? axes_of(g_view).pitch : 0.0f;
+            v_steady = view_on && fabsf(wrap180(loc - v_lastloc)) < 0.3f && fabsf(wrap180(MG.wr_y - v_lastwr)) < 0.3f &&
+                       (!sh_ff || (fabsf(MG.wr_p - v_lastwp) < 0.3f && fabsf(vp_now - v_lastvp) < 0.3f))
+                           ? v_steady + 1 : 0;
+            v_lastloc = loc; v_lastwr = MG.wr_y; v_lastwp = MG.wr_p; v_lastvp = vp_now;
+            // scarti nel sistema della jeep: correzione continua (vista e mira portate nel sistema della jeep; il
+            // beccheggio del gioco non e' scritto + scarto fisso: con l'arma di lato sulla jeep inclinata sbagliava fino
+            // a 40 gradi, sh_collina7). Guadagno 0,05 per fotogramma (la vista arriva 5-8 fotogrammi dopo), solo con la
+            // mira che gira meno di 0,5 gradi per fotogramma
+            static float lap_prev = 1e9f, lay_prev = 1e9f;
+            if (sh_ff && view_on) {
+                ViewAxes va = axes_of(g_view);
+                float lvp, lvy, lap, lay;
+                to_jeep(va.pitch, va.yaw, lvp, lvy);
+                aim_jeep(lap, lay);
+                bool slow = fabsf(lap - lap_prev) < 0.5f && fabsf(wrap180(lay - lay_prev)) < 0.5f;
+                float ep = lvp - lap, ey = wrap180(lay - lvy);
+                g_mg_ep = ep; g_mg_ey = -ey; g_mg_have_e = true;
+                // solo scarti piccoli: con il rollio nel calcolo il modello sbaglia meno di un grado (sh_rollio1), e gli
+                // scarti grandi sono scosse della telecamera del gioco (esplosioni: vista spostata di 14-20 gradi in un
+                // fotogramma con arma, mira e jeep ferme, sh_rollio2) o l'arma che sta ancora girando; prima la
+                // correzione li inseguiva e poi tornava piano, l'arma "sposta il puntamento da sola" (l'utente 25/12)
+                // calci dell'arma (esplosioni vicine: la canna salta di 15-20 gradi in un fotogramma con mira e jeep ferme e
+                // torna in mezzo secondo, sh_curva10): un secondo senza correzione, che li rincorreva
+                static float lvp_prev = 1e9f, lvy_prev = 1e9f;
+                static int kick_hold = 0;
+                if (slow && lvp_prev < 1e8f && (fabsf(lvp - lvp_prev) > 2.5f || fabsf(wrap180(lvy - lvy_prev)) > 2.5f)) { kick_hold = 70; g_mg_kick = 1; }
+                else if (g_mg_kick > 0 && ++g_mg_kick > 70) g_mg_kick = 0;
+                const float dvp = lvp_prev < 1e8f ? lvp - lvp_prev : 0, dvy = lvy_prev < 1e8f ? wrap180(lvy - lvy_prev) : 0;
+                lvp_prev = lvp; lvy_prev = lvy;
+                if (kick_hold > 0) kick_hold--;
+                if (slow && kick_hold == 0 && fabsf(ep) < 8 && fabsf(ey) < 12) {
+                    vP = (std::max)(-45.0f, (std::min)(45.0f, vP + 0.05f * ep));
+                    vYc = (std::max)(-30.0f, (std::min)(30.0f, vYc + 0.05f * ey));
+                }
+                {   // episodi con l'arma lontana dalle mani (oltre 3 gradi): un secondo fotogramma per fotogramma, per capire
+                    // se e' il gioco (esplosioni, colpi subiti) o l'arma che resta indietro (sessione dell'utente 25/12 23:14:
+                    // "verso la fine diversi colpi non sono andati a segno" puntando un veicolo nemico). Al massimo 3000 righe
+                    static int ep_win = 0, ep_lines = 0;
+                    if (fabsf(ep) > 3 || fabsf(ey) > 3) { if (ep_win == 0) logf("mohaa: (mira) inizio episodio, arma lontana dalle mani"); ep_win = 60; }
+                    if (ep_win > 0 && ep_lines < 3000) {
+                        ep_win--; ep_lines++;
+                        logf("mohaa: (mira) scarto %.1f %.1f, mani %.1f %.1f (passo %.2f %.2f), arma %.1f %.1f (passo %.2f %.2f), jeep %.1f %.1f %.1f, scatto %d",
+                             -ey, ep, lap, lay, lap_prev < 1e8f ? lap - lap_prev : 0, lay_prev < 1e8f ? wrap180(lay - lay_prev) : 0,
+                             lvp, lvy, dvp, dvy, MG.veh_ang[0], MG.veh_ang[1], MG.veh_ang[2], g_mg_kick);
+                    } else if (ep_win > 0) ep_win--;
+                }
+                lap_prev = lap; lay_prev = lay;
+                {   // PCVR_VT_LOG=6: ogni fotogramma, per ricavare come il gioco applica beccheggio e rollio della jeep
+                    const char* vl6 = getenv("PCVR_VT_LOG");
+                    if (vl6 && vl6[0] == '6')
+                        logf("mohaa: (vt6) scritto %.2f %.2f, vista nella jeep %.2f %.2f, mira %.2f %.2f, jeep %.2f %.2f %.2f, canna %.2f %.2f, scarti %.2f %.2f, mondo: vista %.2f %.2f mira %.2f %.2f",
+                             MG.wr_p, MG.wr_y, lvp, lvy, lap, lay, MG.veh_ang[0], MG.veh_ang[1], MG.veh_ang[2],
+                             *(const float*)(e + 0x85C), *(const float*)(e + 0x860), vP, vYc, va.pitch, va.yaw, MG.tgt_pitch, MG.tgt_yaw);
+                }
+                static int nl = 0;
+                if (getenv("PCVR_VT_LOG") && nl++ % 45 == 0)
+                    logf("mohaa: (vt) sistema jeep: mira %.1f %.1f, vista %.1f %.1f, scarti %.1f %.1f, jeep %.0f %.0f %.0f",
+                         lap, lay, lvp, lvy, vP, vYc, MG.veh_ang[0], MG.veh_ang[1], MG.veh_ang[2]);
+            }
+            // quale delle due imbardate segue l'arma, anche mentre si muove (la stima qui sotto vuole l'arma ferma 20
+            // fotogrammi: con le mani in movimento dopo la ripresa dalla morte arrivava dopo 15 s, e intanto l'arma girava
+            // con la jeep fino a 90 gradi, "quando curva la mitragliatrice si allontana", l'utente 25/12,
+            // tests\copia_sh_curva_20261225). Scarto medio dell'arma da ciascuna previsione (mondo: arma = scritta;
+            // riferimento fisso: arma = scritta + jeep - B, B quello stimato o 0, lo script della collinetta); si cambia
+            // quando una e' chiaramente migliore (le due coincidono con la jeep girata verso B)
+            // imbardata dell'arma come angolo di Eulero nel mondo (Spearhead: canna = scritta + jeep - B come angoli di
+            // Eulero, sh_rollio4): quella della vista, che sull'arma coincide; l'imbardata della base (+0x20 = jeep +
+            // locale) sulle pendenze ne differisce di qualche grado e le stime di B erravano di 5 (sh_curva8). AA: come prima
+            const float yE = sh_ff && g_have_view ? axes_of(g_view).yaw : MG.tur_yaw;
+            static float e_w = 0, e_f = 0;
+            static int e_n = 0;
+            static const void* e_obj = nullptr;
+            if (MG.obj != e_obj) { e_obj = MG.obj; e_n = 0; e_w = e_f = 0; }
+            // si riparte da capo a ogni cambio (fine della scena, stima da fermi) e nella scena: scarti vecchi, di prima
+            // della scena, la riportavano subito al mondo (sh_collina20)
+            static bool e_on = false;
+            if (vB_on != e_on || MG.cine) { e_on = vB_on; e_n = 0; e_w = e_f = 0; }
+            if (sh_ff && view_on) {
+                float Bg = vB_on ? vB : 0.0f;
+                float dw = fabsf(wrap180(yE - MG.wr_y));
+                float df = fabsf(wrap180(yE - (MG.wr_y + MG.veh_yaw - Bg)));
+                e_w += 0.03f * ((std::min)(dw, 90.0f) - e_w);
+                e_f += 0.03f * ((std::min)(df, 90.0f) - e_f);
+                if (++e_n > 60) {
+                    // anche quando una e' chiaramente migliore pur con scarti piccoli (oltre 6 gradi e meno del 40%): save
+                    // caricato dopo la collinetta con la jeep a 17 gradi dal riferimento, prima 400 fotogrammi (4,5 s) con
+                    // l'arma 4-15 gradi fuori, finche' la jeep non girava abbastanza (sessione dell'utente 25/12 23:23:
+                    // "i colpi al veicolo che non sono andati a segno sono parecchi")
+                    bool sw = vB_on ? ((e_f > 25 && e_w + 15 < e_f) || (e_n > 90 && e_f > 6 && e_w < 0.4f * e_f))
+                                    : ((e_w > 25 && e_f + 15 < e_w) || (e_n > 90 && e_w > 6 && e_f < 0.4f * e_w));
+                    if (sw) {
+                        logf("mohaa: .30 del mezzo: l'arma segue %s (scarto medio mondo %.1f, riferimento fisso %.1f gradi, jeep %.1f)",
+                             vB_on ? "l'imbardata nel mondo" : "il riferimento fisso, lo correggo", e_w, e_f, MG.veh_yaw);
+                        if (!vB_on) vB = Bg;
+                        vB_on = !vB_on; cy = vYc = 0; e_n = 0; e_w = e_f = 0; e_on = vB_on;
+                    }
+                }
+            }
+            if (v_steady >= 20) {
+                v_steady = 0;   // dopo ogni stima si aspetta che l'arma si fermi di nuovo
+                float k = wrap180(yE - MG.wr_y);   // arma - scritta = jeep - B
+                bool on = fabsf(k) > 20;
+                // con il riferimento fisso e la jeep girata verso di lui anche k e' piccolo (k = jeep - B): non vuol dire
+                // che l'imbardata sia tornata nel mondo. Si torna al mondo solo se il riferimento fisso prevedeva una k
+                // grande (pendenze dopo la collinetta: jeep passata per 3 gradi con B = 0, "di nuovo nel mondo", e
+                // poi l'arma girava con la jeep fino a 74 gradi, "va per i fatti suoi", l'utente 25/12)
+                if (eng::is_spearhead() && vB_on && !on && fabsf(wrap180(MG.veh_yaw - vB)) < 30) on = true;   // (solo Spearhead)
+                // Spearhead, riferimento gia' trovato: le nuove stime differiscono di pochi gradi (vista in ritardo, scosse)
+                // e ogni cambio spostava l'arma di 5-7 gradi (sh_curva9); sotto i 10 gradi resta, il resto lo fa la
+                // correzione lenta
+                bool keep = sh_ff && on && vB_on && fabsf(wrap180(MG.veh_yaw - k - vB)) < 10;
+                if (keep) { /* niente */ }
+                else if (on != vB_on || (on && fabsf(wrap180(MG.veh_yaw - k - vB)) > 5))
+                    logf("mohaa: .30 del mezzo: imbardata scritta %s (arma - scritta %.1f gradi, jeep %.1f)",
+                         on ? "relativa a un riferimento fisso, la correggo" : "di nuovo nel mondo", k, MG.veh_yaw);
+                if (!keep) {
+                    if (on != vB_on) cy = vYc = 0;
+                    vB_on = on;
+                    vB = wrap180(MG.veh_yaw - k);
+                }
+            }
+        }
+        float vK = (MG.veh && vB_on) ? wrap180(MG.veh_yaw - vB) : 0.0f;
         if (MG.veh && g_have_view) {
             ViewAxes va = axes_of(g_view);
             float ep = MG.tgt_pitch - va.pitch, ey = wrap180(MG.tgt_yaw - va.yaw);
@@ -4761,9 +5624,38 @@ void mg_write_aim() {
                 logf("mohaa: (vt) mira %.1f %.1f, vista %.1f %.1f, correzione %.1f %.1f", MG.tgt_yaw, MG.tgt_pitch, va.yaw,
                      va.pitch, cy, cp);
         } else { cp = cy = 0; }
-        *(float*)(e + TG(0x68C)) = MG.tgt_pitch + cp;
-        *(float*)(e + TG(0x690)) = wrap180(MG.tgt_yaw + cy);
-        MG.wr_p = MG.tgt_pitch + cp; MG.wr_y = wrap180(MG.tgt_yaw + cy);
+        float wp = MG.tgt_pitch + cp, wy = wrap180(MG.tgt_yaw + cy - vK);
+        if (sh_ff) {
+            float lp, ly;
+            aim_jeep(lp, ly);
+            // il beccheggio del gioco si sposta di beccheggio della jeep * (1 - cos(imbardata nella jeep)): misurato
+            // in sh_collina8 (jeep a 14 gradi: 1,9 gradi con l'arma a 31, 23 a 129)
+            float jp = wrap180(MG.veh_ang[0]);
+            // il gioco aggiunge al beccheggio scritto anche il rollio della jeep per il seno dell'imbardata (sh_rollio1,
+            // 590 fotogrammi fermi: vista = scritto + beccheggio*(1-cos) + rollio*sin, coefficienti 1,04 e 1,00, scarto
+            // 0,4 gradi; senza il rollio 9,6 gradi, fino a 20 nelle curve inclinate: "ci sono degli attimi che sposta il
+            // puntamento da sola", l'utente 25/12)
+            // Regola esatta (sh_rollio4: scarto 0,04 gradi di beccheggio e 0,3 di imbardata su 126 fotogrammi fermi; le
+            // due sopra ne sono l'approssimazione): il gioco somma gli angoli scritti a quelli della jeep come angoli di
+            // Eulero, canna nel mondo = (scritto_b + beccheggio jeep, scritto_i + imbardata jeep - B). Quindi: direzione
+            // voluta nella jeep -> mondo (rotazione della jeep) -> angoli di Eulero -> meno quelli della jeep. Con le due
+            // approssimazioni, girata a destra sulle pendenze l'arma restava fuori di 5-8 gradi (sh_curva7)
+            (void)jp;
+            {
+                float lpc = lp - vP, lyc = ly + vYc;
+                vm::Vec3 F, RT, U;
+                angvec(MG.veh_ang[0], MG.veh_ang[1], MG.veh_ang[2], F, RT, U);
+                float x = cosf(lpc * RAD) * cosf(lyc * RAD), yl = cosf(lpc * RAD) * sinf(lyc * RAD), z = -sinf(lpc * RAD);
+                vm::Vec3 d{F.x * x - RT.x * yl + U.x * z, F.y * x - RT.y * yl + U.y * z, F.z * x - RT.z * yl + U.z * z};
+                float P = -asinf((std::max)(-1.0f, (std::min)(1.0f, d.z))) * DEG, Y = atan2f(d.y, d.x) * DEG;
+                wp = P - wrap180(MG.veh_ang[0]);
+                wy = wrap180(Y - MG.veh_yaw + (vB_on ? vB : MG.veh_yaw));
+            }
+            cp = cy = 0;   // niente correzione ad anello: la sostituisce questo
+        }
+        *(float*)(e + TG(0x68C)) = wp;
+        *(float*)(e + TG(0x690)) = wy;
+        MG.wr_p = wp; MG.wr_y = wy;
         *(float*)(e + TG(0x698)) = q(eng::viewangles[0]);
         *(float*)(e + TG(0x69C)) = q(eng::viewangles[1]);
         if (said != MG.obj) { said = MG.obj; logf("mohaa: mitragliatrice: mira scritta direttamente nell'arma (%.1f %.1f)", MG.tgt_yaw, MG.tgt_pitch); }
@@ -4786,12 +5678,37 @@ void mg_zones() {
         const float* z = C.mg_zone;
         // cubi sul modello, anche con l'arma inclinata (l'utente: la si prende com'e' e la si porta in piano a mano)
         vm::Vec3 F = MG.f, R = MG.r, U = MG.u;
+        vm::Vec3 P = MG.piv;
+        if (MG.veh && eng::is_spearhead() && MG.have_tgt && MG.have_veh_yaw) {
+            // .30 della jeep (Spearhead): l'arma si disegna sui cubi, quindi i cubi stanno sulla jeep: perno inclinato
+            // con la jeep (MG.piv, con MG.tilt_w) e assi = mira nella jeep ruotata dalla jeep (beccheggio e rollio
+            // filtrati come l'anello). Con i cubi in orizzontale (prova precedente) l'arma disegnata saliva e scendeva
+            // rispetto alla jeep: "non mantiene la posizione locale della jeep come altezza" (l'utente 25/12)
+            float lp = MG.tgt_pitch, ly = wrap180(MG.tgt_yaw - MG.veh_yaw_f);
+            vm::Vec3 Fj, Rj, Uj;
+            auto av = [](float p, float yw, float r, vm::Vec3& f, vm::Vec3& rt, vm::Vec3& u) {
+                float sp_ = sinf(p * RAD), cp_ = cosf(p * RAD), sy_ = sinf(yw * RAD), cy_ = cosf(yw * RAD), sr = sinf(r * RAD), cr = cosf(r * RAD);
+                f = vm::Vec3{cp_ * cy_, cp_ * sy_, -sp_};
+                rt = vm::Vec3{-sr * sp_ * cy_ + cr * sy_, -sr * sp_ * sy_ - cr * cy_, -sr * cp_};
+                u = vm::Vec3{cr * sp_ * cy_ + sr * sy_, cr * sp_ * sy_ - sr * cy_, cr * cp_};
+            };
+            av(MG.tilt_fp, MG.veh_yaw_f, MG.tilt_fr, Fj, Rj, Uj);
+            auto loc = [&](float p, float yw) {   // direzione nella jeep (beccheggio, imbardata a sinistra) -> mondo
+                float x = cosf(p * RAD) * cosf(yw * RAD), yl = cosf(p * RAD) * sinf(yw * RAD), z = -sinf(p * RAD);
+                return vm::Vec3{Fj.x * x - Rj.x * yl + Uj.x * z, Fj.y * x - Rj.y * yl + Uj.y * z, Fj.z * x - Rj.z * yl + Uj.z * z};
+            };
+            F = loc(lp, ly);
+            vm::Vec3 L = loc(0, ly + 90);   // sinistra dell'arma, nel piano della jeep
+            R = vm::Vec3{-L.x, -L.y, -L.z};
+            U = vm::Vec3{R.y * F.z - R.z * F.y, R.z * F.x - R.x * F.z, R.x * F.y - R.y * F.x};   // r x f
+            // (r x f e' su: r = f x u)
+        }
         for (int i = 0; i < 2; i++) {
             // cubo della mano i: la sinistra a sinistra. Mancini: la mano 0 del gioco e' il controller destro
             float s = (i == 0) != cfg().vr_left_handed ? -1.0f : 1.0f;
-            vm::Vec3 w{MG.piv.x + (-F.x * z[0] + R.x * s * z[1] + U.x * z[2]) * upm,
-                       MG.piv.y + (-F.y * z[0] + R.y * s * z[1] + U.y * z[2]) * upm,
-                       MG.piv.z + (-F.z * z[0] + R.z * s * z[1] + U.z * z[2]) * upm};
+            vm::Vec3 w{P.x + (-F.x * z[0] + R.x * s * z[1] + U.x * z[2]) * upm,
+                       P.y + (-F.y * z[0] + R.y * s * z[1] + U.y * z[2]) * upm,
+                       P.z + (-F.z * z[0] + R.z * s * z[1] + U.z * z[2]) * upm};
             MG.zone[i] = world_to_body(w);
             MG.zone_w[i] = w;
             if (g_hand_ok[i]) {
@@ -4955,12 +5872,36 @@ void mg_update() {
                 have = false;
                 st::recenter();
             }
+            // (dopo il ricentro della salita: ripresa dopo la morte dall'autosave all'inizio della scena, i due nello stesso
+            // fotogramma, e il ricentro annullava il giro verso la telecamera)
+            // scena di un'altra telecamera (collinetta di t2l2: si guarda il camion dal basso che salta dal burrone):
+            // all'inizio ti si gira verso dove guarda la telecamera del gioco; durante l'anello resta fermo; alla fine
+            // corpo e arma dritti come la jeep e ricentro (l'utente 25/12: guardando verso il camion durante la scena,
+            // l'anello seguiva il visore e alla ripresa la mitragliatrice era "completamente sbagliata")
+            static bool was_cine = false;
+            if (MG.veh && MG.cine != was_cine) {
+                float hq[4], hp[3];
+                if (MG.cine && A.init && g_have_view && st::head_pose(hq, hp)) {
+                    vm::Vec3 hf = vm::qrot(vm::Quat{hq[0], hq[1], hq[2], hq[3]}, {0, 0, 1});
+                    float a = hf.x * hf.x + hf.z * hf.z > 1e-4f ? atan2f(hf.x, hf.z) * DEG : 0.0f;
+                    ViewAxes va = axes_of(g_view);
+                    logf("mohaa: mitragliatrice del mezzo: scena con un'altra telecamera, ti giro verso di lei (imbardata %.1f, beccheggio %.1f; corpo era %.1f)",
+                         va.yaw, va.pitch, A.body_yaw);
+                    A.body_yaw = wrap180(va.yaw + a);
+                } else if (!MG.cine) {
+                    logf("mohaa: mitragliatrice del mezzo: fine della scena, corpo e arma rimessi come alla salita");
+                    g_veh_reset = true;
+                }
+                was_cine = MG.cine;
+            }
+            if (!MG.veh) was_cine = false;
             if (MG.veh && MG.have_veh_yaw) {
                 if (!have) { vy = MG.veh_yaw; have = true; }
                 float d = wrap180(MG.veh_yaw - vy);
                 if (fabsf(d) > 45) { vy = MG.veh_yaw; d = 0; }   // salto: non e' una curva
                 float step = 0.2f * d;
                 vy = wrap180(vy + step);
+                MG.veh_yaw_f = vy;
                 if (A.init) A.body_yaw = wrap180(A.body_yaw + step);
                 MG.tgt_yaw = wrap180(MG.tgt_yaw + step);
                 MG.want_yaw = wrap180(MG.want_yaw + step);
@@ -4999,7 +5940,7 @@ void mg_update() {
                     // (provato a fermarlo sparando, richiesta dell'utente 12/12: "bloccare la rotazione mentre si spara
                     // non va bene", tolto)
                     bool firing = (g_hand_ok[0] && g_hand[0].trigger > 0.5f) || (g_hand_ok[1] && g_hand[1].trigger > 0.5f);
-                    float step = C.mg_jeep_stick ? 0.0f : 0.2f * wrap180(a - MG.ring);   // visore: filtro leggero
+                    float step = C.mg_jeep_stick || MG.cine ? 0.0f : 0.2f * wrap180(a - MG.ring);   // visore: filtro leggero (fermo nelle scene)
                     if (sstep != 0 && A.init) {
                         A.body_yaw = wrap180(A.body_yaw - sstep);
                         MG.tgt_yaw = wrap180(MG.tgt_yaw - sstep);
@@ -5075,15 +6016,25 @@ void mg_update() {
         MG.anchor_live = false;
         MG.off = vm::Vec3{0, 0, 0};
         vm::Vec3 raw = world_to_body(MG.piv);
+        if (MG.veh) raw = v3sub(raw, MG.tilt_d);   // (anello orizzontale; l'inclinazione si rimette sotto)
         if (MG.veh) {
             // perno nel corpo: fermo (preso nei primi fotogrammi) e girato dell'anello attorno all'asse verticale
             float cr = cosf(MG.ring_piv * RAD), sr = sinf(MG.ring_piv * RAD);   // quello di MG.piv (raw)
             // (relativo al centro dell'anello = testa di quel fotogramma)
             float rx = raw.x - MG.hc_px, rz = raw.z - MG.hc_pz;
-            if (MG.mount_frames <= 20)
-                MG.anchor0 = vm::Vec3{rx * cr - rz * sr, raw.y, rx * sr + rz * cr};
+            // il perno fermo si prende come con la jeep in piano: senza la parte dell'inclinazione che sposta il mondo.
+            // Preso alla fine della scena della collinetta (jeep ferma a 14 gradi) la conteneva, e restava per sempre:
+            // occhi 19 unita' indietro e maniglie 24 avanti nella jeep, cubi a 73 cm dalle mani (l'utente 25/12: "la
+            // mitragliatrice si e' allontanata e non riuscivo piu' a raggiungere i cubi"; sh_post9/10)
+            if (MG.mount_frames <= 20) {
+                vm::Vec3 r0 = v3sub(world_to_body(v3sub(MG.piv, MG.tilt_x)), MG.tilt_d);
+                float rx0 = r0.x - MG.hc_px, rz0 = r0.z - MG.hc_pz;
+                MG.anchor0 = vm::Vec3{rx0 * cr - rz0 * sr, r0.y, rx0 * sr + rz0 * cr};
+            }
             const vm::Vec3& a0 = MG.anchor0;
             MG.piv_anchor = vm::Vec3{MG.hc_px + a0.x * cr + a0.z * sr, a0.y, MG.hc_pz - a0.x * sr + a0.z * cr};
+            MG.piv_anchor = v3add(MG.piv_anchor, MG.tilt_d);
+            raw = v3add(raw, MG.tilt_d);
             if (MG.mount_frames > 20) { MG.off = v3scale(v3sub(MG.piv_anchor, raw), upm); MG.anchor_live = true; }
         } else
         // presa con le mani: si resta esattamente dove si era (l'utente): il perno resta nel punto del corpo in cui era
@@ -5216,7 +6167,7 @@ void mg_update() {
         // le mani hanno preso le maniglie con l'arma in quella posa: da subito la muovono loro (prima si aspettavano 20
         // fotogrammi e la taratura si faceva sull'arma gia' scattata)
         float th0 = wrap180(A.body_yaw - MG.tgt_yaw), al0 = -MG.tgt_pitch;
-        vm::Vec3 v0 = v3sub(MG.grab_mid, MG.piv_anchor);
+        vm::Vec3 v0 = v3sub(MG.grab_mid, v3sub(MG.piv_anchor, MG.veh ? MG.tilt_d : vm::Vec3{0, 0, 0}));
         float l0 = v3len(v0);
         if (l0 > 0.05f) {
             v0 = v3scale(v0, 1.0f / l0);
@@ -5237,7 +6188,9 @@ void mg_update() {
     g = v3scale(g, 1.0f / nh);
     // l'arma gira attorno al perno: le mani (rispetto al perno) sono un punto fisso dell'arma, ricavato alla presa.
     // Rotazione rigida esatta: l'imbardata dalla componente laterale, poi il beccheggio nel piano verticale della canna
-    vm::Vec3 v = v3sub(g, MG.piv_anchor);
+    // .30 della jeep: perno senza lo spostamento per l'inclinazione della jeep (la mira e' nel sistema della jeep: con il
+    // perno inclinato le mani ferme giravano l'arma di 20-40 gradi sulle pendenze, sh_pendenze2)
+    vm::Vec3 v = v3sub(g, v3sub(MG.piv_anchor, MG.veh ? MG.tilt_d : vm::Vec3{0, 0, 0}));
     float vl = v3len(v);
     if (vl < 0.05f) return;
     v = v3scale(v, 1.0f / vl);
@@ -5349,7 +6302,7 @@ void mg_controls(bool* in) {
 
 void draw_mg_zones(IDirect3DDevice9* dev, const float view[16], const float proj[16]) {
     // (sulla .30 della jeep anche da saliti: l'utente li vuole vedere, 12/12)
-    if (!C.mg_hands || !(MG.nearby || (mg_mounted() && MG.veh)) || !A.active) return;
+    if (!C.mg_hands || !(MG.nearby || (mg_mounted() && MG.veh)) || !A.active || mg_cine()) return;   // (non nelle scene)
     float upm = cfg().vr_units_per_meter;
     struct V { float x, y, z; DWORD col; };
     V v[2 * 12 * 2 + 16 * 6];
@@ -5568,6 +6521,114 @@ void gmp_after(void* w, float* pos, float* fwd, float* right, float* up) {
         else if (!st::head_pose(hq, hp)) why = "testa non tracciata";
         if (why) {
             if (SH.n++ < 300) logf("mohaa: colpo dalla mano: no (%s), colpo del gioco", why);
+            // postazione: da dove e verso dove spara davvero il gioco, rispetto al punto colpito dal laser (l'utente 25/12
+            // 23:30: "sparo al veicolo una decina di volte e non lo becco mai", con arma e mani allineate entro 1 grado)
+            static int nmg = 0;
+            if (mg_mounted() && fwd && nmg < 400) {
+                vm::Vec3 bo, bd;
+                barrel_ray(bo, bd, nullptr);
+                float upm = cfg().vr_units_per_meter, dist = aim_distance();
+                float hb[3] = {bo.x + bd.x * dist, bo.y + bd.y * dist, bo.z + bd.z * dist}, ob[3] = {bo.x, bo.y, bo.z},
+                      db[3] = {bd.x, bd.y, bd.z};
+                vm::Vec3 hit = body_to_world(hb, true), lo = body_to_world(ob, true), ld = v3norm(body_to_world(db, false));
+                vm::Vec3 gp{pos[0], pos[1], pos[2]}, gf = v3norm(vm::Vec3{fwd[0], fwd[1], fwd[2]});
+                vm::Vec3 tohit = v3sub(hit, gp);
+                float th = v3len(tohit), along = dot(tohit, gf);
+                float miss = v3len(v3sub(tohit, v3scale(gf, along)));   // distanza del punto del laser dalla linea del colpo
+                float ang_dir = acosf((std::max)(-1.0f, (std::min)(1.0f, dot(gf, ld)))) * 57.2958f;
+                float ang_hit = th > 1 ? acosf((std::max)(-1.0f, (std::min)(1.0f, along / th))) * 57.2958f : 0;
+                vm::Vec3 cp = cam_pos(g_view);
+                nmg++;
+                logf("mohaa: colpo della postazione: parte da %.0f %.0f %.0f (laser da %.0f %.0f %.0f, telecamera %.0f %.0f %.0f), "
+                     "laser a %.1f m; direzione del colpo - laser %.1f gradi, verso il punto del laser %.1f gradi, lo manca di %.2f m",
+                     gp.x, gp.y, gp.z, lo.x, lo.y, lo.z, cp.x, cp.y, cp.z, dist, ang_dir, ang_hit, miss / upm);
+                // cosa tocca il colpo: traccia del gioco lungo la sua linea (salta l'arma stessa)
+                if (g_gtrace) __try {
+                    vm::Vec3 end = v3add(gp, v3scale(gf, 8192));
+                    TraceT t{};
+                    float s3[3] = {gp.x, gp.y, gp.z}, e3[3] = {end.x, end.y, end.z};
+                    g_gtrace(&t, s3, g_vec_zero, g_vec_zero, e3, w, SH_MASK, 0, "pcvr colpo della postazione", 0);
+                    char mdl[96] = "", tn[64] = "";
+                    unsigned rva = 0;
+                    const BYTE* en = nullptr;
+                    if (t.gent && mem_readable((const BYTE*)t.gent + 0x308, 4)) en = *(const BYTE* const*)((const BYTE*)t.gent + 0x308);
+                    if (en && mem_readable(en, 0x60)) {
+                        game_cstr(en, 0x58, mdl, sizeof mdl);
+                        game_cstr(en, 0x34, tn, sizeof tn);
+                        rva = (unsigned)(*(const uintptr_t*)en - (uintptr_t)GetModuleHandleA("gamex86.dll"));
+                    }
+                    logf("mohaa: colpo della postazione: tocca a %.1f m l'entita' %d '%s' '%s' (tabella +%X)%s%s",
+                         t.fraction * 8192 / upm, t.ent, mdl, tn, rva, t.startsolid ? ", parte nel solido" : "",
+                         t.fraction >= 1 ? ", niente" : "");
+                    // mezzi vicini (modello models/vehicles/, entro 80 m, non il nostro): dove sono rispetto al colpo
+                    HMODULE gm = GetModuleHandleA("gamex86.dll");
+                    const BYTE* gl = (const BYTE*)gm + inv_globals();
+                    const BYTE* ge = *(const BYTE* const*)(gl + 0x90);
+                    int sz = *(const int*)(gl + 0x94), n = *(const int*)(gl + 0x98);
+                    if (ge && sz == 0x364 && n > 1 && n < 4096) {
+                        int shown = 0;
+                        for (int i = 1; i < n; i++) {
+                            const BYTE* e = *(const BYTE* const*)(ge + (size_t)i * sz + 0x308);
+                            if (!e || !mem_readable(e, 0x60)) continue;
+                            char vm_[96];
+                            if (!game_cstr(e, 0x58, vm_, sizeof vm_) || !strstr(vm_, "vehicles/")) continue;
+                            const float* o = (const float*)(e + 0x14);
+                            vm::Vec3 to = v3sub(vm::Vec3{o[0], o[1], o[2]}, gp);
+                            float d = v3len(to);
+                            if (d < 150 || d > 80 * upm) continue;   // il nostro mezzo e la sua arma sono a meno di 3 m
+                            if (shown >= 6) continue;
+                            float al = dot(to, gf), off = v3len(v3sub(to, v3scale(gf, al)));
+                            char tn2[64] = "";
+                            game_cstr(e, 0x34, tn2, sizeof tn2);
+                            // scatola di collisione del mezzo (absmin +0x74, absmax +0x80): la linea del colpo la attraversa? e il
+                            // punto del laser e' dentro? (l'utente 26/12: "se gli sparo sul fianco non lo prendo", in 2D si')
+                            const float* bmn = (const float*)(e + 0x74);
+                            const float* bmx = (const float*)(e + 0x80);
+                            float t0 = 0, t1 = 1e9f;
+                            const float pg[3] = {gp.x, gp.y, gp.z}, dg[3] = {gf.x, gf.y, gf.z};
+                            for (int ax = 0; ax < 3; ax++) {
+                                if (fabsf(dg[ax]) < 1e-6f) { if (pg[ax] < bmn[ax] || pg[ax] > bmx[ax]) t0 = 2e9f; continue; }
+                                float ta = (bmn[ax] - pg[ax]) / dg[ax], tb = (bmx[ax] - pg[ax]) / dg[ax];
+                                if (ta > tb) std::swap(ta, tb);
+                                t0 = (std::max)(t0, ta); t1 = (std::min)(t1, tb);
+                            }
+                            bool thru = t0 <= t1;
+                            // altezza della linea del colpo quando passa sopra il centro della scatola, rispetto al bordo alto
+                            float cx = (bmn[0] + bmx[0]) / 2, cy = (bmn[1] + bmx[1]) / 2;
+                            float tc = dot(v3sub(vm::Vec3{cx, cy, gp.z}, gp), gf) / (std::max)(1e-3f, gf.x * gf.x + gf.y * gf.y);
+                            float zc = gp.z + gf.z * tc;
+                            bool lin = hit.x >= bmn[0] - 4 && hit.x <= bmx[0] + 4 && hit.y >= bmn[1] - 4 && hit.y <= bmx[1] + 4 &&
+                                       hit.z >= bmn[2] - 4 && hit.z <= bmx[2] + 4;
+                            logf("mohaa: colpo della postazione: mezzo %d '%s' '%s' a %.1f m, la linea del colpo passa a %.1f m dal suo centro (%.1f gradi)%s; "
+                                 "scatola %.0f x %.0f x %.0f unita' (z %.0f..%.0f), la linea %s, sopra il centro a z %.0f (%+.2f m dal bordo alto), laser a z %.0f %s",
+                                 i, vm_, tn2, d / upm, off / upm, atan2f(off, al) * 57.2958f, al < 0 ? ", dietro" : "", bmx[0] - bmn[0],
+                                 bmx[1] - bmn[1], bmx[2] - bmn[2], bmn[2], bmx[2], thru ? "LA ATTRAVERSA" : "non la attraversa", zc,
+                                 (zc - bmx[2]) / upm, hit.z, lin ? "(dentro la scatola)" : "(fuori dalla scatola)");
+                            shown++;
+                            // prova (PCVR_VEH_DIFF): valori del mezzo cambiati dal colpo prima (per trovare la salute)
+                            static const bool vdiff = (getenv)("PCVR_VEH_DIFF") != nullptr;
+                            static const BYTE* vd_e[8]; static float vd_v[8][0x200]; static int vd_n = 0;
+                            if (vdiff && mem_readable(e, 0x800)) {
+                                int k = 0;
+                                while (k < vd_n && vd_e[k] != e) k++;
+                                const float* fv = (const float*)e;
+                                if (k == vd_n && vd_n < 8) { vd_e[vd_n] = e; memcpy(vd_v[vd_n], fv, 0x800); vd_n++; }
+                                else if (k < vd_n) {
+                                    char buf[1400]; int bl = 0, nc = 0;
+                                    for (int j = 0x38; j < 0x200 && nc < 30; j++) {
+                                        float a = vd_v[k][j], c = fv[j];
+                                        if (a != c && fabsf(a) < 1e5f && fabsf(c) < 1e5f && fabsf(a) > 1e-3f) {
+                                            bl += sprintf_s(buf + bl, sizeof buf - bl, " +%X %.1f->%.1f", j * 4, a, c); nc++;
+                                        }
+                                    }
+                                    memcpy(vd_v[k], fv, 0x800);
+                                    if (nc) logf("mohaa: (prova) mezzo %d cambiato:%s", i, buf);
+                                }
+                            }
+                        }
+                    }
+                } __except (EXCEPTION_EXECUTE_HANDLER) {}
+            }
             return;
         }
         vm::Vec3 bo, bd;
@@ -7978,7 +9039,7 @@ void on_eye(const DrawInfo& d, const EyeInfo& e) {
         }
         vm::Mat4 hand = vm::pose_matrix(hq, vm::Vec3{h.p[0] * upm, h.p[1] * upm, h.p[2] * upm});
         vm::Mat4 bi = rigid_inverse(body_full(g_view));
-        vm::Mat4 v = gv * flip * g * tilt * lh_mirror() * grenade_hand_fix() * hand * bi * vm::Mat4::from(e.eye_view);
+        vm::Mat4 v = gv * flip * g * tilt * lh_mirror() * grenade_hand_fix() * calib_weapon_mat() * hand * bi * vm::Mat4::from(e.eye_view);
         d.dev->SetTransform(D3DTS_VIEW, (const D3DMATRIX*)v.m);
         // maniche con l'IK: il modello le ha solo dalla parte che la telecamera vede nella posa del gioco; con le braccia
         // in altre pose si vedeva il bordo aperto come un lembo (save dell'utente col pack 24/12, tests\aa_pack6): si
@@ -8100,6 +9161,9 @@ void on_present(IDirect3DDevice9* dev) {
     fr_head_update();
     inv_probe();
     inv_names_probe();
+    inv_bad_probe();
+    veh_health_watch();
+    calib_session_tick();
     if (getenv("PCVR_TER_CULL0") && eng::ter_cull) set_cvar_ptr(eng::ter_cull, 0);   // prova: comportamento vecchio
     {
         static int last = -1, nl = 0;
@@ -8355,6 +9419,9 @@ void on_present(IDirect3DDevice9* dev) {
             g_pause_keep = false;
             logf("mohaa: corpo inizializzato (imbardata %.1f gradi%s)%s", A.body_yaw, wait > 180 ? ", vista non trovata: ripiego" : "",
                  moved && C.recenter_on_load ? ", ricentro (livello caricato)" : "");
+            // calibrazione (Calibra armi.bat, mappa dell'addestramento con devmap): tutte le armi
+            if (C.calib) g_calib_loaded = GetTickCount64();
+            if (C.calib) { vm::Vec3 c = cam_pos(g_view); logf("mohaa: calibrazione: telecamera del gioco in %.1f %.1f %.1f, imbardata %.1f", c.x, c.y, c.z, axes_of(g_view).yaw); }
             wait = 0;
         }
     }
@@ -9772,6 +10839,7 @@ struct Wheel {
     std::vector<WheelItem> items;
     vm::Vec3 c, rt, up, n;            // centro e assi del poligono (spazio delle mani, metri)
     float R = 0.15f;
+    float k = 1;                       // scala di dischi e miniature (meno di 1 col poligono grande della calibrazione)
     int hot = -1;                      // miniatura sotto la mano
     bool grip_prev = false, swallow_grip = false;
     int opened_frame = 0;
@@ -9803,14 +10871,30 @@ void wheel_follow_ref() {
     memcpy(WH.ref_pos, p1, sizeof p1);
 }
 
+// memoria leggibile (VirtualQuery): per non leggere puntatori a caso. La lettura protetta da __try non rompe niente,
+// ma ogni volta il gestore delle eccezioni la scrive nel log come errore
+bool mem_readable(const void* p, size_t n) {
+    if ((uintptr_t)p < 0x10000) return false;
+    MEMORY_BASIC_INFORMATION mi;
+    if (!VirtualQuery(p, &mi, sizeof mi) || mi.State != MEM_COMMIT) return false;
+    if (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+    if (!(mi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+                        PAGE_EXECUTE_WRITECOPY)))
+        return false;
+    return (const BYTE*)p + n <= (const BYTE*)mi.BaseAddress + mi.RegionSize;
+}
 // copia di una str del gioco (puntatore a strdata con char* in testa) in b; false = non leggibile
+// (puntatori controllati prima: poco prima della scena della collinetta di t2l2 tra le entita' col giocatore come
+// proprietario ce n'e' una che non e' un'arma, e il campo +0x58 non e' una str: 8 errori di lettura nel log a ogni
+// partita, opengl32.DLL+0x6255D da read_inventory, sessioni dell'utente 25/12)
 bool game_cstr(const BYTE* e, int off, char* b, int n) {
     b[0] = 0;
     __try {
+        if (!mem_readable(e + off, sizeof(void*))) return false;
         const BYTE* sd = *(const BYTE* const*)(e + off);
-        if (!sd) return false;
+        if (!sd || !mem_readable(sd, sizeof(void*))) return false;
         const char* t = *(const char* const*)sd;
-        if (!t) return false;
+        if (!t || !mem_readable(t, 1)) return false;
         int k = 0;
         while (k < n - 1 && t[k]) { b[k] = t[k]; k++; }
         b[k] = 0;
@@ -9884,6 +10968,7 @@ struct InvOffs { uintptr_t globals; int owner, name, type, active; };
 const InvOffs INV_AA = {0x215718, 0x3F0, 0x408, 0x4D4, 0x3E8};
 const InvOffs INV_SH = {0x250370, 0x418, 0x430, 0x528, 0x40C};
 const InvOffs& inv_offs() { return eng::is_spearhead() ? INV_SH : INV_AA; }
+uintptr_t inv_globals() { return inv_offs().globals; }
 int inv_raw(const BYTE* out[64], const BYTE** act);
 // firma della tabella dal modello dell'arma in mano nel gioco (per varianti del modello non ancora viste); al massimo
 // una lettura ogni 15 fotogrammi
@@ -9927,6 +11012,91 @@ void inv_names_probe() {
         game_cstr(ents[i], 0x58, md, sizeof md);
         logf("mohaa: (prova) oggetto del giocatore: '%s' %s%s", nm, md, ents[i] == act ? " (in mano)" : "");
     }
+}
+// prova (PCVR_INV_BAD): entita' col giocatore come proprietario e il modello (+0x58) non leggibile. Una volta per
+// entita': numero, tabella virtuale (scostamento in gamex86), posizione, e le str leggibili nei primi 0x600 byte
+void inv_bad_probe() {
+    static const bool on = (getenv)("PCVR_INV_BAD") != nullptr;
+    if (!on) return;
+    HMODULE gm = GetModuleHandleA("gamex86.dll");
+    if (!gm) return;
+    const InvOffs& io = inv_offs();
+    const BYTE* gl = (const BYTE*)gm + io.globals;
+    static const BYTE* seen[32]; static int ns = 0;
+    __try {
+        const BYTE* ge = *(const BYTE* const*)(gl + 0x90);
+        int sz = *(const int*)(gl + 0x94), n = *(const int*)(gl + 0x98);
+        if (!ge || sz != 0x364 || n < 2 || n > 4096) return;
+        const BYTE* pl = *(const BYTE* const*)(ge + 0x308);
+        if (!pl) return;
+        for (int i = 1; i < n; i++) {
+            const BYTE* e = *(const BYTE* const*)(ge + (size_t)i * sz + 0x308);
+            if (!e || !mem_readable(e, 0x600) || *(const BYTE* const*)(e + io.owner) != pl) continue;
+            char m[128], nm[64], ty[64];
+            bool okm = game_cstr(e, 0x58, m, sizeof m), okn = game_cstr(e, io.name, nm, sizeof nm),
+                 okt = game_cstr(e, io.type, ty, sizeof ty);
+            if (okm && okn && okt) continue;
+            bool old = false;
+            for (int k = 0; k < ns; k++) old = old || seen[k] == e;
+            if (old || ns >= 32) continue;
+            seen[ns++] = e;
+            uintptr_t vt = *(const uintptr_t*)e;
+            const float* o = (const float*)(e + 0x14);
+            logf("mohaa: (prova) oggetto del giocatore non leggibile: entita' %d %p, tabella gamex86+%X, modello %s '%s' (%p), "
+                 "nome %s '%s' (%p), tipo %s '%s' (%p), a %.0f %.0f %.0f, fotogramma %d",
+                 i, e, (unsigned)(vt - (uintptr_t)gm), okm ? "ok" : "NO", m, *(const void* const*)(e + 0x58), okn ? "ok" : "NO",
+                 nm, *(const void* const*)(e + io.name), okt ? "ok" : "NO", ty, *(const void* const*)(e + io.type), o[0], o[1],
+                 o[2], g_frame_no);
+            for (int off = 4; off < 0x600; off += 4) {
+                char s[128];
+                if (game_cstr(e, off, s, sizeof s) && sh_printable(s)) logf("mohaa: (prova)   +0x%X '%s'", off, s);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return; }
+}
+// salute dei mezzi vicini (Spearhead, Entity +0x18C: 400 il semicingolato di t2l2, sh_veic9) e del giocatore: ogni
+// cambio nel registro, con il grilletto. Per capire se la .30 della jeep li danneggia (l'utente 25/12: "a volte lo
+// colpisco, in un'altra partita lo avevo distrutto"). Al massimo 300 righe
+void veh_health_watch() {
+    if (!eng::is_spearhead() || !mg_mounted()) return;
+    HMODULE gm = GetModuleHandleA("gamex86.dll");
+    if (!gm) return;
+    static int lines = 0;
+    if (lines >= 300) return;
+    static int ids[16]; static float hp[16]; static int nh = 0;
+    static bool once = false;
+    __try {
+        const BYTE* gl = (const BYTE*)gm + inv_offs().globals;
+        const BYTE* ge = *(const BYTE* const*)(gl + 0x90);
+        int sz = *(const int*)(gl + 0x94), n = *(const int*)(gl + 0x98);
+        if (!ge || sz != 0x364 || n < 2 || n > 4096) return;
+        const BYTE* pl = *(const BYTE* const*)(ge + 0x308);
+        if (!pl) return;
+        if (!once) { once = true; logf("mohaa: salute (+0x18C): giocatore %.1f", *(const float*)(pl + 0x18C)); }
+        const float* po = (const float*)(pl + 0x14);
+        float upm = cfg().vr_units_per_meter;
+        for (int i = 1; i < n; i++) {
+            const BYTE* e = *(const BYTE* const*)(ge + (size_t)i * sz + 0x308);
+            if (!e || !mem_readable(e, 0x190)) continue;
+            const float* o = (const float*)(e + 0x14);
+            float dx = o[0] - po[0], dy = o[1] - po[1], dz = o[2] - po[2];
+            float d = sqrtf(dx * dx + dy * dy + dz * dz);
+            if (d < 150 || d > 80 * upm) continue;
+            char m[96];
+            if (!game_cstr(e, 0x58, m, sizeof m) || !strstr(m, "vehicles/")) continue;
+            float h = *(const float*)(e + 0x18C);
+            int k = 0;
+            while (k < nh && ids[k] != i) k++;
+            if (k == nh) { if (nh < 16) { ids[nh] = i; hp[nh] = h; nh++; } continue; }
+            if (h != hp[k]) {
+                char tn[64] = "";
+                game_cstr(e, 0x34, tn, sizeof tn);
+                logf("mohaa: salute del mezzo %d '%s' (%s) a %.1f m: %.1f -> %.1f, grilletto %s", i, tn, m, d / upm, hp[k], h,
+                     g_hand[1].trigger > 0.5f ? "premuto" : "no");
+                hp[k] = h; lines++;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 // entita' con proprietario il giocatore (al massimo 64) e arma in mano
 int inv_raw(const BYTE* out[64], const BYTE** act) {
@@ -10113,6 +11283,14 @@ void wheel_toggle() {
     WH.rt = v3cross(WH.n, WH.up);   // destra vista da dietro la mano (con up x n era a sinistra: tests\ruota1)
     WH.items = it;
     WH.R = it.size() <= 4 ? 0.14f : 0.16f;
+    WH.k = 1;
+    // molte armi (calibrazione con give all: ~20, "sara' un mega poligono"): poligono piu' grande con 13 cm fra un
+    // vertice e l'altro, dischi e miniature all'80%. Con le armi di una partita (fino a 7-8) resta com'era
+    {
+        const float step = 0.13f, n = (float)it.size();
+        float R = n * step / 6.2831853f;
+        if (R > WH.R) { WH.R = R; WH.k = 0.8f; }
+    }
     WH.hot = -1;
     WH.open = true;
     WH.opened_frame = g_frame_no;
@@ -10138,9 +11316,9 @@ bool wheel_update(bool grip) {
     if (!A.active || !g_hand_ok[1] || A.frames_2d > 0) { wheel_close("gioco non in 3D"); return false; }
     wheel_follow_ref();
     vm::Vec3 hand{g_hand[1].p[0], g_hand[1].p[1], g_hand[1].p[2]};
-    if (v3len(v3sub(hand, WH.c)) > 0.6f) { wheel_close("mano lontana"); return false; }
+    if (v3len(v3sub(hand, WH.c)) > (std::max)(0.6f, WH.R + 0.3f)) { wheel_close("mano lontana"); return false; }
     int best = -1;
-    float bd = 0.075f;
+    float bd = 0.075f * WH.k;
     for (int k = 0; k < (int)WH.items.size(); k++) {
         float dd = v3len(v3sub(hand, wheel_vertex(k)));
         if (dd < bd) { bd = dd; best = k; }
@@ -10273,7 +11451,7 @@ void draw_wheel(IDirect3DDevice9* dev, int eye, const float view[16], const floa
         // dischi dietro le miniature (quello sotto la mano piu' chiaro): a parte, sotto
         for (int k = 0; k < n; k++) {
             vm::Vec3 cc = v3sub(wheel_vertex(k), v3scale(WH.n, 0.01f));
-            float r = k == WH.hot ? 0.09f : 0.07f;
+            float r = (k == WH.hot ? 0.09f : 0.07f) * WH.k;
             DWORD col = k == WH.hot ? D3DCOLOR_ARGB(150, 255, 220, 120) : (WH.items[k].active ? D3DCOLOR_ARGB(90, 120, 200, 255) : D3DCOLOR_ARGB(70, 0, 0, 0));
             for (int i = 0; i < 24; i++) {
                 float a0 = 6.2831853f * i / 24, a1 = 6.2831853f * (i + 1) / 24;
@@ -10316,6 +11494,7 @@ void draw_wheel(IDirect3DDevice9* dev, int eye, const float view[16], const floa
         const std::string& ty = WH.items[k].type;
         float size = ty == "pistol" || ty == "grenade" ? 0.08f : (std::max)(0.09f, (std::min)(0.13f, M.len * 0.0012f));
         if (k == WH.hot) size *= 1.3f;
+        size *= WH.k;
         float s = size / M.len;
         vm::Vec3 c = wheel_vertex(k);
         (void)spin;
@@ -10587,6 +11766,7 @@ void draw_eye_extras_inner(IDirect3DDevice9* dev, int eye, const float view[16],
     draw_scope(dev, eye, view, proj);
     if (eye == 1) { touch_read(); touch_test(dev, view, proj); }
     draw_mg_zones(dev, view, proj);
+    calib_draw(dev, view, proj);
     if (!g_aim_hidden) draw_crosshair(dev, view, proj);
     if (!laser_on()) { if (eye == 1) L.have_hit = false; return; }
     // misura del laser sulla profondita' dell'occhio destro; con l'occhio destro nel mirino il raggio della canna e'
@@ -10611,6 +11791,13 @@ void draw_eye_extras_inner(IDirect3DDevice9* dev, int eye, const float view[16],
             logf("mohaa: colpo: laser %s%.2f m (misura di %d fotogrammi fa), arma %s, vista disegnata - mira %.2f %.2f gradi, scarto aggiornato %d fotogrammi fa",
                  L.have_hit ? "" : "non misurato, ", aim_distance(), L.age, g_cur_grip ? g_cur_grip->name : "?",
                  wrap180(va.yaw - A.tgt_yaw), va.pitch - A.tgt_pitch, g_frame_no - H.off_frame);
+            // postazione della jeep: dove puntano le mani (nel mondo) e se il gioco sta dando uno scatto all'arma (per
+            // capire dai log dell'utente se un colpo storto e' uno scatto del gioco o la mira)
+            // (nel sistema della jeep: la mira delle mani e' rispetto alla jeep; confrontata con la vista nel mondo, con la
+            // jeep in salita a 14 gradi dopo la scena ogni colpo risultava 13-14 gradi storto in verticale, sessione 22:35)
+            if (mg_mounted() && MG.veh && g_mg_have_e)
+                logf("mohaa: colpo dalla jeep: vista - mira delle mani (nella jeep) %.2f %.2f gradi%s", g_mg_ey, g_mg_ep,
+                     g_mg_kick ? " (scatto dell'arma dato dal gioco in corso)" : "");
         }
         L.trig = trig;
     }
