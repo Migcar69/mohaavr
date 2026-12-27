@@ -3498,6 +3498,10 @@ int g_sig_parts[8] = {}, g_sig_nparts = 0;      // draw che compongono la firma 
 // dell'arma no. Texture -> impugnatura, imparata quando la firma e' nella tabella (vale per questa partita).
 IDirect3DBaseTexture9* g_weapon_tex_frame = nullptr;
 std::vector<std::pair<IDirect3DBaseTexture9*, int>> g_tex_sig;
+// modello del gioco in mano quando la texture e' stata imparata: Kar98 e Kar98 da cecchino hanno la stessa texture e
+// il Kar98 normale, dopo il cecchino, diventava il cecchino (cannocchiale e filtro del mirino sul Kar98: un utente
+// 27/12, tests\calib33). La texture vale solo se il modello in mano e' lo stesso
+std::vector<std::pair<IDirect3DBaseTexture9*, std::string>> g_tex_model;
 const struct Grip* g_cur_grip = nullptr;
 
 // Geometria dell'arma disegnata (spazio del MODELLO, unita'), dai vertici dei draw dell'arma con la stessa WORLD del
@@ -4293,6 +4297,12 @@ vm::Vec3 v3norm(vm::Vec3 a) { float l = v3len(a); return l > 1e-9f ? v3scale(a, 
 // verticale, attorno alla canna, diventa grip_roll (scritto in pcvr.ini) e da li' si aggiunge alla mano destra.
 void roll_calibrate() {
     if (!g_hand_ok[1]) return;
+    // sulla mitragliatrice o su un mezzo l'arma disegnata e' la postazione: la taratura misurava il suo modello e
+    // cambiava grip_roll di tutte le armi (log di un utente 27/12: da 17.5 a -9.4 gradi sulla MG della prima missione)
+    if (mg_mounted() || g_vehicle || g_veh_turret || g_mg_dism || tank_on() || g_sh_turret) {
+        logf("mohaa: taratura del rollio: non sulla mitragliatrice o su un mezzo (si fa con l'arma in mano)");
+        return;
+    }
     const st::HandInfo& h = g_hand[1];
     vm::Quat q{h.q[0], h.q[1], h.q[2], h.q[3]};
     // assi dell'arma disegnata (canna e "su" del modello) se c'e', altrimenti quelli della mano: con due mani la
@@ -7665,9 +7675,21 @@ void on_frame_begin(IDirect3DDevice9*) {
         if (const char* su = getenv("PCVR_SIG_UNKNOWN")) if (atoi(su) == g_weapon_sig) gr = nullptr;
         int learned = 0;
         for (auto& ts : g_tex_sig) if (ts.first == g_weapon_tex_frame) learned = ts.second;
-        if (gr && g_weapon_tex_frame && !learned) g_tex_sig.push_back({g_weapon_tex_frame, gr->sig});
-        if (!gr && learned) gr = grip_for(learned);
-        if (!gr && g_weapon_tex_frame) {
+        if (gr && g_weapon_tex_frame && !learned) {
+            g_tex_sig.push_back({g_weapon_tex_frame, gr->sig});
+            g_tex_model.push_back({g_weapon_tex_frame, active_weapon_model(true)});
+        }
+        if (!gr && learned) {
+            const char* cur = active_weapon_model();
+            const std::string* lm = nullptr;
+            for (auto& tm : g_tex_model) if (tm.first == g_weapon_tex_frame) lm = &tm.second;
+            if (cur[0] && lm && !lm->empty() && *lm != cur) {
+                static int nlog = 0;
+                if (nlog++ < 10) logf("mohaa: arma in mano: firma %d con la texture di %s ma il modello e' %s: non riconosciuta dalla texture", g_weapon_sig, lm->c_str(), cur);
+            } else gr = grip_for(learned);
+        }
+        // sulla mitragliatrice l'arma in mano del gioco resta quella di prima: la MG non si impara come quell'arma
+        if (!gr && g_weapon_tex_frame && !learned && !mg_mounted()) {
             // variante del modello mai vista (MP40 di Spearhead appena preso: 987 per tutta la prova, tests\sh_laser5):
             // l'arma in mano del gioco dice qual e'; la texture si impara come con le firme della tabella
             // solo se quest'arma e' comparsa dopo il cambio del modello nel gioco: mentre si mette via l'arma di prima
@@ -7677,6 +7699,7 @@ void on_frame_begin(IDirect3DDevice9*) {
             if (ms && tex_since < changed) ms = 0;
             if (ms && (gr = grip_for(ms)) != nullptr) {
                 g_tex_sig.push_back({g_weapon_tex_frame, ms});
+                g_tex_model.push_back({g_weapon_tex_frame, active_weapon_model(true)});
                 logf("mohaa: arma in mano: firma %d riconosciuta dal modello del gioco (%s)", g_weapon_sig, gr->name);
             }
         }

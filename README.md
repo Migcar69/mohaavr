@@ -6,8 +6,17 @@ every frame in true stereoscopic 3D for the headset. Look wherever you like, aim
 rifles with both hands, throw grenades with your arm, steer mounted guns with your hands, look through the sniper
 scope and the binoculars, walk around your room. Missions, enemies, damage and rules are the original game's.
 
-**Version 0.8.5**: the whole single-player campaign can be played from start to finish, but some things are still
+**Version 0.8.5.1**: the whole single-player campaign can be played from start to finish, but some things are still
 rough. Feedback is welcome in the [Issues](../../issues).
+
+### What's new in 0.8.5.1
+
+- **Kar98**: after picking up the scoped Kar98, the plain Kar98 was taken for the sniper rifle (the two share a
+  texture). It showed the scope and the scope's anti-shake filter, so it jittered and seemed not to keep its
+  calibration. Recalibrate the plain Kar98 if you calibrated it while this happened.
+- **Roll calibration** (both stick clicks together) no longer works on mounted guns and vehicles: there it measured
+  the mounted gun and tilted every weapon (`[mohaa] grip_roll`). If your weapons are tilted after using a mounted
+  gun, put your old `grip_roll` back in `pcvr.ini` (or 0).
 
 ### What's new in 0.8.5
 
@@ -201,7 +210,7 @@ folder). A panel above your left hand shows the weapon you are holding and six i
 - The session turns cheats on to load the map (`spdevmap training`), and the game makes its usual automatic save of
   the training map in your save folder.
 
-## Known limits of version 0.8.5
+## Known limits of version 0.8.5.1
 
 - Only tested with PS VR2 through SteamVR.
 - In left-handed mode the game's arm model is mirrored too, and the arms stay fixed to the weapon (they do not
