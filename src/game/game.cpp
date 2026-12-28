@@ -92,6 +92,7 @@ struct InvOffs;
 const InvOffs& inv_offs();
 uintptr_t inv_globals();
 int inv_raw(const BYTE* out[64], const BYTE** act);
+bool calib_equip_weapon();
 bool game_cstr(const BYTE* e, int off, char* b, int n);
 bool pistol_in_hand_now();
 bool wheel_update(bool grip);
@@ -140,6 +141,11 @@ struct Cfg {
     float scope_radius_cm = 2.0f;        // raggio del vetro dell'oculare (il modello del gioco: ~1,7 cm)
     float scope_eye_cm = 25.0f;          // l'immagine si disegna solo con un occhio entro questa distanza dall'oculare
     int scope_size = 512;                // lato della texture (pixel)
+    // mirino come la maschera antigas (richiesta dell'utente 28/12): 0 = sul fucile, 1 = lente davanti all'occhio
+    // sinistro, 2 = destro (attaccata al visore, l'altro occhio vede normale) con l'oculare vicino a quell'occhio
+    int scope_view = 0;
+    float scope_lens_fov = 25.0f;        // raggio della lente (gradi)
+    float scope_lens_cm = 12.0f;         // la lente compare con l'oculare entro questa distanza dall'occhio scelto
     bool auto_reload = true;             // false: col caricatore vuoto l'arma non si ricarica da sola (tasto di ricarica)
     bool pistol_hide_left = true;        // pistola in mano: braccio sinistro del gioco non disegnato (sta a lato)
     bool tank_hand = true;               // carro armato: torretta col controller destro, levetta sinistra guida
@@ -1242,6 +1248,12 @@ void load_cfg() {
     C.scope_radius_cm = ini_f("mohaa", "scope_radius_cm", C.scope_radius_cm);
     C.scope_eye_cm = ini_f("mohaa", "scope_eye_cm", C.scope_eye_cm);
     C.scope_size = (int)ini_f("mohaa", "scope_size", (float)C.scope_size);
+    {
+        std::string sv = ini("scope_view", "fucile");
+        C.scope_view = sv == "occhio_sinistro" ? 1 : sv == "occhio_destro" ? 2 : 0;
+    }
+    C.scope_lens_fov = (std::max)(5.0f, (std::min)(60.0f, ini_f("mohaa", "scope_lens_fov", C.scope_lens_fov)));
+    C.scope_lens_cm = ini_f("mohaa", "scope_lens_cm", C.scope_lens_cm);
     C.binoculars = ini("binoculars", "1") != "0";
     C.pistol_hide_left = ini("pistol_hide_left", "1") != "0";
     C.auto_reload = ini("auto_reload", "1") != "0";
@@ -3047,6 +3059,9 @@ std::vector<VrOpt>& vr_opts() {
     o.push_back({L"Jeep .30 cal", {L"mounted gun", L"like a rifle (easy)"},
                  [] { return C.mg_jeep_rifle ? 1 : 0; },
                  [save](int v) { C.mg_jeep_rifle = v == 1; save("mohaa", "mg_jeep_mode", v ? "fucile" : "postazione"); }});
+    o.push_back({L"Sniper scope image", {L"on the rifle", L"left eye lens", L"right eye lens"},
+                 [] { return C.scope_view; },
+                 [save](int v) { static const char* k[] = {"fucile", "occhio_sinistro", "occhio_destro"}; C.scope_view = v; save("mohaa", "scope_view", k[v]); }});
     o.push_back({L"Comfort vignette", {L"off", L"light", L"full"},
                  [] { float m = (std::max)(C.vignette_move, C.vignette_turn); return m <= 0.01f ? 0 : m < 0.75f ? 1 : 2; },
                  [save](int v) {
@@ -3660,13 +3675,14 @@ const char* active_weapon_model(bool fresh = false) {
     return name;
 }
 int g_calib_gen = 0;   // cresce a ogni cambio dell'arma calibrata (il pannello si ridisegna)
-struct CalibAdj { int sig = -100000; char key[80] = ""; float w[6] = {0, 0, 0, 0, 0, 0}; float l[5] = {0, 0, 0, 0, 0}; bool wdirty = false, ldirty = false; } CA;
+struct CalibAdj { int sig = -100000; char key[80] = ""; float w[6] = {0, 0, 0, 0, 0, 0}; float l[5] = {0, 0, 0, 0, 0}; float s[6] = {0, 0, 0, 0, 0, 0};
+                 bool wdirty = false, ldirty = false, sdirty = false; } CA;
 std::vector<CalibAdj> g_calib_mem;   // valori della sessione di prova (calib_save = 0), per arma, non scritti
 void calib_save() {
-    if (CA.sig <= 0) { CA.wdirty = CA.ldirty = false; return; }
+    if (CA.sig <= 0) { CA.wdirty = CA.ldirty = CA.sdirty = false; return; }
     if (!C.calib_save) {
-        if (!CA.wdirty && !CA.ldirty) return;
-        CA.wdirty = CA.ldirty = false;
+        if (!CA.wdirty && !CA.ldirty && !CA.sdirty) return;
+        CA.wdirty = CA.ldirty = CA.sdirty = false;
         bool found = false;
         for (auto& m : g_calib_mem) if (!strcmp(m.key, CA.key)) { m = CA; found = true; }
         if (!found) g_calib_mem.push_back(CA);
@@ -3688,6 +3704,13 @@ void calib_save() {
         WritePrivateProfileStringA("mohaa", k, v, cfg().ini_path.c_str());
         logf("mohaa: calibrazione: laser dell'arma %s scritto in pcvr.ini (%s = %s)", CA.key, k, v);
         CA.ldirty = false;
+    }
+    if (CA.sdirty) {
+        sprintf(k, "sadj_%s", CA.key);
+        sprintf(v, "%.2f %.2f %.2f %.2f %.2f %.2f", CA.s[0], CA.s[1], CA.s[2], CA.s[3], CA.s[4], CA.s[5]);
+        WritePrivateProfileStringA("mohaa", k, v, cfg().ini_path.c_str());
+        logf("mohaa: calibrazione: mirino dell'arma %s scritto in pcvr.ini (%s = %s)", CA.key, k, v);
+        CA.sdirty = false;
     }
 }
 const CalibAdj& calib_cur() {
@@ -3724,10 +3747,18 @@ const CalibAdj& calib_cur() {
         sprintf(k, "ladj_%s", key);
         GetPrivateProfileStringA("mohaa", k, "", v, sizeof v, cfg().ini_path.c_str());
         if (v[0]) sscanf_s(v, "%f %f %f %f %f", &CA.l[0], &CA.l[1], &CA.l[2], &CA.l[3], &CA.l[4]);
+        sprintf(k, "sadj_%s", key);
+        GetPrivateProfileStringA("mohaa", k, "", v, sizeof v, cfg().ini_path.c_str());
+        if (v[0]) sscanf_s(v, "%f %f %f %f %f %f", &CA.s[0], &CA.s[1], &CA.s[2], &CA.s[3], &CA.s[4], &CA.s[5]);
         for (auto& m : g_calib_mem) if (!strcmp(m.key, key)) { CA = m; break; }   // valori della prova in corso
         bool any = false;
         for (float x : CA.w) any = any || x != 0;
         for (float x : CA.l) any = any || x != 0;
+        bool sany = false;
+        for (float x : CA.s) sany = sany || x != 0;
+        if (sany)
+            logf("mohaa: calibrazione del mirino dell'arma %s: %.2f %.2f %.2f cm %.2f %.2f gradi, grandezza %+.0f%%",
+                 key, CA.s[0], CA.s[1], CA.s[2], CA.s[3], CA.s[4], CA.s[5]);
         if (any)
             logf("mohaa: calibrazione dell'arma %s (pcvr.ini o prova in corso): arma %.2f %.2f %.2f cm %.2f %.2f %.2f gradi, laser %.2f %.2f %.2f cm %.2f %.2f gradi",
                  key, CA.w[0], CA.w[1], CA.w[2], CA.w[3], CA.w[4], CA.w[5], CA.l[0], CA.l[1], CA.l[2], CA.l[3], CA.l[4]);
@@ -3919,17 +3950,25 @@ void laser_calib(const vm::Quat& q, vm::Vec3& o, vm::Vec3& d) {
     }
 }
 // Sessione di calibrazione: sei voci, ognuna muove due valori con la levetta destra (x e y)
-struct CalibMode { const wchar_t* name; const wchar_t* sx; const wchar_t* sy; int ix, iy; };   // indici: 0-5 arma, 10-14 laser, -1 nessuno
-const CalibMode CALIB_MODES[6] = {
+struct CalibMode { const wchar_t* name; const wchar_t* sx; const wchar_t* sy; int ix, iy; };   // indici: 0-5 arma, 10-14 laser, 20-25 mirino, -1 nessuno
+// le ultime tre (immagine del cannocchiale, sadj_<arma>) solo con un'arma col cannocchiale: richiesta dell'utente 28/12,
+// "alcuni modpack non hanno la stessa posizione" del cannocchiale
+const CalibMode CALIB_MODES[9] = {
     {L"Weapon position: side / height", L"right", L"up", 0, 1},
     {L"Weapon position: forward / roll", L"roll clockwise", L"forward", 5, 2},
     {L"Weapon angle: horizontal / vertical", L"right", L"up", 4, 3},
     {L"Laser start: side / height", L"right", L"up", 10, 11},
     {L"Laser start: forward", nullptr, L"forward", -1, 12},
-    {L"Laser angle: horizontal / vertical", L"right", L"up", 14, 13}};
+    {L"Laser angle: horizontal / vertical", L"right", L"up", 14, 13},
+    {L"Scope image: side / height", L"right", L"up", 20, 21},
+    {L"Scope image: forward / size", L"size", L"forward", 25, 22},
+    {L"Scope image angle: horizontal / vertical", L"right", L"up", 24, 23}};
+bool calib_has_scope() { return g_cur_grip && g_cur_grip->sc[4] > 0; }
+int calib_nmodes() { return calib_has_scope() ? 9 : 6; }
 struct CalibUi { int mode = 0; bool a = false, b = false, c = false, first = true; bool dirty = true; ULONGLONG drawn = 0;
                  IDirect3DTexture9* tex = nullptr; int sig_drawn = -100000; } CU;
-float* calib_val(int i) { return i < 0 ? nullptr : i < 10 ? &CA.w[i] : &CA.l[i - 10]; }
+float* calib_val(int i) { return i < 0 ? nullptr : i < 10 ? &CA.w[i] : i < 20 ? &CA.l[i - 10] : &CA.s[i - 20]; }
+bool& calib_dirty(int i) { return i < 10 ? CA.wdirty : i < 20 ? CA.ldirty : CA.sdirty; }
 // Sessione di calibrazione (Calibra armi.bat): dal menu carica l'addestramento coi trucchi (spdevmap: solo cosi'
 // funzionano give e testthread, non su un save), poi tutte le armi e main/pcvr/calib.scr (porte dei poligoni aperte,
 // giocatore al banco del poligono della pistola, dove era il save copia_quick_bersaglio), girato verso i bersagli
@@ -3951,10 +3990,10 @@ void calib_backup() {
     fprintf(f, "; Backup delle impostazioni di calibrazione delle armi (mod VR), %02d/%02d/%04d %02d:%02d:%02d\r\n",
             t.wDay, t.wMonth, t.wYear, t.wHour, t.wMinute, t.wSecond);
     fprintf(f, "; da %s, sezione [mohaa]. Per ripristinarle: copiare le righe qui sotto in quella sezione\r\n", ini.c_str());
-    fprintf(f, "; wadj_<arma> = arma: lato su avanti (cm) su destra rollio (gradi); ladj_<arma> = laser: lato su avanti (cm) su destra (gradi)\r\n\r\n[mohaa]\r\n");
+    fprintf(f, "; wadj_<arma> = arma: lato su avanti (cm) su destra rollio (gradi); ladj_<arma> = laser: lato su avanti (cm) su destra (gradi);\r\n; sadj_<arma> = immagine del mirino: lato su avanti (cm) su destra (gradi) grandezza (%% in piu')\r\n\r\n[mohaa]\r\n");
     int cnt = 0;
     for (const char* s = sec.data(); s < sec.data() + n && *s; s += strlen(s) + 1) {
-        if (_strnicmp(s, "wadj_", 5) && _strnicmp(s, "ladj_", 5) && _strnicmp(s, "laser_up_", 9) && _strnicmp(s, "weapon_pitch_down", 17)) continue;
+        if (_strnicmp(s, "wadj_", 5) && _strnicmp(s, "ladj_", 5) && _strnicmp(s, "sadj_", 5) && _strnicmp(s, "laser_up_", 9) && _strnicmp(s, "weapon_pitch_down", 17)) continue;
         fprintf(f, "%s\r\n", s);
         cnt++;
     }
@@ -3964,6 +4003,8 @@ void calib_backup() {
 }
 void calib_session_tick() {
     if (!C.calib || !eng::Cbuf_AddText) return;
+    static ULONGLONG equip_at = 0;
+    static int equip_tries = 0;
     static bool backed = false;
     if (!backed) { backed = true; calib_backup(); }
     static bool map_sent = false;
@@ -3981,6 +4022,13 @@ void calib_session_tick() {
         eng::cmd("testthread pcvr/calib.scr main");
         A.body_yaw = 90;   // verso i bersagli (+y nella mappa)
         logf("mohaa: calibrazione: give all, porte aperte e banco del poligono (pcvr/calib.scr), imbardata 90");
+        equip_at = GetTickCount64();
+    }
+    // poi un'arma in mano: senza arma il gioco non disegna braccia e mani, e col poligono grande non si vedeva dove
+    // fosse il controller (sessione dell'utente 28/12: poligono aperto 11 volte, nessuna arma presa)
+    if (equip_at && GetTickCount64() - equip_at > 1500) {
+        if (cur_weapon_sig() > 0 || calib_equip_weapon() || ++equip_tries >= 5) equip_at = 0;
+        else equip_at = GetTickCount64();
     }
 }
 void calib_update(const st::HandInfo& r, float dt) {
@@ -3991,12 +4039,14 @@ void calib_update(const st::HandInfo& r, float dt) {
         if (CU.sig_drawn != g_calib_gen) CU.dirty = true;
         return;
     }
-    // A/Croce: voce dopo, B/Cerchio: voce prima (giro delle 6)
-    if (r.primary && !CU.a) { CU.mode = (CU.mode + 1) % 6; CU.dirty = true; }
-    if (r.secondary && !CU.b) { CU.mode = (CU.mode + 5) % 6; CU.dirty = true; }
+    // A/Croce: voce dopo, B/Cerchio: voce prima (giro delle 6, 9 con il cannocchiale)
+    int nm = calib_nmodes();
+    if (CU.mode >= nm) { CU.mode = 0; CU.dirty = true; }
+    if (r.primary && !CU.a) { CU.mode = (CU.mode + 1) % nm; CU.dirty = true; }
+    if (r.secondary && !CU.b) { CU.mode = (CU.mode + nm - 1) % nm; CU.dirty = true; }
     const CalibMode& m = CALIB_MODES[CU.mode];
     if (r.stick_click && !CU.c) {
-        for (int i : {m.ix, m.iy}) if (float* v = calib_val(i)) { *v = 0; (i < 10 ? CA.wdirty : CA.ldirty) = true; }
+        for (int i : {m.ix, m.iy}) if (float* v = calib_val(i)) { *v = 0; calib_dirty(i) = true; }
         logf("mohaa: calibrazione: azzerata la voce '%ls' dell'arma %s", m.name, CA.key);
         calib_save(); CU.dirty = true;
     }
@@ -4010,19 +4060,22 @@ void calib_update(const st::HandInfo& r, float dt) {
         float* v = calib_val(id[k]);
         if (!v) continue;
         int i = id[k];
-        bool ang = (i >= 3 && i < 10) || i >= 13;
-        float rate = ang ? 8.0f : 3.0f;   // gradi/s, cm/s alla levetta tutta spinta (piano con la levetta poco spinta)
+        bool ang = (i >= 3 && i < 10) || (i >= 13 && i < 20) || i == 23 || i == 24;
+        bool scope_cm = i >= 20 && i <= 22, size = i == 25;
+        // gradi/s, cm/s alla levetta tutta spinta (piano con la levetta poco spinta); il vetro del mirino e' piccolo
+        // (raggio 2 cm): spostamenti piu' lenti; grandezza in % al secondo
+        float rate = size ? 30.0f : ang ? 8.0f : scope_cm ? 1.5f : 3.0f;
         *v += s * fabsf(s) * rate * dt;
-        float lim = ang ? 45.0f : 30.0f;
-        *v = (std::max)(-lim, (std::min)(lim, *v));
-        (i < 10 ? CA.wdirty : CA.ldirty) = true;
+        float lo = size ? -75.0f : ang ? -45.0f : scope_cm ? -10.0f : -30.0f, hi = size ? 300.0f : -lo;
+        *v = (std::max)(lo, (std::min)(hi, *v));
+        calib_dirty(i) = true;
         moving = true;
     }
     if (moving) CU.dirty = true;
-    else if (CA.wdirty || CA.ldirty) calib_save();   // levetta tornata al centro: si scrive
+    else if (CA.wdirty || CA.ldirty || CA.sdirty) calib_save();   // levetta tornata al centro: si scrive
 }
 void calib_render() {
-    const int W = 768, H = 384;
+    const int W = 768, H = 512;
     BITMAPINFO bi{};
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bi.bmiHeader.biWidth = W; bi.bmiHeader.biHeight = -H; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
@@ -4031,9 +4084,10 @@ void calib_render() {
     HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
     if (!bmp || !bits) { if (bmp) DeleteObject(bmp); DeleteDC(dc); return; }
     HGDIOBJ ob = SelectObject(dc, bmp);
-    RECT all{0, 0, W, H};
+    const int Hu = calib_nmodes() > 6 ? H : 384;   // parte usata (il resto non si disegna: calib_draw)
+    RECT all{0, 0, W, H}, used{0, 0, W, Hu};
     HBRUSH bg = CreateSolidBrush(RGB(22, 26, 30)); FillRect(dc, &all, bg); DeleteObject(bg);
-    HBRUSH fr = CreateSolidBrush(RGB(150, 140, 90)); FrameRect(dc, &all, fr); DeleteObject(fr);
+    HBRUSH fr = CreateSolidBrush(RGB(150, 140, 90)); FrameRect(dc, &used, fr); DeleteObject(fr);
     SetBkMode(dc, TRANSPARENT);
     HFONT big = CreateFontW(-30, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe UI");
     HFONT fnt = CreateFontW(-22, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe UI");
@@ -4046,7 +4100,8 @@ void calib_render() {
     RECT r{12, 8, W - 12, 46};
     DrawTextW(dc, t, -1, &r, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
     SelectObject(dc, fnt);
-    for (int i = 0; i < 6; i++) {
+    int nm = calib_nmodes();
+    for (int i = 0; i < nm; i++) {
         RECT rr{12, 52 + i * 30, W - 12, 52 + (i + 1) * 30};
         if (i == CU.mode) { HBRUSH hb = CreateSolidBrush(RGB(70, 78, 52)); FillRect(dc, &rr, hb); DeleteObject(hb); }
         SetTextColor(dc, i == CU.mode ? RGB(255, 240, 160) : RGB(190, 190, 190));
@@ -4061,21 +4116,30 @@ void calib_render() {
     SelectObject(dc, val);
     swprintf(t, 256, L"Weapon: side %+.1f  up %+.1f  fwd %+.1f cm   up %+.1f\u00b0  right %+.1f\u00b0  roll %+.1f\u00b0",
              CA.w[0], CA.w[1], CA.w[2], CA.w[3], CA.w[4], CA.w[5]);
-    RECT v1{12, 238, W - 12, 268};
+    int vy = 58 + nm * 30;
+    RECT v1{12, vy, W - 12, vy + 30};
     DrawTextW(dc, t, -1, &v1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     swprintf(t, 256, L"Laser:  side %+.1f  up %+.1f  fwd %+.1f cm   up %+.1f\u00b0  right %+.1f\u00b0",
              CA.l[0], CA.l[1], CA.l[2], CA.l[3], CA.l[4]);
-    RECT v2{12, 270, W - 12, 300};
+    RECT v2{12, vy + 32, W - 12, vy + 62};
     DrawTextW(dc, t, -1, &v2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    int hy = vy + 68;
+    if (nm > 6) {
+        swprintf(t, 256, L"Scope:  side %+.1f  up %+.1f  fwd %+.1f cm   up %+.1f\u00b0  right %+.1f\u00b0  size %.0f%%",
+                 CA.s[0], CA.s[1], CA.s[2], CA.s[3], CA.s[4], 100 + CA.s[5]);
+        RECT v3{12, vy + 64, W - 12, vy + 94};
+        DrawTextW(dc, t, -1, &v3, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        hy = vy + 100;
+    }
     SelectObject(dc, sml);
     SetTextColor(dc, RGB(160, 160, 160));
     if (!C.calib_save) {
         SetTextColor(dc, RGB(240, 170, 90));
-        RECT tr{12, H - 30, W - 12, H - 6};
+        RECT tr{12, Hu - 30, W - 12, Hu - 6};
         DrawTextW(dc, L"TEST ONLY - nothing is written: values are lost when the game closes", -1, &tr, DT_LEFT | DT_SINGLELINE);
         SetTextColor(dc, RGB(160, 160, 160));
     }
-    RECT hr{12, 306, W - 12, H - 6};
+    RECT hr{12, hy, W - 12, Hu - 32};
     DrawTextW(dc, L"A / B: next / previous item   \u00b7   right stick: adjust   \u00b7   stick click: reset item\n"
                   L"X held: weapon polygon (release on a weapon)   \u00b7   Y: hide / show this panel",
               -1, &hr, DT_LEFT | DT_TOP | DT_WORDBREAK);
@@ -4099,8 +4163,10 @@ void calib_render() {
 void calib_draw(IDirect3DDevice9* dev, const float view[16], const float proj[16]) {
     if (!C.calib || !g_hand_ok[0] || !g_calib_panel) return;
     calib_cur();
-    if (!CU.tex && FAILED(dev->CreateTexture(768, 384, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &CU.tex, nullptr))) { CU.tex = nullptr; return; }
+    if (!CU.tex && FAILED(dev->CreateTexture(768, 512, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &CU.tex, nullptr))) { CU.tex = nullptr; return; }
     ULONGLONG now = GetTickCount64();
+    static int nm_drawn = 0;
+    if (calib_nmodes() != nm_drawn) { nm_drawn = calib_nmodes(); CU.dirty = true; }
     if ((CU.dirty || CU.sig_drawn != g_calib_gen) && now - CU.drawn > 80) {
         calib_render();
         CU.dirty = false; CU.sig_drawn = g_calib_gen; CU.drawn = now;
@@ -4110,12 +4176,14 @@ void calib_draw(IDirect3DDevice9* dev, const float view[16], const float proj[16
     const float* M = view;
     vm::Vec3 ex{M[0], M[4], M[8]}, ey{M[1], M[5], M[9]};
     vm::Vec3 c{h.p[0] * upm, (h.p[1] + 0.16f) * upm, h.p[2] * upm};
-    float hw = 0.14f * upm, hh = 0.07f * upm;
+    // texture 768x512: senza cannocchiale si usano le prime 384 righe (pannello piu' basso, come prima)
+    float fv = calib_nmodes() > 6 ? 1.0f : 384.0f / 512;
+    float hw = 0.14f * upm, hh = 0.14f * 512 / 768 * fv * upm;
     struct V { float x, y, z, u, v; };
     auto P = [&](float sx, float sy, float u, float v) {
         return V{c.x + ex.x * sx * hw + ey.x * sy * hh, c.y + ex.y * sx * hw + ey.y * sy * hh, c.z + ex.z * sx * hw + ey.z * sy * hh, u, v};
     };
-    V v[6] = {P(-1, 1, 0, 0), P(1, 1, 1, 0), P(-1, -1, 0, 1), P(1, 1, 1, 0), P(1, -1, 1, 1), P(-1, -1, 0, 1)};
+    V v[6] = {P(-1, 1, 0, 0), P(1, 1, 1, 0), P(-1, -1, 0, fv), P(1, 1, 1, 0), P(1, -1, 1, fv), P(-1, -1, 0, fv)};
     IDirect3DStateBlock9* sb = nullptr;
     if (FAILED(dev->CreateStateBlock(D3DSBT_ALL, &sb))) return;
     D3DMATRIX I = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
@@ -9805,6 +9873,7 @@ struct Scope {
     bool have_eyes = false;
     int near_eye = 1;          // occhio che guarda nel mirino
     bool scoped = false;       // occhio vicino all'oculare (entro scope_eye_cm)
+    bool lens = false;         // lente davanti all'occhio scelto (scope_view 1/2), come la maschera antigas
     int frame = -1;
     bool logged = false;
 } SC;
@@ -9817,6 +9886,8 @@ void scope_update() {
     SC.tan_half = 0;
     SC.scoped = false;
     g_scope_close = false;
+    bool lens_was = SC.lens;
+    SC.lens = false;
     const Grip* g = g_cur_grip;
     if (!C.scope || !g || g->sc[4] <= 0 || !A.active || !g_hand_ok[1] || !g_have_wpn_W || g_frame_no - g_wpn_W_frame > 2) return;
     float upm = cfg().vr_units_per_meter;
@@ -9840,6 +9911,24 @@ void scope_update() {
     up = v3sub(up, v3scale(SC.ax, dot(up, SC.ax)));
     SC.up = v3norm(up);
     SC.r = C.scope_radius_cm / 100.0f;
+    // calibrazione dell'immagine del mirino (sadj_<arma>, richiesta dell'utente 28/12: nei modpack il cannocchiale non
+    // e' dove lo mette la tabella): oculare spostato (destra, su, avanti lungo l'asse; cm), asse girato (gradi), vetro
+    // piu' grande o piccolo (%: il campo cresce col vetro, l'ingrandimento resta). La telecamera del mirino non cambia
+    {
+        const float* s = calib_cur().s;
+        if (s[0] || s[1] || s[2] || s[3] || s[4] || s[5]) {
+            vm::Vec3 rt = v3norm(v3cross(SC.up, SC.ax));
+            vm::Vec3 off = v3add(v3add(v3scale(rt, s[0] / 100), v3scale(SC.up, s[1] / 100)), v3scale(SC.ax, s[2] / 100));
+            SC.eyep = v3add(SC.eyep, off);
+            SC.obj = v3add(SC.obj, off);
+            float yw = s[4] * RAD, pt = s[3] * RAD;
+            vm::Vec3 a1 = v3add(v3scale(SC.ax, cosf(yw)), v3scale(rt, sinf(yw)));
+            vm::Vec3 a2 = v3norm(v3add(v3scale(a1, cosf(pt)), v3scale(SC.up, sinf(pt))));
+            SC.ax = a2;
+            SC.up = v3norm(v3sub(SC.up, v3scale(a2, dot(SC.up, a2))));
+            SC.r *= (std::max)(0.1f, 1 + s[5] / 100);
+        }
+    }
     SC.ok = true;
     // telecamera: dall'obiettivo dell'arma A RIPOSO (la stessa posa di laser e colpo) verso il punto del laser. Prima
     // dall'obiettivo disegnato: durante la ricarica l'animazione lo sposta di 10-15 cm e il laser, che passa dentro
@@ -9889,6 +9978,15 @@ void scope_update() {
     // rimpiccioliva con ogni movimento della testa (2 cm = +31% / -19%, tests\mov3) e nel visore il mondo nel mirino
     // sembrava muoversi da solo (prova dell'utente)
     SC.tan_half = tanf(atanf(SC.r / 0.08f) / C.scope_zoom);
+    // lente attaccata al visore: con l'oculare vicino all'occhio scelto (3 cm in piu' per spegnerla: niente sfarfallio
+    // al limite); il campo della telecamera = lente / ingrandimento, cosi' l'ingrandimento resta scope_zoom
+    if (C.scope_view == 1 || C.scope_view == 2) {
+        int le = C.scope_view == 1 ? 0 : 1;
+        float dl = v3len(v3sub(v3scale(SC.eye_pos[le], 1 / upm), SC.eyep));
+        SC.lens = dl <= (C.scope_lens_cm + (lens_was ? 3.0f : 0.0f)) / 100.0f;
+        if (SC.lens) SC.tan_half = tanf(C.scope_lens_fov * RAD / C.scope_zoom);
+        if (SC.lens != lens_was) logf("mohaa: mirino: lente davanti all'occhio %s %s (oculare a %.1f cm)", le ? "destro" : "sinistro", SC.lens ? "accesa" : "spenta", dl * 100);
+    }
     if (!SC.logged && SC.scoped) {
         SC.logged = true;
         logf("mohaa: mirino: occhio a %.1f cm dall'oculare, campo %.2f gradi (ingrandimento %.1f)", best * 100,
@@ -9920,6 +10018,7 @@ void draw_scope(IDirect3DDevice9* dev, int eye, const float view[16], const floa
     if (eye == 1) SC.have_eyes = true;
     scope_update();
     if (!SC.ok) return;
+    if (SC.lens && eye == C.scope_view - 1) return;   // quell'occhio vede la lente (draw_scope_lens)
     float upm = cfg().vr_units_per_meter;
     vm::Vec3 E = v3scale(SC.eyep, upm);
     vm::Vec3 toeye = v3sub(ep, E);
@@ -11252,6 +11351,24 @@ bool read_inventory(std::vector<WheelItem>& out) {
     return true;
 }
 
+// sessione di calibrazione: l'M1 Garand in mano (o la prima arma che non sia una granata), col nome dell'inventario
+// come la selezione armi; false se l'inventario non si legge ancora
+bool calib_equip_weapon() {
+    std::vector<WheelItem> it;
+    if (!read_inventory(it) || it.empty()) return false;
+    const WheelItem* pick = nullptr;
+    for (auto& w : it) if (w.tik.find("m1_garand") != std::string::npos) { pick = &w; break; }
+    if (!pick)
+        for (auto& w : it)
+            if (w.tik.rfind("models/weapons/", 0) == 0 && w.tik.find("grenade") == std::string::npos &&
+                w.tik.find("granate") == std::string::npos) { pick = &w; break; }
+    if (!pick) return false;
+    std::string cmd = "use \"" + pick->name + "\"";
+    eng::cmd(cmd.c_str());
+    logf("mohaa: calibrazione: arma in mano all'inizio (%s): braccia e mani visibili", cmd.c_str());
+    return true;
+}
+
 // arma in mano di tipo "pistol" (Weapon+0x4D4), una lettura per fotogramma
 bool pistol_in_hand_now() {
     static int frame = -1;
@@ -11777,9 +11894,98 @@ void draw_ctrl_marker(IDirect3DDevice9* dev, const float view[16], const float p
     sb->Release();
 }
 
+// Mirino come la maschera antigas (richiesta dell'utente 28/12): con scope_view 1/2 e l'oculare vicino all'occhio
+// scelto, quell'occhio vede solo la lente, attaccata al visore e centrata davanti a lui (raggio scope_lens_fov): dentro
+// l'immagine del cannocchiale (la telecamera del mirino, girata col fucile) con bordo scurito e reticolo, fuori nero.
+// L'altro occhio vede normale.
+void draw_scope_lens(IDirect3DDevice9* dev, int eye, const float proj[16]) {
+    if (!SC.lens || eye != C.scope_view - 1) return;
+    IDirect3DTexture9* tex = SC.tan_half > 0 ? pcvr::stereo::extra_view_texture() : nullptr;
+    D3DVIEWPORT9 vp;
+    dev->GetViewport(&vp);
+    float tr = tanf(C.scope_lens_fov * RAD);
+    float zs = proj[11] >= 0 ? 1.0f : -1.0f;
+    struct V { float x, y, z, rhw; DWORD col; float u, v; };
+    bool bad = false;
+    auto Q = [&](float x, float y, DWORD cc) {   // x, y: raggi della lente (tangenti / tr)
+        float X = x * tr, Y = y * tr, Z = zs;
+        float cxp = X * proj[0] + Y * proj[4] + Z * proj[8] + proj[12];
+        float cyp = X * proj[1] + Y * proj[5] + Z * proj[9] + proj[13];
+        float w = X * proj[3] + Y * proj[7] + Z * proj[11] + proj[15];
+        if (w <= 1e-4f) { bad = true; w = 1e-4f; }
+        return V{vp.X + (cxp / w + 1) * 0.5f * vp.Width - 0.5f, vp.Y + (1 - cyp / w) * 0.5f * vp.Height - 0.5f, 0, 1 / w, cc,
+                 0.5f + 0.5f * x, 0.5f - 0.5f * y};
+    };
+    auto gray = [&](float k) { BYTE c = (BYTE)(255 * k); return D3DCOLOR_ARGB(255, c, c, c); };
+    // fuori dalla lente: nero (anello fino a 4 raggi... e oltre: quadrato grande)
+    std::vector<V> bg, v;
+    const int K = 48;
+    const float big = 4.0f / tr + 8.0f;
+    for (int i = 0; i < K; i++) {
+        float a0 = 6.2831853f * i / K, a1 = 6.2831853f * (i + 1) / K;
+        float c0 = cosf(a0), s0 = sinf(a0), c1 = cosf(a1), s1 = sinf(a1);
+        V a = Q(c0, s0, 0xFF000000), b2 = Q(c1, s1, 0xFF000000), A2 = Q(c0 * big, s0 * big, 0xFF000000), B2 = Q(c1 * big, s1 * big, 0xFF000000);
+        bg.push_back(a); bg.push_back(A2); bg.push_back(B2);
+        bg.push_back(a); bg.push_back(B2); bg.push_back(b2);
+        const float ri = 0.82f;
+        DWORD in = tex ? gray(1) : gray(0.12f), out = tex ? gray(0.2f) : gray(0.05f);
+        v.push_back(Q(0, 0, in)); v.push_back(Q(c0 * ri, s0 * ri, in)); v.push_back(Q(c1 * ri, s1 * ri, in));
+        V p = Q(c0 * ri, s0 * ri, in), q2 = Q(c1 * ri, s1 * ri, in), p2 = Q(c0, s0, out), q3 = Q(c1, s1, out);
+        v.push_back(p); v.push_back(p2); v.push_back(q3);
+        v.push_back(p); v.push_back(q3); v.push_back(q2);
+    }
+    if (tex) {   // reticolo M84 come sul fucile: palo dal basso fino al centro, linea orizzontale, punto rosso
+        auto rect = [&](float x0, float y0, float x1, float y1, DWORD cc) {
+            V a = Q(x0, y0, cc), b3 = Q(x1, y0, cc), d = Q(x1, y1, cc), e = Q(x0, y1, cc);
+            v.push_back(a); v.push_back(b3); v.push_back(d); v.push_back(a); v.push_back(d); v.push_back(e);
+        };
+        rect(-0.015f, -1.0f, 0.015f, 0.0f, 0xFF000000);
+        rect(-1.0f, -0.004f, 1.0f, 0.004f, 0xFF000000);
+        rect(-0.008f, -0.008f, 0.008f, 0.008f, 0xFFFF2020);
+    }
+    if (bad) return;
+    IDirect3DStateBlock9* sb = nullptr;
+    if (FAILED(dev->CreateStateBlock(D3DSBT_ALL, &sb))) return;
+    dev->SetVertexShader(nullptr);
+    dev->SetPixelShader(nullptr);
+    dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
+    dev->SetTexture(1, nullptr);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+    dev->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
+    dev->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+    dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+    dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+    dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+    dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+    dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+    dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+    dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+    dev->SetTexture(0, nullptr);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);
+    pcvr::raw_draw_up(dev, D3DPT_TRIANGLELIST, (UINT)(bg.size() / 3), bg.data(), sizeof(V));
+    dev->SetTexture(0, tex);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, tex ? D3DTOP_MODULATE : D3DTOP_SELECTARG2);
+    pcvr::raw_draw_up(dev, D3DPT_TRIANGLELIST, (UINT)(v.size() / 3), v.data(), sizeof(V));
+    sb->Apply();
+    sb->Release();
+}
+
 void draw_eye_extras_inner(IDirect3DDevice9* dev, int eye, const float view[16], const float proj[16]);
 void draw_eye_extras(IDirect3DDevice9* dev, int eye, const float view[16], const float proj[16]) {
     draw_eye_extras_inner(dev, eye, view, proj);
+    draw_scope_lens(dev, eye, proj);
     draw_gasmask(dev, eye, proj);   // davanti a tutto
     draw_ctrl_marker(dev, view, proj);
 }

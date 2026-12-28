@@ -6,8 +6,20 @@ every frame in true stereoscopic 3D for the headset. Look wherever you like, aim
 rifles with both hands, throw grenades with your arm, steer mounted guns with your hands, look through the sniper
 scope and the binoculars, walk around your room. Missions, enemies, damage and rules are the original game's.
 
-**Version 0.8.5.1**: the whole single-player campaign can be played from start to finish, but some things are still
+**Version 0.8.5.2**: the whole single-player campaign can be played from start to finish, but some things are still
 rough. Feedback is welcome in the [Issues](../../issues).
+
+### What's new in 0.8.5.2
+
+- **Sniper scope like the gas mask** (VR option *Sniper scope image*): *left eye lens* or *right eye lens*. When you
+  bring the eyepiece close to that eye, the eye sees only a round lens fixed to the headset, with the magnified
+  scope image and the reticle inside and black around it, like the gas mask; the other eye keeps the normal view.
+  *On the rifle* is the image on the scope glass, as before. In `pcvr.ini`: `[mohaa] scope_view`,
+  `scope_lens_fov` (lens radius, degrees), `scope_lens_cm` (how close the eyepiece must be).
+- **Scope image calibration**: with a scoped rifle the calibration session has three more items, to move, tilt and
+  resize the scope image for weapon packs whose scope is not where the original one is.
+- The calibration session now starts with the M1 Garand in your hand: with no weapon the game draws no arms and
+  hands, and it was hard to see where your controller was in the weapon polygon.
 
 ### What's new in 0.8.5.1
 
@@ -188,7 +200,8 @@ point down from the controller, default 20), `[comandi] run_threshold` (how far 
 ## Weapon calibration
 
 Run `Calibrate weapons in VR.bat` (it needs the `main\pcvr\calib.scr` file of the zip, extracted into the game
-folder). A panel above your left hand shows the weapon you are holding and six items:
+folder). You start with the M1 Garand in your hand. A panel above your left hand shows the weapon you are holding
+and six items (nine with a scoped rifle):
 
 | Item | Right stick left / right | Right stick up / down |
 |---|---|---|
@@ -198,19 +211,22 @@ folder). A panel above your left hand shows the weapon you are holding and six i
 | Laser start | side | height |
 | Laser start | - | forward / back |
 | Laser angle | horizontal | vertical |
+| Scope image (scoped rifles only) | side | height |
+| Scope image (scoped rifles only) | size | forward / back |
+| Scope image angle (scoped rifles only) | horizontal | vertical |
 
 - **A / B**: next / previous item. **Right stick**: adjust (gently for small steps). **Right stick click**: reset the
   item.
 - **X held**: the weapon polygon with all your weapons; move your hand onto one and release X to take it.
 - **Y**: hide / show the panel. Left grip + Y does nothing here (it would load the quick save).
-- Values are saved in `pcvr.ini` (`[mohaa] wadj_<weapon>`, `ladj_<weapon>`) when you release the stick, and they
+- Values are saved in `pcvr.ini` (`[mohaa] wadj_<weapon>`, `ladj_<weapon>`, `sadj_<weapon>`) when you release the stick, and they
   apply everywhere in the game. With `[mohaa] calib_save = 0` nothing is written (try only).
 - Each time you start the session, the current calibration lines are copied to
   `calibrazioni_backup\calibrazione_<date>_<time>.txt` next to `pcvr.ini`: copy them back into `[mohaa]` to undo.
 - The session turns cheats on to load the map (`spdevmap training`), and the game makes its usual automatic save of
   the training map in your save folder.
 
-## Known limits of version 0.8.5.1
+## Known limits of version 0.8.5.2
 
 - Only tested with PS VR2 through SteamVR.
 - In left-handed mode the game's arm model is mirrored too, and the arms stay fixed to the weapon (they do not
