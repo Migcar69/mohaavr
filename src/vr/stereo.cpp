@@ -73,7 +73,7 @@ struct State {
     Mat4 eye_view[2];                // E: spazio della testa (corpo) -> spazio dell'occhio
     Mat4 eye_total[2];               // B * E: spazio della telecamera del gioco -> occhio (B = game::body_transform)
     // ricentro
-    bool have_ref = false, recenter_req = true;
+    bool have_ref = false, recenter_req = true, recenter_keep_h = false;
     float ref_yaw = 0;
     Vec3 ref_pos;
     Vec3 shift_acc;          // spostamenti del riferimento dall'ultimo ricentro (spazio ricentrato; mani finte)
@@ -340,6 +340,8 @@ static void begin_frame_impl(IDirect3DDevice9* dev) {
         S.recenter_req = false;
     }
     if (S.recenter_req || !S.have_ref) {
+        if (S.recenter_keep_h && S.have_ref) c.y = S.ref_pos.y;   // altezza di prima (arma fissa presa da chinati)
+        S.recenter_keep_h = false;
         S.ref_yaw = yaw_of(S.views[0].q);
         S.ref_pos = c;
         S.shift_acc = Vec3{0, 0, 0};
@@ -917,7 +919,7 @@ void on_reset() {
     S.open = false;
 }
 
-void recenter() { S.recenter_req = true; }
+void recenter(bool keep_height) { S.recenter_req = true; S.recenter_keep_h = keep_height; }
 
 bool reference(float& yaw, float pos[3]) {
     if (!S.have_ref) return false;
@@ -1079,6 +1081,16 @@ static bool on_draw_impl(IDirect3DDevice9* dev, const capture::DrawCall& dc, con
     di.shader = vs != nullptr;
     if (vs) vs->Release();
     bool pret3d = false;
+    if (!di.pretransformed && dc.up_vertices) {   // draw UP qualsiasi: vertici per il modulo (dissolvenze 2D a tutto schermo)
+        UINT first = 0, n = 0;
+        if (dc.kind == capture::DrawKind::PrimUP) n = capture::vertex_count(dc.type, dc.prim_count);
+        else if (dc.kind == capture::DrawKind::IndexedUP) { first = dc.min_index; n = dc.num_vertices; }
+        if (n) {
+            di.up_vertices = (const BYTE*)dc.up_vertices + (size_t)first * dc.up_stride;
+            di.up_stride = dc.up_stride;
+            di.up_count = n;
+        }
+    }
     if (di.pretransformed) {
         pret_stats(dc, di);
         pret3d = cfg().vr_pret && !di.shader && di.pret_known && di.z_max > cfg().vr_pret_2d_z;

@@ -11,8 +11,8 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")  # no runtime DLLs to ship
 add_compile_definitions(WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
-# Allied Assault only: Spearhead / Breakthrough are not supported yet (no VR there, the game runs as usual)
-add_compile_definitions(PCVR_AA_ONLY)
+# Allied Assault and Spearhead: Breakthrough is not supported (no VR there, the game runs as usual)
+add_compile_definitions(PCVR_NO_BREAKTHROUGH)
 
 # pcvr_core: Direct3D 9 hooks, stereo rendering, OpenXR, the MOHAA module (src/game)
 add_library(pcvr_core STATIC

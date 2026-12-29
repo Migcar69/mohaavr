@@ -27,7 +27,7 @@ void on_present(IDirect3DDevice9* dev);
 // rimette il render target vero del gioco se la VR aveva lasciato montati gli occhi ([vr] keep_eye_target)
 void end_lazy(IDirect3DDevice9* dev);  // prima del Present vero: consegna il fotogramma al visore
 void request_dump(const std::string& path_prefix);  // salva occhi/HUD/schermo del prossimo fotogramma (BMP)
-void recenter();
+void recenter(bool keep_height = false);   // keep_height: solo imbardata e orizzontale, l'altezza resta
 // sposta il riferimento in orizzontale (metri, spazio ricentrato): testa e mani risultano spostate di -(dx, dz)
 void shift_reference(float dx, float dz);
 // riferimento attuale: spazio ricentrato = rotazione di -yaw (radianti, attorno a y) di (grezzo - pos). false = nessuno

@@ -4,8 +4,11 @@
 *.sav
 *.ssv
 main/
+mainta/
+maintt/
 # the mod's own files for the game folder (calibration script), not the game:
 !gamefiles/main/
+!gamefiles/mainta/
 save/
 
 # --- build output ---

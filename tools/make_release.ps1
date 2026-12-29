@@ -19,8 +19,11 @@ New-Item -ItemType Directory -Force "$out\licenses" | Out-Null
 
 Copy-Item build\bin\opengl32.dll, build\bin\openxr_loader.dll, pcvr.ini, README.md, LICENSE $out
 Copy-Item "Play in VR.bat", "Play on PC.bat", "Calibrate weapons in VR.bat" $out
+Copy-Item "Play Spearhead in VR.bat", "Play Spearhead on PC.bat", "Calibrate weapons in VR (Spearhead).bat" $out
 New-Item -ItemType Directory -Force "$out\main\pcvr" | Out-Null
 Copy-Item gamefiles\main\pcvr\calib.scr "$out\main\pcvr"   # game-folder files of the mod (main\ is ignored by git)
+New-Item -ItemType Directory -Force "$out\mainta\pcvr" | Out-Null
+Copy-Item gamefiles\mainta\pcvr\calib.scr "$out\mainta\pcvr"   # Spearhead
 Copy-Item third_party\QindieGL\LICENSE "$out\licenses\QindieGL-LICENSE-GPLv3.txt"
 Copy-Item third_party\openxr\LICENSE "$out\licenses\OpenXR-loader-LICENSE.txt"
 

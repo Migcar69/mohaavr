@@ -181,14 +181,17 @@ void load_config(void* module_handle) {
         if (v == "off" || v == "0") c.vr_enabled = false;
         else { c.vr_enabled = true; c.vr_backend = v; }
     }
-#ifdef PCVR_AA_ONLY
-    // release di Allied Assault (CMake PCVR_AA_ONLY): con Spearhead / Breakthrough niente VR (gioco normale a monitor),
-    // anche con PCVR_VR: non ancora pronti
+#if defined(PCVR_AA_ONLY) || defined(PCVR_NO_BREAKTHROUGH)
+    // release (CMake): PCVR_AA_ONLY = solo Allied Assault (con Spearhead / Breakthrough niente VR, gioco normale a
+    // monitor, anche con PCVR_VR); PCVR_NO_BREAKTHROUGH = Allied Assault e Spearhead, Breakthrough no (mai provato)
     {
         char ep[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, ep, MAX_PATH);
         std::string en = lower(ep);
-        if (en.find("spearhead") != std::string::npos || en.find("breakthrough") != std::string::npos) c.vr_enabled = false;
+        if (en.find("breakthrough") != std::string::npos) c.vr_enabled = false;
+#ifdef PCVR_AA_ONLY
+        if (en.find("spearhead") != std::string::npos) c.vr_enabled = false;
+#endif
     }
 #endif
 

@@ -1,13 +1,46 @@
-# Medal of Honor: Allied Assault VR
+# Medal of Honor: Allied Assault VR (and Spearhead)
 
-An unofficial mod that lets you play **Medal of Honor: Allied Assault (2002, PC)** in virtual reality. The game
-runs as it is: an `opengl32.dll` placed next to `MOHAA.exe` translates its OpenGL rendering to Direct3D 9 and draws
+An unofficial mod that lets you play **Medal of Honor: Allied Assault (2002, PC)** and its expansion
+**Spearhead** in virtual reality. The game runs as it is: an `opengl32.dll` placed next to `MOHAA.exe` translates its OpenGL rendering to Direct3D 9 and draws
 every frame in true stereoscopic 3D for the headset. Look wherever you like, aim and shoot with your hand, hold
 rifles with both hands, throw grenades with your arm, steer mounted guns with your hands, look through the sniper
 scope and the binoculars, walk around your room. Missions, enemies, damage and rules are the original game's.
 
-**Version 0.8.5.2**: the whole single-player campaign can be played from start to finish, but some things are still
-rough. Feedback is welcome in the [Issues](../../issues).
+**Version 0.9**: the whole single-player campaigns of Allied Assault and Spearhead can be played from start to
+finish, but some things are still rough. Feedback is welcome in the [Issues](../../issues).
+
+### What's new in 0.9
+
+- **Spearhead** is supported: run **`Play Spearhead in VR.bat`**. Everything of Allied Assault works there too
+  (hands, two-handed rifles, grenades thrown with your arm, scopes, binoculars, mounted guns, VR options), plus:
+  - the Spearhead weapons are held in the hand with the laser from the muzzle (Sten, Lee-Enfield, PPSh, SVT 40
+    with its scope, Mosin-Nagant, Nagant revolver, Panzerschreck, F1, RDG-1 and Nebelhandgranate grenades...);
+  - the **T-34 tank** of the last mission: right hand on turret and cannon, laser from the cannon's muzzle, the
+    controller buzzes when the cannon has reloaded, and your hand weapon is no longer drawn inside the tank;
+  - the **heavy weapons on the ground** (the Granatwerfer of Bastogne): a yellow cube appears on the handle; grab it
+    with the right grip and move the weapon with your hand; release it and it goes back down;
+  - the same walking speed in every direction, and the player's shots without random spread, as in Allied Assault;
+  - weapon calibration: **`Calibrate weapons in VR (Spearhead).bat`** (Allied Assault training map with the
+    Spearhead single-player weapons and the binoculars).
+- **Crosshair *dot*** now appears where the laser hits (before it was a dot 20 m ahead of the controller); it is
+  the laser without the beam.
+- **Grenade throw power** (new VR option): weak / normal / strong / very strong (`[mohaa] grenade_gain` 1.5 / 2.0 /
+  2.5 / 3.0). No more laser with grenades in your hand.
+- **Binoculars like the gas mask**: bringing an eyepiece close to your eye, each eye sees a lens fixed to the
+  headset (`[mohaa] binoc_lens_fov`, `binoc_lens_cm`; `binoc_lens_fov = 0` = the eyepieces on the model, as before).
+- **Tank in Allied Assault**: the laser now starts from the cannon's muzzle and follows the barrel.
+- **Full-screen fades** of the game (end of a mission) now darken the whole view, instead of a black square on the
+  HUD panel (`[mohaa] screen_fade`).
+- The **laser follows the weapon** while the game animates it (reload, weapon change), so it no longer lags behind.
+- The **Walther P38** sits in the hand, with the laser from its muzzle.
+- The weapon in your hand no longer rises by itself after a death or during a speech.
+- When a script holds the game's view still (start of some missions) aiming stays active.
+- Weapon packs (HD weapons): a weapon picked up right after the scoped Kar98 could be taken for it.
+- Weapon polygon: the weapon names are written under the pictures.
+- With the scope lens (*left/right eye lens*) the image turns with the rifle.
+- Left-handed mode: the arms follow your hands too.
+- Better default calibration of the Thompson, the Springfield and the scoped Kar98 (from the testers' calibration;
+  your own `wadj_` / `ladj_` / `sadj_` lines in `pcvr.ini` still win).
 
 ### What's new in 0.8.5.2
 
@@ -97,9 +130,10 @@ rough. Feedback is welcome in the [Issues](../../issues).
 
 ## Requirements
 
-- **Your own copy of the game**: Medal of Honor: Allied Assault **War Chest** from **GOG** (`MOHAA.exe`). Only the original single-player game (Allied Assault) is supported, not Spearhead or
-  Breakthrough. The mod checks the game's code before touching it: with a different `MOHAA.exe` the VR functions
-  switch off and `pcvr.log` says so. No modified exe, no crack: everything happens in memory while the game runs.
+- **Your own copy of the game**: Medal of Honor: Allied Assault **War Chest** from **GOG** (`MOHAA.exe` and
+  `moh_spearhead.exe`). The single-player campaigns of Allied Assault and Spearhead are supported, not
+  Breakthrough (it starts without VR) nor multiplayer. The mod checks the game's code before touching it: with a
+  different exe the VR functions switch off and `pcvr.log` says so. No modified exe, no crack: everything happens in memory while the game runs.
 - Windows 10/11, a DirectX 9/11 graphics card.
 - A PC VR headset with two motion controllers and an **OpenXR runtime** (SteamVR). Tested with **PS VR2** (Sense
   controllers, through SteamVR).
@@ -110,10 +144,12 @@ rough. Feedback is welcome in the [Issues](../../issues).
 2. Extract it **into the game folder**, next to `MOHAA.exe` (for the GOG version, usually
    `C:\GOG Games\Medal of Honor - Allied Assault War Chest`). Make a copy of the folder first if you want to keep
    a clean installation.
-3. Start SteamVR, turn on the headset and both controllers, then run **`Play in VR.bat`**.
+3. Start SteamVR, turn on the headset and both controllers, then run **`Play in VR.bat`** (Allied Assault) or
+   **`Play Spearhead in VR.bat`** (Spearhead).
 
-`Play on PC.bat` starts the same game on the monitor, without VR. `Calibrate weapons in VR.bat` starts the weapon
-calibration session (see below). To remove the mod, delete `opengl32.dll` from the
+`Play on PC.bat` / `Play Spearhead on PC.bat` start the same game on the monitor, without VR. `Calibrate weapons in
+VR.bat` / `Calibrate weapons in VR (Spearhead).bat` start the weapon calibration session (see below). Both games use
+the same `pcvr.ini`, so options and calibrations are shared. To remove the mod, delete `opengl32.dll` from the
 game folder. Settings are in `pcvr.ini` (its comments are in Italian; the main options are listed below); the log
 is `pcvr.log`.
 
@@ -128,6 +164,7 @@ author; not included here: download it from its page). It looks much better in t
    game's death scripts and it made the game **crash** during play. If you already installed the whole pack, delete
    `main\zzzz_permanentcorpsesv1.pk3`.
 3. The `mainta` and `maintt` folders of the pack are for Spearhead and Breakthrough: not needed for Allied Assault.
+   Spearhead with the pack has not been tested.
 4. The pk3 must be in `main`: as a separate mod folder (`fs_game`) the game does not load its textures.
 
 With the pack, levels take longer to load and the game uses more memory (about twice as much for textures); in our
@@ -149,6 +186,7 @@ tests the frame rate was the same. To remove it, delete `main\zzzz_2xp1.pk3`.
 | Binoculars | in your free hand (the left one, or the right one in left-handed mode); either trigger uses them, each eyepiece has its own image |
 | Mounted guns | two yellow cubes appear by the handles: put your hands in them and squeeze both grips to take the gun; steer it with your hands, open both hands to let go |
 | Tank | right hand: turret and cannon; left stick: drive and turn the tank. The controller buzzes when the cannon has reloaded |
+| Heavy weapons on the ground (Spearhead) | a yellow cube appears on the handle: put your right hand in it and squeeze the grip, move the weapon with your hand, open the hand to let go |
 | Left stick | walk and strafe towards where you look (pushed a little: walk, quietly; fully: run) |
 | Left stick click | short: game menu (ESC); held: VR options |
 | Right stick left / right | snap turn 30° (in the VR options: 45°, smooth or none) |
@@ -178,7 +216,7 @@ Changes are saved in `pcvr.ini`.
 | Left-handed: sticks | move left, turn right / swapped |
 | Left-handed: A/B/X/Y buttons | not swapped / swapped |
 | Right stick turning | snap 30° / snap 45° / smooth / off |
-| Crosshair | laser / dot / none |
+| Crosshair | laser / dot (only the dot where the laser hits) / none |
 | HUD (health, ammo, compass) | panel in front / on the left hand / on the right hand |
 | Headset brightness (gamma) | 1.0 ... 1.8 |
 | Left stick moves towards | head / left hand / weapon |
@@ -187,8 +225,11 @@ Changes are saved in `pcvr.ini`.
 | Arms | follow your hands / fixed to the weapon |
 | Reload | automatic (an empty magazine reloads by itself) / manual (only with X) |
 | Throw grenades with your arm | on / off |
+| Grenade throw power | weak / normal / strong / very strong |
 | Mounted guns with your hands | on / off |
 | Jeep .30 cal turns with | headset / left stick |
+| Jeep .30 cal | mounted gun / like a rifle (easy) |
+| Sniper scope image | on the rifle / left eye lens / right eye lens |
 | Comfort vignette | off / light / full |
 
 Some other settings in `pcvr.ini`: `[vr] hud_distance`, `hud_width`, `hud_down` (HUD panel, metres),
@@ -200,7 +241,8 @@ point down from the controller, default 20), `[comandi] run_threshold` (how far 
 ## Weapon calibration
 
 Run `Calibrate weapons in VR.bat` (it needs the `main\pcvr\calib.scr` file of the zip, extracted into the game
-folder). You start with the M1 Garand in your hand. A panel above your left hand shows the weapon you are holding
+folder). For Spearhead run `Calibrate weapons in VR (Spearhead).bat` (it needs `mainta\pcvr\calib.scr`): the same
+training map, with the Spearhead single-player weapons. You start with the M1 Garand in your hand. A panel above your left hand shows the weapon you are holding
 and six items (nine with a scoped rifle):
 
 | Item | Right stick left / right | Right stick up / down |
@@ -226,11 +268,13 @@ and six items (nine with a scoped rifle):
 - The session turns cheats on to load the map (`spdevmap training`), and the game makes its usual automatic save of
   the training map in your save folder.
 
-## Known limits of version 0.8.5.2
+## Known limits of version 0.9
 
 - Only tested with PS VR2 through SteamVR.
-- In left-handed mode the game's arm model is mirrored too, and the arms stay fixed to the weapon (they do not
-  follow your hands).
+- In left-handed mode the game's arm model is mirrored too.
+- Spearhead, last mission: after the final scene the game does not move on by itself to the end of the campaign,
+  and during that scene the tank still answers your controls.
+- Breakthrough is not supported (it starts without VR).
 - The game runs in a window on the desktop, which also shows the 3D world (handy for recording videos).
 - Air bubbles in the water of Omaha Beach look out of place in VR (more with the 2x Remaster pack than without).
 
