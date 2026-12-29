@@ -3393,9 +3393,20 @@ std::vector<VrOpt>& vr_opts() {
     o.push_back({L"HUD (health, ammo, compass)", {L"panel in front", L"left hand", L"right hand"},
                  [] { return cfg().vr_hud_attach; },
                  [save](int v) { static const char* k[] = {"pannello", "mano_sinistra", "mano_destra"}; cfg().vr_hud_attach = v; save("vr", "hud_attach", k[v]); }});
-    o.push_back({L"Headset brightness (gamma)", {L"1.0", L"1.2", L"1.4", L"1.6", L"1.8"},
-                 [] { int i = (int)lroundf((cfg().vr_gamma - 1.0f) / 0.2f); return (std::max)(0, (std::min)(4, i)); },
-                 [save](int v) { char b[8]; snprintf(b, sizeof b, "%.1f", 1.0f + 0.2f * v); cfg().vr_gamma = 1.0f + 0.2f * v; save("vr", "gamma", b); }});
+    // 0.9 = valore di base di pcvr.ini (utente 29/12: prima il menu lo mostrava come 1.0)
+    o.push_back({L"Headset brightness (gamma)", {L"0.9", L"1.0", L"1.2", L"1.4", L"1.6", L"1.8"},
+                 [] {
+                     static const float g[6] = {0.9f, 1.0f, 1.2f, 1.4f, 1.6f, 1.8f};
+                     int best = 0;
+                     for (int i = 1; i < 6; i++) if (fabsf(cfg().vr_gamma - g[i]) < fabsf(cfg().vr_gamma - g[best])) best = i;
+                     return best;
+                 },
+                 [save](int v) {
+                     static const char* const s[6] = {"0.9", "1.0", "1.2", "1.4", "1.6", "1.8"};
+                     if (v < 0 || v > 5) return;
+                     cfg().vr_gamma = (float)atof(s[v]);
+                     save("vr", "gamma", s[v]);
+                 }});
     o.push_back({L"Left stick moves towards", {L"head", L"left hand", L"weapon"},
                  [] { return C.move_dir == "mano_sinistra" ? 1 : C.move_dir == "arma" ? 2 : 0; },
                  [save](int v) { static const char* k[] = {"testa", "mano_sinistra", "arma"}; C.move_dir = k[v]; save("comandi", "move_direction", k[v]); }});

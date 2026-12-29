@@ -6,8 +6,13 @@ every frame in true stereoscopic 3D for the headset. Look wherever you like, aim
 rifles with both hands, throw grenades with your arm, steer mounted guns with your hands, look through the sniper
 scope and the binoculars, walk around your room. Missions, enemies, damage and rules are the original game's.
 
-**Version 0.9**: the whole single-player campaigns of Allied Assault and Spearhead can be played from start to
+**Version 0.9.1**: the whole single-player campaigns of Allied Assault and Spearhead can be played from start to
 finish, but some things are still rough. Feedback is welcome in the [Issues](../../issues).
+
+### What's new in 0.9.1
+
+- **Headset brightness (gamma)** in the VR options now has **0.9**, the default value of `pcvr.ini`: before, the
+  menu showed it as 1.0 (choices 0.9 / 1.0 / 1.2 / 1.4 / 1.6 / 1.8).
 
 ### What's new in 0.9
 
@@ -218,7 +223,7 @@ Changes are saved in `pcvr.ini`.
 | Right stick turning | snap 30° / snap 45° / smooth / off |
 | Crosshair | laser / dot (only the dot where the laser hits) / none |
 | HUD (health, ammo, compass) | panel in front / on the left hand / on the right hand |
-| Headset brightness (gamma) | 1.0 ... 1.8 |
+| Headset brightness (gamma) | 0.9 (default) ... 1.8 |
 | Left stick moves towards | head / left hand / weapon |
 | Room-scale walking | on / off |
 | Rifles and SMGs | **2 hands**: with one hand only the barrel sinks; **1/2 hands**: they stay level with one hand too |
@@ -268,7 +273,7 @@ and six items (nine with a scoped rifle):
 - The session turns cheats on to load the map (`spdevmap training`), and the game makes its usual automatic save of
   the training map in your save folder.
 
-## Known limits of version 0.9
+## Known limits of version 0.9.1
 
 - Only tested with PS VR2 through SteamVR.
 - In left-handed mode the game's arm model is mirrored too.
